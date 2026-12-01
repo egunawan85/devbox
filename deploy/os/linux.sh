@@ -385,8 +385,12 @@ EOF
 # What any project needs to run Docker-backed integration tests and Playwright /
 # headless-Chromium tests on the box WITHOUT a per-project sudo step. Three parts, each
 # idempotent on its own, all converged on every `up` and by the `toolchain` subcommand:
-#   1. Docker Engine — Ubuntu's docker.io (the one install path; no docker-ce repo),
-#      enabled + started, and DEVBOX_USER added to the `docker` group. docker-group
+#   1. Docker Engine — Ubuntu's docker.io (the one install path; no docker-ce repo) plus
+#      Ubuntu's docker-buildx, the BuildKit client a `DOCKER_BUILDKIT=1 docker build`
+#      needs (without it the CLI stops with "BuildKit is enabled but the buildx component
+#      is missing or broken"). Both come from the same Ubuntu archive so their versions
+#      match; Docker's own docker-buildx-plugin belongs to docker-ce and would clash.
+#      Enabled + started, and DEVBOX_USER added to the `docker` group. docker-group
 #      membership is root-equivalent, so it goes to the box's single primary user only,
 #      exactly like its passwordless sudo. Takes effect at the NEXT login (a fresh SSH
 #      session — an already-open shell keeps its old group set).
@@ -426,15 +430,19 @@ set -eu
 me=$(id -un)
 pkg_installed() { dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'install ok installed'; }
 
-# 1+2) packages: Docker Engine + the Chromium shared libraries. One apt transaction, and
-#      only for what's missing — a converged box never touches apt.
+# 1+2) packages: Docker Engine (+ buildx) and the Chromium shared libraries, only for
+#      what's missing — a converged box never touches apt.
+DOCKER_PKGS="docker.io docker-buildx"
+missing_docker=""
+for p in $DOCKER_PKGS; do pkg_installed "$p" || missing_docker="$missing_docker $p"; done
 missing_pw=""
 for p in $PW_DEPS; do pkg_installed "$p" || missing_pw="$missing_pw $p"; done
-if ! pkg_installed docker.io || [ -n "$missing_pw" ]; then
+if [ -n "$missing_docker" ] || [ -n "$missing_pw" ]; then
   sudo apt-get update -qq
-  if ! pkg_installed docker.io; then
-    echo "test-prereqs: installing docker.io"
-    sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker.io
+  if [ -n "$missing_docker" ]; then
+    echo "test-prereqs: installing Docker:$missing_docker"
+    # shellcheck disable=SC2086  # intentional word-splitting of the package list
+    sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $missing_docker
   fi
   if [ -n "$missing_pw" ]; then
     echo "test-prereqs: installing Playwright Chromium libs:$missing_pw"
@@ -442,9 +450,9 @@ if ! pkg_installed docker.io || [ -n "$missing_pw" ]; then
     # shellcheck disable=SC2086  # intentional word-splitting of the package list
     sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $missing_pw
   fi
-  for p in docker.io $PW_DEPS; do pkg_installed "$p" || { echo "test-prereqs: package $p still missing after install" >&2; exit 1; }; done
+  for p in $DOCKER_PKGS $PW_DEPS; do pkg_installed "$p" || { echo "test-prereqs: package $p still missing after install" >&2; exit 1; }; done
 else
-  echo "test-prereqs: docker.io + Playwright Chromium libs already installed -- nothing to do"
+  echo "test-prereqs: docker.io + docker-buildx + Playwright Chromium libs already installed -- nothing to do"
 fi
 
 # 1) Docker daemon on now and on every boot (enable --now is idempotent), then wait for
@@ -514,6 +522,7 @@ check() { if eval "$2" >/dev/null 2>&1; then echo "  ok    $1"; else echo "  FAI
 pw_libs_ok() { local p; for p in $PW_DEPS; do dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' || return 1; done; }
 check "docker daemon enabled"            "systemctl is-enabled --quiet docker"
 check "docker without sudo (new login)"  "docker info"
+check "docker buildx (BuildKit builds)"  "docker buildx version"
 n=0; for p in $PW_DEPS; do n=$((n+1)); done
 check "playwright chromium libs ($n pkgs)" "pw_libs_ok"
 if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null)" = "1" ]; then

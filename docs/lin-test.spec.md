@@ -28,9 +28,9 @@ Each requirement is observable — you can check whether a given setup satisfies
   persists between runs (§S4) and is billed while the box is deallocated. Size, disk and
   region are configurable in the profile.
 - **R4** The box carries the **engine**, not the project: git, rsync, a C toolchain, Node
-  (the profile's `NODE_MAJOR` line) with corepack enabled, Docker Engine usable without
-  sudo, and the Playwright Chromium libraries with their AppArmor grant
-  ([devbox.spec T6]). Source arrives per run (§S).
+  (the profile's `NODE_MAJOR` line) with corepack enabled, Docker Engine (with buildx, so
+  BuildKit builds work) usable without sudo, and the Playwright Chromium libraries with
+  their AppArmor grant ([devbox.spec T6]). Source arrives per run (§S).
 - **R5** The box is **credential-free**. `up` gives it no clone of this repo, no Claude
   Code, no forwarded SSH agent and no vault; the profile says so with `CREDENTIAL_FREE=1`,
   and the `vault` subcommands refuse it. Nothing a run sends is secret (§S2, §X3). The one

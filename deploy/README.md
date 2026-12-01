@@ -225,6 +225,7 @@ its own. Implementation: `install_test_prereqs` in `deploy/os/linux.sh`.
 | Part | What | Idempotency |
 |---|---|---|
 | Docker Engine | Ubuntu's `docker.io` (one install path — no docker-ce repo), `systemctl enable --now docker`. | `dpkg` check skips apt; `enable --now` is a no-op when already on. |
+| BuildKit (buildx) | Ubuntu's `docker-buildx`, from the same archive as `docker.io` so the two match (never Docker's `docker-buildx-plugin`, which goes with docker-ce). Needed by any `DOCKER_BUILDKIT=1 docker build`, e.g. a build using cache mounts. | Same `dpkg` check and apt transaction as `docker.io`. |
 | Docker without sudo | `eddyg` is added to the `docker` group. | Checked with `id -nG` first; `usermod -aG` only when absent. |
 | Chromium libs | The apt set `playwright install-deps chromium` installs on Ubuntu 24.04 (list pinned in `linux.sh` from Playwright's `nativeDeps.ts`, `--no-install-recommends`). **No browser build** — each project pins its own via its Playwright package. | `dpkg` check; a converged box never touches apt. |
 | AppArmor grant | `/etc/apparmor.d/playwright-chromium`: `flags=(unconfined)` + `userns` for `~eddyg/.cache/ms-playwright/chromium*/chrome*/{chrome,headless_shell,chrome-headless-shell}`. Loaded with `apparmor_parser -r`; `apparmor.service` reloads it on boot. | Rewritten + reloaded only when the content differs; re-loaded if on disk but not in the kernel. |
@@ -257,10 +258,11 @@ its own. Implementation: `install_test_prereqs` in `deploy/os/linux.sh`.
   `~/.cache/ms-playwright/chromium-*/chrome-linux*/chrome --headless --no-first-run
   --disable-gpu --dump-dom about:blank` must exit 0.
 - **What `toolchain` verifies** (in a fresh SSH session, so the docker group is real):
-  `docker` enabled, `docker info` **without sudo**, every Chromium lib installed, and the
-  profile present in `/sys/kernel/security/apparmor/profiles` (`sudo aa-status | grep
-  playwright` by hand). The browser launch itself is only checkable once a project has
-  installed a browser — provisioning stops at "profile loaded".
+  `docker` enabled, `docker info` **without sudo**, `docker buildx version`, every
+  Chromium lib installed, and the profile present in
+  `/sys/kernel/security/apparmor/profiles` (`sudo aa-status | grep playwright` by hand).
+  The browser launch itself is only checkable once a project has installed a browser —
+  provisioning stops at "profile loaded".
 
 ## Secrets — the on-box vault
 
@@ -434,9 +436,10 @@ exposure of Case-2 file materialization.
 - Firewall: **inbound tcp/2222 only**, outbound open.
 - Toolchain: `git`, `gh`, Node LTS, Claude Code CLI, Azure CLI (installed by `configure` —
   the box operates Azure-hosted peer deployments like win-test; `az login` is yours).
-- Test prerequisites (installed by `toolchain`, which `up` runs): Docker Engine with
-  `eddyg` in the `docker` group, the shared libraries for Playwright's Chromium, and the
-  `playwright-chromium` AppArmor userns grant — see [Test prerequisites](#test-prerequisites--docker--playwright-linux).
+- Test prerequisites (installed by `toolchain`, which `up` runs): Docker Engine and its
+  buildx (BuildKit) component, with `eddyg` in the `docker` group, the shared libraries
+  for Playwright's Chromium, and the `playwright-chromium` AppArmor userns grant — see
+  [Test prerequisites](#test-prerequisites--docker--playwright-linux).
 - `claude-config/` installed into `~/.claude` via `install.sh`.
 
 ## First-session auth (interactive, no secrets at rest)
