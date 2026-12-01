@@ -385,12 +385,9 @@ EOF
 # What any project needs to run Docker-backed integration tests and Playwright /
 # headless-Chromium tests on the box WITHOUT a per-project sudo step. Three parts, each
 # idempotent on its own, all converged on every `up` and by the `toolchain` subcommand:
-#   1. Docker Engine — Ubuntu's docker.io (the one install path; no docker-ce repo) plus
-#      Ubuntu's docker-buildx, the BuildKit client a `DOCKER_BUILDKIT=1 docker build`
-#      needs (without it the CLI stops with "BuildKit is enabled but the buildx component
-#      is missing or broken"). Both come from the same Ubuntu archive so their versions
-#      match; Docker's own docker-buildx-plugin belongs to docker-ce and would clash.
-#      Enabled + started, and DEVBOX_USER added to the `docker` group. docker-group
+#   1. Docker Engine — Ubuntu's docker.io plus docker-buildx (the BuildKit client any
+#      `DOCKER_BUILDKIT=1 docker build` needs), both from Ubuntu's archive: the one install
+#      path, no docker-ce repo, never its docker-buildx-plugin. Enabled + started, and DEVBOX_USER added to the `docker` group. docker-group
 #      membership is root-equivalent, so it goes to the box's single primary user only,
 #      exactly like its passwordless sudo. Takes effect at the NEXT login (a fresh SSH
 #      session — an already-open shell keeps its old group set).
@@ -424,7 +421,7 @@ PLAYWRIGHT_CHROMIUM_DEPS="xvfb fonts-noto-color-emoji fonts-unifont libfontconfi
 
 install_test_prereqs() {
   local host=$1
-  log "installing test prerequisites on $host (Docker Engine + docker group, Playwright Chromium libs, AppArmor userns grant)"
+  log "installing test prerequisites on $host (Docker Engine + buildx + docker group, Playwright Chromium libs, AppArmor userns grant)"
   ssh_box "$host" "PW_DEPS='$(echo $PLAYWRIGHT_CHROMIUM_DEPS)' bash -s" <<'EOF'
 set -eu
 me=$(id -un)
