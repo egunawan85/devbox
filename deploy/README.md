@@ -150,9 +150,13 @@ matter, and several terminal windows work together.
   it once (`claude --continue`), from a shell opened after `configure`.
 - **A shell never points the link at a socket it did not get from its own connection**, and
   never replaces a real file at that path.
-- **"Live" means the socket file is there.** sshd removes it when a connection ends. If a
-  connection ever dies so hard that its socket file is left behind, the link keeps naming
-  it and pushes fail: `rm ~/.ssh/agent.sock` and press Enter in any connected window.
+- **A connection that stalls without ending** (the laptop sleeps, the network drops, and
+  sshd has not noticed yet) leaves its socket file in place with nobody behind it, and
+  whatever uses the link then waits for ever. At a prompt "live" only means "the socket
+  file is there", so that is not seen there. It is seen when a shell starts: the link is
+  asked a real question (`ssh-add -l`) with two seconds to answer, and one that does not
+  answer is pointed at the new shell's own connection, if that one answers. So: **when
+  pushes hang, open a new terminal.** Closing the stalled window works too.
 
 `devbox configure` adds the line to `~/.bashrc`. To do it by hand on the box:
 `sh ~/devbox/deploy/shell/install-agent-sock.sh`, then open a new shell. Tests:

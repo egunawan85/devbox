@@ -131,6 +131,69 @@ else
   ok "ssh-agent is not installed here: the real-agent case is skipped"
 fi
 
+echo "a connection that stalled without ending"
+# Its socket file is still there and nobody answers behind it: a listener that accepts
+# and never replies. A connection that answers is a real ssh-agent of the test's own.
+if command -v ssh-agent >/dev/null 2>&1 && command -v ssh-add >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
+  PIDS=()
+  # Both set SOCK and are called plainly, never inside $(...): the helper they start has
+  # to outlive the call and be remembered in PIDS, and a $(...) would wait on it for ever.
+  stalled() { # NAME -> SOCK
+    local dir="$SCRATCH/ssh-$1"; mkdir -p "$dir"
+    python3 -c '
+import socket, sys, time
+s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(8)
+held = []
+while True:
+    c, _ = s.accept(); held.append(c)      # take the caller in, and say nothing
+' "$dir/agent.1" >/dev/null 2>&1 </dev/null & PIDS+=($!)
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -S "$dir/agent.1" ] && break; sleep 0.1; done
+    SOCK="$dir/agent.1"
+  }
+  answering() { # NAME -> SOCK
+    local dir="$SCRATCH/ssh-$1" out; mkdir -p "$dir"
+    out=$(ssh-agent -a "$dir/agent.1" -s </dev/null 2>/dev/null); PIDS+=("$(printf '%s\n' "$out" | sed -n 's/.*SSH_AGENT_PID=\([0-9]*\).*/\1/p')")
+    SOCK="$dir/agent.1"
+  }
+  trap 'for p in "${PIDS[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done; cleanup' EXIT
+
+  fresh; stalled s1; S=$SOCK; mkdir -p "$SCRATCH/home/.ssh"; ln -s "$S" "$LINK"; answering g1; G1=$SOCK
+  check "the fixture: the stalled socket's file is there" '[ -S "$LINK" ]'
+  SSH_AUTH_SOCK="$S" timeout 2 ssh-add -l >/dev/null 2>&1; rc=$?
+  check "and nobody answers behind it" '[ "$rc" = "124" ]' "ssh-add -l exit $rc"
+  start=$(date +%s); out=$(window "$G1"); took=$(( $(date +%s) - start ))
+  check "a new shell finds the link unanswered and points it at its own connection" '[ "$(target)" = "$G1" ]' "link -> $(target)"
+  check "and uses the lasting path, which now answers" '[ "$out" = "$LINK" ] && { SSH_AUTH_SOCK="$LINK" timeout 2 ssh-add -l >/dev/null 2>&1; [ $? -le 1 ]; }'
+  check "having waited no more than a few seconds for the answer that did not come" '[ "$took" -le 5 ]' "${took}s"
+
+  answering g2; G2=$SOCK
+  window "$G2" >/dev/null
+  check "a link that answers is left alone by the next new shell" '[ "$(target)" = "$G1" ]' "link -> $(target)"
+
+  fresh; stalled s2; S=$SOCK; mkdir -p "$SCRATCH/home/.ssh"; ln -s "$S" "$LINK"; stalled s3; S3=$SOCK
+  window "$S3" >/dev/null
+  check "a shell whose own connection does not answer either leaves the link as it is" '[ "$(target)" = "$S" ]' "link -> $(target)"
+
+  fresh; stalled s4; S=$SOCK; mkdir -p "$SCRATCH/home/.ssh"; ln -s "$S" "$LINK"
+  out=$(window "")
+  check "a shell with no connection of its own asks nothing and changes nothing" '[ "$(target)" = "$S" ] && [ "$out" = "unset" ]' "link -> $(target), $out"
+
+  fresh; stalled s5; S=$SOCK; mkdir -p "$SCRATCH/home/.ssh"; cp /dev/null "$SCRATCH/home/.ssh/keep"; rm -f "$LINK"; answering g3; G3=$SOCK
+  python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])' "$LINK"      # a real socket at the path, not a link
+  window "$G3" >/dev/null
+  check "something at the lasting path that is not a link is never replaced" '[ ! -L "$LINK" ] && [ -S "$LINK" ]'
+
+  fresh; stalled s6; S=$SOCK; mkdir -p "$SCRATCH/home/.ssh"; ln -s "$S" "$LINK"; answering g4; G4=$SOCK
+  start=$(date +%s)
+  out=$(SSH_AUTH_SOCK="$G4" bash --norc --noprofile -c ". '$SCRIPT'; ln -sfn '$S' '$LINK'; . '$SCRIPT'; . '$SCRIPT'; readlink '$LINK'")
+  took=$(( $(date +%s) - start ))
+  check "the question is asked once in a shell, however often the file is sourced" '[ "$out" = "$S" ] && [ "$took" -le 5 ]' "link -> $out after ${took}s"
+
+  for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null; done; PIDS=()
+else
+  ok "ssh-agent, ssh-add or timeout is not installed here: the stalled-connection cases are skipped"
+fi
+
 echo "the line in ~/.bashrc"
 RC="$SCRATCH/bashrc"; export DEVBOX_BASHRC="$RC"
 printf '# a shell file\nalias ll="ls -l"' > "$RC"          # no newline at the end
