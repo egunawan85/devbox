@@ -13,6 +13,8 @@ state file** (DigitalOcean itself is the source of truth). Contract:
 | `install.sh` | Symlinks `devbox` onto your `PATH` (one-time, so you can run bare `devbox`). |
 | `cloud-init.yaml` | First-boot template: creates the user, hardens SSH, installs the toolchain. |
 | `cloud-init.appliance.yaml` | First-boot template for a credential-free Linux appliance (`CREDENTIAL_FREE=1`): SSH hardening, git, rsync, Node + corepack — no Claude Code, gh or vault. |
+| `shell/agent-sock.sh` | Sourced by the box's `~/.bashrc`: one lasting path for the forwarded SSH agent (see "The forwarded agent, across reconnects"). |
+| `shell/install-agent-sock.sh` | Adds that line to `~/.bashrc`, once. Run on the box by `configure`. |
 | `azure/idle-monitor.sh` | The Linux appliance's self-deallocation watcher (the Windows one is `azure/idle-monitor.ps1`). |
 | `targets/*.conf.example` | Per-profile config templates — copy to `targets/<profile>.conf` (gitignored) and edit. |
 
@@ -118,6 +120,43 @@ logon/logoff events) materializes them to the **encrypted OS disk** while you ha
 session and the vault is unsealed, and **wipes them at the last logout** (tracked manifest;
 a pre-existing real file is never touched). There is a ≤60s window after the last logout
 before the wipe fires. See `docs/devbox.spec.md` §E8.
+
+## The forwarded agent, across reconnects
+
+`devbox ssh` forwards your SSH agent, and git on the box pushes through it. sshd gives each
+connection its own agent socket at a fresh random path (`/tmp/ssh-XXXX/agent.NNN`) and
+tells only that connection's shell. A program that started under an earlier connection —
+a Claude session left running overnight — keeps the earlier path, which is gone once that
+connection ends. It then fails to push with `Permission denied (publickey)`, although you
+have reconnected and a working socket exists.
+
+So every shell on the box uses one path that does not change, `~/.ssh/agent.sock`, a link
+to one of the live sockets. `deploy/shell/agent-sock.sh`, sourced by `~/.bashrc`, keeps it
+pointing at a live one with two rules:
+
+- **At login:** a link that already leads to a live socket is left alone; one that leads
+  nowhere is pointed at the new connection's socket.
+- **At every prompt:** the same repair. Close the window the link pointed at, and the next
+  prompt of any window still open heals it.
+
+Every socket leads to the same agent on your machine, so which one the link names does not
+matter, and several terminal windows work together.
+
+- **Still only while you are connected.** With every connection closed the link leads
+  nowhere and nothing on the box can use your agent. Nothing is stored on the box.
+- **What changes:** a session that was already running regains the agent when you
+  reconnect. Before, only programs started after the reconnect had it.
+- **A session started before this was installed** still holds its old random path. Restart
+  it once (`claude --continue`), from a shell opened after `configure`.
+- **A shell never points the link at a socket it did not get from its own connection**, and
+  never replaces a real file at that path.
+- **"Live" means the socket file is there.** sshd removes it when a connection ends. If a
+  connection ever dies so hard that its socket file is left behind, the link keeps naming
+  it and pushes fail: `rm ~/.ssh/agent.sock` and press Enter in any connected window.
+
+`devbox configure` adds the line to `~/.bashrc`. To do it by hand on the box:
+`sh ~/devbox/deploy/shell/install-agent-sock.sh`, then open a new shell. Tests:
+`tests/agent-sock.test.sh`.
 
 ## Machine identity — box-to-box SSH (unattended runs)
 

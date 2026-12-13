@@ -364,6 +364,9 @@ else
   git clone --branch "$REPO_BRANCH" "$REPO_URL" "$REPO_DIR"
 fi
 sh "$REPO_DIR/claude-config/install.sh"
+# One lasting path for the forwarded agent (~/.ssh/agent.sock), so a session that
+# outlives a connection can push again once the operator is back.
+sh "$REPO_DIR/deploy/shell/install-agent-sock.sh"
 EOF
   log "verifying toolchain + guard"
   ssh_box "$host" "bash -s" <<'EOF'
@@ -375,6 +378,7 @@ check "gh"      "gh --version"
 check "node"    "node --version"
 check "claude"  "claude --version"
 check "az"      "command -v az"
+check "agent-sock line in ~/.bashrc" "grep -qF 'deploy/shell/agent-sock.sh' \"\$HOME/.bashrc\""
 guard=$(printf '{"tool_input":{"command":"git push"}}' | node "$HOME/.claude/hooks/git-write-guard.js")
 case "$guard" in *'"permissionDecision":"ask"'*) echo "  ok    git-write-guard fires" ;; *) echo "  FAIL  git-write-guard"; bad=$((bad+1)) ;; esac
 [ "$bad" -eq 0 ] && echo "verify: all checks passed" || { echo "verify: $bad check(s) failed"; exit 1; }
