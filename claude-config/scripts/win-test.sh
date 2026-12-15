@@ -460,6 +460,7 @@ $b = [Console]::In.ReadToEnd()
 if (-not $b) { [Console]::Error.WriteLine('win-test-run: credential payload never arrived on stdin'); exit 78 }
 $expected = -1
 $applied = 0
+$names = @()
 foreach ($l in [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(($b -replace '\s',''))).Split([char]10)) {
   if ($l -match '^#count=([0-9]+)$') { $expected = [int]$Matches[1]; continue }
   $i = $l.IndexOf('=')
@@ -467,15 +468,20 @@ foreach ($l in [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(($b -
   $k = $l.Substring(0, $i)
   if ($k -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') { continue }
   Set-Item -Path ('Env:' + $k) -Value $l.Substring($i + 1)
+  $names += $k
   $applied++
 }
 if ($expected -lt 0 -or $applied -ne $expected) {
   [Console]::Error.WriteLine("win-test-run: credential payload incomplete - expected $expected variable(s), applied $applied")
   exit 78
 }
-Remove-Variable b, l, i, k, expected, applied -ErrorAction SilentlyContinue
+$env:WIN_TEST_FORWARDED_KEYS = (@($names | Select-Object -Unique) -join ',')
+Remove-Variable b, l, i, k, expected, applied, names -ErrorAction SilentlyContinue
 PSEOF
 )
+    # WIN_TEST_FORWARDED_KEYS names (never values) what was set, because the runner hands the
+    # run to a SYSTEM scheduled task, which does not inherit this environment: it passes those
+    # variables across itself, over a pipe only SYSTEM can open (win-test-run.ps1, step 0).
     # The runner runs as a CHILD process and inherits the environment set above — the same
     # `pwsh -NoProfile -File …` invocation as the plain path, so exit codes, the done.json
     # sentinel and the console stream all behave identically. $REMOTE_RUNNER goes in a PS
