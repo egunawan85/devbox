@@ -49,6 +49,16 @@
   The summary is also carried in done.json, so the orchestrator can report the verdict
   without parsing the console log at all.
 
+  WHICH ACCOUNT RUNS THE TESTS. The SSH session is a key-only login with no password behind
+  it (the box account's password is random and discarded at create). Windows will not unlock
+  a user's DPAPI key store for such a session, so any test that imports a certificate with
+  its private key into the user's store fails "Access denied". So invoked over SSH, this
+  script is only a RELAY: it starts itself again as SYSTEM through a one-off scheduled task
+  (SYSTEM's key store is protected by the machine, not a password), streams that run's
+  console back, and exits with its exit code. Everything else — lock, LocalDB, builds,
+  tests, teardown, done.json — happens in the SYSTEM run. LocalDB belongs to the account
+  that starts it, so starting it and testing against it must be the same account.
+
 .PARAMETER RepoDir   The synced worktree on the box, e.g. C:\ci\my-branch.
 .PARAMETER Suite     unit | integration | smoke | all | modern | projects  (default: integration).
                      'projects' runs exactly the test projects named by -ProjectNames, of either
@@ -69,7 +79,12 @@
 .PARAMETER EnvFileForwarded
                      Set by the orchestrator when --env-file forwarded credentials. Projects the
                      repo lists in WIN_TEST_SKIP_WITHOUT_ENV_FILE join the broad suites (all,
-                     modern) only when it is set.
+                     modern) only when it is set. The forwarded variables themselves are named
+                     by WIN_TEST_FORWARDED_KEYS, which the orchestrator's bootstrap sets.
+.PARAMETER CredentialPipe
+                     Internal: set only by this script's own relay half when it hands a run to
+                     SYSTEM (see WHICH ACCOUNT RUNS THE TESTS above). The named pipe the forwarded
+                     credentials arrive on.
 #>
 [CmdletBinding()]
 param(
@@ -78,7 +93,8 @@ param(
   [string] $RunId = '',
   [string] $ProjectNames = '',
   [int] $ProjectTimeoutSec = 0,
-  [switch] $EnvFileForwarded
+  [switch] $EnvFileForwarded,
+  [string] $CredentialPipe = ''
 )
 $ErrorActionPreference = 'Stop'
 
@@ -105,8 +121,222 @@ New-Item -ItemType Directory -Force -Path $results | Out-Null
 
 function Touch-Heartbeat { Set-Content -Path $Heartbeat -Value (Get-Date -Format o) }
 
+# --- 0. the run happens as SYSTEM (see WHICH ACCOUNT RUNS THE TESTS, above) ----------
+# Over SSH this script relays: it hands the run to a one-off SYSTEM scheduled task running
+# this same script, streams that run's console to its own stdout (the SSH channel), and exits
+# with that run's exit code. The SYSTEM run is the one that holds the lock, writes the
+# heartbeat and done.json, so the orchestrator's contract (sentinel, summary, heartbeat,
+# per-project limit) is unchanged. If this relay is cut off — the orchestrator kills a
+# lingering ssh, or the connection drops — the SYSTEM run carries on to its done.json, as the
+# old in-session run did; its task is cleared by the next relay.
+if (-not [Security.Principal.WindowsIdentity]::GetCurrent().IsSystem) {
+  if (-not $RunId) { $RunId = 'manual-' + (Get-Date -Format 'yyyyMMddHHmmss') + "-$PID" }
+  $taskName = 'win-test-run-' + ($RunId -replace '[^A-Za-z0-9.-]', '-')
+  # Not a *.log: the orchestrator's progress line reads the newest *.log in this dir, which
+  # should stay the project being tested, not this whole-run console.
+  $console  = Join-Path $results 'runner.console'
+  $doneFile = Join-Path $results 'done.json'
+  $relayRc  = 1
+  $pipe     = $null
+  $started  = $false
+
+  # done.json from THIS run (matched by run id), or $null.
+  function Read-OwnSentinel {
+    if (-not (Test-Path $doneFile)) { return $null }
+    try { $d = Get-Content $doneFile -Raw | ConvertFrom-Json } catch { return $null }
+    if ($d.runId -eq $RunId) { return $d } else { return $null }
+  }
+
+  # Copy whatever the SYSTEM run has added to its console since the last call. The file is
+  # read shared (the run is still writing it) and decoded with one stateful decoder, so a
+  # UTF-8 character split across two reads still comes out whole.
+  $script:consolePos = 0L
+  $script:decoder    = [Text.Encoding]::UTF8.GetDecoder()
+  function Send-ConsoleTail {
+    if (-not (Test-Path $console)) { return }
+    $fs = [IO.File]::Open($console, 'Open', 'Read', 'ReadWrite, Delete')
+    try {
+      if ($fs.Length -le $script:consolePos) { return }
+      $null = $fs.Seek($script:consolePos, 'Begin')
+      $buf = [byte[]]::new(65536)
+      while (($n = $fs.Read($buf, 0, $buf.Length)) -gt 0) {
+        $chars = [char[]]::new($script:decoder.GetCharCount($buf, 0, $n))
+        $c = $script:decoder.GetChars($buf, 0, $n, $chars, 0)
+        [Console]::Out.Write([string]::new($chars, 0, $c))
+        $script:consolePos += $n
+      }
+      [Console]::Out.Flush()
+    } finally { $fs.Dispose() }
+  }
+
+  try {
+    # Tasks a cut-off relay left behind: ones that have run and are no longer running. A
+    # running one is a live run (perhaps queued on the box lock); one that has never run may
+    # be a concurrent relay's, registered a moment ago and about to be started.
+    Get-ScheduledTask -TaskName 'win-test-run-*' -ErrorAction SilentlyContinue |
+      Where-Object { $_.State -ne 'Running' -and $_.TaskName -ne $taskName -and
+                     (Get-ScheduledTaskInfo -InputObject $_).LastRunTime -gt (Get-Date).AddYears(-1) } |
+      ForEach-Object { Unregister-ScheduledTask -TaskName $_.TaskName -Confirm:$false -ErrorAction SilentlyContinue }
+
+    # --- forwarded credentials (--env-file) ---------------------------------------------
+    # A scheduled task starts with SYSTEM's environment, not this session's, so the values the
+    # bootstrap set here have to be handed across — and, as everywhere on this path, never
+    # through argv (the task's command line is readable) or the disk. They go over a named
+    # pipe that only SYSTEM may open, with a random name, created before the task starts.
+    $pipeName = ''
+    $payload  = $null
+    if ($EnvFileForwarded) {
+      $keys = @(($env:WIN_TEST_FORWARDED_KEYS -split ',') | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
+      if ($keys.Count -eq 0) {
+        throw "win-test-run: credentials were forwarded but WIN_TEST_FORWARDED_KEYS names none; the devbox's win-test.sh predates the tests running as SYSTEM, so update it"
+      }
+      $lines = @("#count=$($keys.Count)")
+      foreach ($k in $keys) {
+        if ($k -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') { throw "win-test-run: WIN_TEST_FORWARDED_KEYS holds a name that is not a variable name" }
+        $v = [Environment]::GetEnvironmentVariable($k, 'Process')
+        if ($null -eq $v) { throw "win-test-run: a variable WIN_TEST_FORWARDED_KEYS names is not set in this session" }
+        $lines += "$k=$v"
+      }
+      $payload = [Text.Encoding]::UTF8.GetBytes($lines -join "`n")
+      Remove-Variable lines, v -ErrorAction SilentlyContinue
+
+      $pipeName = 'win-test-cred-' + [guid]::NewGuid().ToString('N')
+      $system   = [Security.Principal.SecurityIdentifier]::new([Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
+      $acl      = [IO.Pipes.PipeSecurity]::new()
+      $acl.AddAccessRule([IO.Pipes.PipeAccessRule]::new($system, [IO.Pipes.PipeAccessRights]::ReadWrite, [Security.AccessControl.AccessControlType]::Allow))
+      # FirstPipeInstance: fail rather than join a pipe someone else already created under
+      # this name, so the payload can only go to a pipe with this ACL.
+      $opts = [IO.Pipes.PipeOptions]::Asynchronous -bor [IO.Pipes.PipeOptions]::FirstPipeInstance
+      $pipe = [IO.Pipes.NamedPipeServerStreamAcl]::Create($pipeName, [IO.Pipes.PipeDirection]::Out, 1,
+                [IO.Pipes.PipeTransmissionMode]::Byte, $opts, 0, 0, $acl,
+                [IO.HandleInheritability]::None, [IO.Pipes.PipeAccessRights]0)
+      $connecting = $pipe.WaitForConnectionAsync()
+    }
+
+    # --- the task ------------------------------------------------------------------------
+    # The task runs a small wrapper that starts this script in a child pwsh with all output
+    # sent to $console, then exits with that child's exit code. -EncodedCommand, so no path
+    # or argument needs quoting for the task's command line.
+    function ConvertTo-PsLiteral([string] $s) { "'" + ($s -replace "'", "''") + "'" }
+    $pwshExe   = (Get-Process -Id $PID).Path
+    $innerArgs = @('-RepoDir', (ConvertTo-PsLiteral $RepoDir), '-Suite', (ConvertTo-PsLiteral $Suite),
+                   '-RunId', (ConvertTo-PsLiteral $RunId))
+    if ($ProjectNames)      { $innerArgs += @('-ProjectNames', (ConvertTo-PsLiteral $ProjectNames)) }
+    if ($ProjectTimeoutSec) { $innerArgs += @('-ProjectTimeoutSec', [string]$ProjectTimeoutSec) }
+    if ($EnvFileForwarded)  { $innerArgs += @('-EnvFileForwarded', '-CredentialPipe', (ConvertTo-PsLiteral $pipeName)) }
+    $wrapper = ("& {0} -NoProfile -NonInteractive -ExecutionPolicy Bypass -File {1} {2} *> {3}`nexit `$LASTEXITCODE" -f `
+                (ConvertTo-PsLiteral $pwshExe), (ConvertTo-PsLiteral $PSCommandPath), ($innerArgs -join ' '),
+                (ConvertTo-PsLiteral $console))
+    $action = New-ScheduledTaskAction -Execute $pwshExe -Argument ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' +
+                [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($wrapper)))
+    $principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+    # Priority 4: a task defaults to 7, below normal, which would slow the run and its I/O
+    # against the in-session run it replaces. Three hours bounds a run whose relay is gone.
+    $settings  = New-ScheduledTaskSettingsSet -Priority 4 -ExecutionTimeLimit (New-TimeSpan -Hours 3) `
+                   -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
+    Remove-Item $console -Force -ErrorAction SilentlyContinue
+    Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
+    Write-Host "win-test-run: running as SYSTEM (scheduled task $taskName) — the SSH session cannot use the user's key store"
+    $t0 = Get-Date
+    Start-ScheduledTask -TaskName $taskName
+
+    # --- wait, streaming its console ------------------------------------------------------
+    while ($true) {
+      Send-ConsoleTail
+      if ($pipe -and $connecting.IsCompleted -and $null -ne $payload) {
+        if ($connecting.IsFaulted) { throw "win-test-run: the credential pipe failed before the SYSTEM run connected" }
+        $pipe.Write($payload, 0, $payload.Length)
+        $pipe.Flush()
+        $pipe.WaitForPipeDrain()
+        $pipe.Dispose(); $pipe = $null
+        [Array]::Clear($payload, 0, $payload.Length); $payload = $null
+      }
+      # A task that has gone (another relay's clean-up, or by hand) is a task that ended.
+      $task  = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+      $state = if ($task) { $task.State } else { 'Gone' }
+      if (-not $task -and -not $started) { throw "win-test-run: the SYSTEM task $taskName disappeared before it started" }
+      if (-not $started) {
+        $started = ($state -eq 'Running') -or (Test-Path $console) -or
+                   ((Get-ScheduledTaskInfo -TaskName $taskName).LastRunTime -ge $t0.AddSeconds(-2))
+        if (-not $started -and ((Get-Date) - $t0).TotalSeconds -gt 120) {
+          throw "win-test-run: the SYSTEM task $taskName did not start within 120 s (state: $state)"
+        }
+      }
+      if ($started -and $state -ne 'Running') { break }
+      Start-Sleep -Seconds 2
+    }
+    Send-ConsoleTail
+
+    $own = Read-OwnSentinel
+    if ($own) { $relayRc = [int]$own.rc }
+    else {
+      $info = Get-ScheduledTaskInfo -TaskName $taskName -ErrorAction SilentlyContinue
+      $taskResult = if ($info) { '0x{0:X}' -f $info.LastTaskResult } else { 'unknown' }
+      throw "the SYSTEM run ended without writing its completion sentinel (task result $taskResult)"
+    }
+  }
+  catch {
+    $msg = "win-test-run: " + ("$_" -replace '^win-test-run: ', '')
+    Write-Host $msg
+    # The SYSTEM run writes done.json on every path it reaches. If it never started, or ended
+    # without one, leave one here, so the orchestrator reports this error rather than a bare
+    # "no completion sentinel". Never while it is still running: it will write its own, and
+    # this one would read as the run finishing.
+    $alive = $started -and ((Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue).State -eq 'Running')
+    if (-not $alive -and -not (Read-OwnSentinel)) {
+      try {
+        @{ runId = $RunId; rc = 1; error = $msg; summary = $null; finishedAt = (Get-Date -Format o) } |
+          ConvertTo-Json -Compress | Set-Content -Path $doneFile
+      } catch { Write-Host "win-test-run: couldn't write done.json ($_)" }
+    }
+    $relayRc = 1
+  }
+  finally {
+    if ($pipe) { $pipe.Dispose() }
+    if ($null -ne $payload) { [Array]::Clear($payload, 0, $payload.Length) }
+    $t = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+    if ($t -and $t.State -ne 'Running') { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue }
+  }
+  exit $relayRc
+}
+
+# --- from here on: the SYSTEM run ----------------------------------------------------------
+# SYSTEM's profile lives under System32, which Windows redirects to SysWOW64 for 32-bit
+# processes — and the Build Tools MSBuild vswhere finds is 32-bit. A NuGet global packages
+# folder in that profile would be two different folders depending on which tool asked. Keep
+# it in the appliance's own state dir instead: one place, and it survives GC and --clean.
+if (-not $env:NUGET_PACKAGES) { $env:NUGET_PACKAGES = Join-Path $StateDir 'nuget\packages' }
+
 $lock = $null
 try {
+  # --- forwarded credentials, from the relay (see 0 above) --------------------------------
+  # Read before anything else, so the relay is never left holding them for long, and inside
+  # this try so a failure still leaves done.json. Errors name no key and no value.
+  if ($CredentialPipe) {
+    $client = [IO.Pipes.NamedPipeClientStream]::new('.', $CredentialPipe, [IO.Pipes.PipeDirection]::In)
+    try {
+      $client.Connect(60000)
+      $ms = [IO.MemoryStream]::new()
+      $client.CopyTo($ms)
+    } finally { $client.Dispose() }
+    $expected = -1; $applied = 0
+    foreach ($l in [Text.Encoding]::UTF8.GetString($ms.ToArray()).Split([char]10)) {
+      if ($l -match '^#count=([0-9]+)$') { $expected = [int]$Matches[1]; continue }
+      $i = $l.IndexOf('=')
+      if ($i -lt 1) { continue }
+      $k = $l.Substring(0, $i)
+      if ($k -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') { continue }
+      Set-Item -Path ('Env:' + $k) -Value $l.Substring($i + 1)
+      $applied++
+    }
+    $ms.Dispose()
+    if ($expected -lt 0 -or $applied -ne $expected) {
+      throw "win-test-run: credential handoff incomplete - expected $expected variable(s), applied $applied"
+    }
+    Remove-Variable ms, l, i, k -ErrorAction SilentlyContinue
+    Write-Host "win-test-run: received $applied forwarded variable(s) from the relay"
+  }
+
   # --- 1. box-wide lock (serialize concurrent runs) --------------------------------
   # A single-holder lock via an exclusively-created file handle; wait up to 30 min for a
   # peer run to finish. Touch-Heartbeat while waiting so the idle-monitor never deallocates

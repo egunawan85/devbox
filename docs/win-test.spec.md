@@ -142,7 +142,12 @@ Each requirement is observable — you can check whether a given setup satisfies
   a stray byte would arrive silently altered and fail just as opaquely. Values interpolated
   into the box-side bootstrap are guarded too — with the flag, a branch name, `CI_DIR`, or
   runner path bearing a quote, backtick, or unintended `$` is refused, since that bootstrap
-  is the process holding the credentials. Without the flag the run is unchanged. Distinct from
+  is the process holding the credentials. Because the tests run as SYSTEM (§X10), which
+  does not inherit the session's environment, the bootstrap also names the forwarded keys
+  (never their values) in `WIN_TEST_FORWARDED_KEYS`, and the box-side runner hands those
+  variables to the SYSTEM run over a **named pipe whose ACL admits only SYSTEM** — random
+  name, created before the run starts and refusing to join an existing pipe of that name —
+  so they still touch no argv and no disk. Without the flag the run is unchanged. Distinct from
   the repo-committed `<repo>/scripts/win-test.env` the box-side runner loads for
   **non-secret** config; that loader skips keys already set, so forwarded values win.
 - **X4** Each project emits a **TRX + console log** under `<repo>/tmp/win-test/`, fetched
@@ -210,6 +215,28 @@ Each requirement is observable — you can check whether a given setup satisfies
 - **X8** Result fetch is **loud**: a failed fetch is reported, and a run that claims pass
   without a TRX from this run fetched locally is reported as a **failure** (green needs
   evidence — X5).
+
+- **X10** The suites run as **SYSTEM**, not as the SSH account. That account is a
+  key-only login with no password behind it — by design: the password Azure requires at
+  create is random and discarded (devbox.spec, `deploy/providers/azure.sh`) — and Windows
+  does not unlock a user's **DPAPI key store** for a session with no password. Any test
+  that imports a certificate with its private key into the user's store then fails
+  `CryptographicException: Access denied` (runegate's co-signer mutual-TLS tests: 44 of
+  them). SYSTEM's key store is protected by the machine, not a password, so it works with
+  no credential stored anywhere. So, invoked over SSH, `win-test-run.ps1` is a **relay**:
+  it registers a one-off scheduled task `win-test-run-<run id>` that runs the same script
+  as SYSTEM (normal priority; a 3-hour execution limit bounds a run whose relay is gone),
+  streams that run's console (`tmp/win-test/runner.console`) to the SSH channel, exits
+  with its exit code, and deletes the task; a task left by a cut-off relay is deleted by
+  the next one unless it is still running. **Everything else runs in the SYSTEM run** —
+  §C1 lock, §C2 heartbeat, LocalDB, builds, tests, §X7a limit, teardown and the §X6
+  sentinel — so the orchestrator-facing contract is unchanged. One account for all of it
+  matters: **LocalDB belongs to the account that starts it**, so `SqlLocalDB start` and
+  the tests must be the same account (SYSTEM's `MSSQLLocalDB` is its own instance, under
+  its own profile). SYSTEM's NuGet global packages folder is pinned to
+  `C:\ci\.win-test\nuget\packages`, because SYSTEM's profile sits under System32, which
+  Windows redirects for 32-bit processes such as the Build Tools MSBuild. The local E2E
+  runner (§X2) is the repo's own script and is not routed through this.
 
 ## I — Invocation & wiring
 
