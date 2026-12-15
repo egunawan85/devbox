@@ -554,7 +554,9 @@ EOF
 # What a Linux test appliance needs beyond the test prerequisites: the directory synced
 # worktrees land in, owned by the login user, and a check that the tools a run leans on
 # are really there (Node and corepack come from first boot; rsync and git carry the
-# sync). Idempotent; a converged box changes nothing.
+# sync), plus PowerShell 7 for projects whose check runs *.ps1 scripts and Pester tests.
+# pwsh is the `powershell` snap, as on the devbox (/snap/bin/pwsh, on PATH for ssh
+# commands via /etc/environment). Idempotent; a converged box changes nothing.
 install_appliance_layout() {
   local host=$1
   [ -n "${CI_DIR:-}" ] || return 0
@@ -566,6 +568,12 @@ set -eu
 me=$(id -un)
 sudo install -d -o "$me" -g "$me" -m 0755 "$CI_DIR"
 install -d -m 0755 "$CI_DIR/.lin-test" "$CI_DIR/.lin-test/runs"
+if snap list powershell >/dev/null 2>&1; then
+  echo "appliance: powershell snap already installed"
+else
+  echo "appliance: installing PowerShell 7 (snap powershell --classic)"
+  sudo snap install powershell --classic
+fi
 bad=0
 check() { if eval "$2" >/dev/null 2>&1; then echo "  ok    $1"; else echo "  FAIL  $1"; bad=$((bad+1)); fi; }
 check "work area $CI_DIR writable"   "test -w '$CI_DIR/.lin-test/runs'"
@@ -575,6 +583,7 @@ check "git"                          "git --version"
 check "rsync"                        "rsync --version"
 check "jq"                           "jq --version"
 check "flock"                        "command -v flock"
+check "pwsh"                         "pwsh -NoProfile -Command '\$PSVersionTable.PSVersion'"
 [ "$bad" -eq 0 ] && echo "verify: all checks passed" || { echo "verify: $bad check(s) failed"; exit 1; }
 EOF
 }

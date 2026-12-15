@@ -247,7 +247,8 @@ What `up` does differently for this profile, because it sets `CREDENTIAL_FREE=1`
   (`devbox -p lin-test ssh` does not forward one either), no session secrets.
 - **No vault**: `up` skips it and `devbox -p lin-test vault …` refuses.
 - **Toolchain** = the test prerequisites below, plus the work area `CI_DIR` (default
-  `/srv/ci`) and a check that node, corepack, git, rsync, jq and flock are present.
+  `/srv/ci`), PowerShell 7 (the `powershell` snap), and a check that node, corepack,
+  git, rsync, jq, flock and pwsh are present.
 - **Idle monitor** (because `IDLE_MINUTES` is set): the VM gets a system-assigned
   identity holding one action — deallocate — on itself, and a systemd timer that uses it
   when no run holds the lock and the box has been idle that long. `systemctl list-timers
