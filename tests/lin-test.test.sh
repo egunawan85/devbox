@@ -165,6 +165,31 @@ run_to_end r-git2 proj gitb one.txt dir/two.txt
 check "it stays one snapshot commit across runs"      'grep -q "^commits=1$" "$CI/.lin-test/runs/r-git2/run.log"'
 check "it has no remote"                              '[ -z "$(git -C "$CI/proj/gitb" remote)" ]'
 
+# The snapshot is exactly the synced list: a tracked-but-ignored file is in, its mode is
+# kept, a stray file on disk is out, a listed name missing from disk is dropped, and the
+# tree id equals the one a real repository with those files gets.
+REF="$SCRATCH/ref"; mkdir -p "$REF/secrets" "$REF/data"
+printf 'secrets/\ndata/\n' > "$REF/.gitignore"
+echo run > "$REF/secrets/seed.sh"; chmod 755 "$REF/secrets/seed.sh"
+: > "$REF/data/.gitkeep"; echo plain > "$REF/plain.txt"; ln -s plain.txt "$REF/link"
+git -C "$REF" init -q . && git -C "$REF" add .gitignore plain.txt link && git -C "$REF" add -f secrets/seed.sh data/.gitkeep \
+  && git -C "$REF" -c user.name=t -c user.email=t@invalid commit -q -m ref
+REF_TREE=$(git -C "$REF" rev-parse 'HEAD^{tree}')
+new_run r-tree proj treeb 'git rev-parse "HEAD^{tree}"; git ls-files -s'
+bash "$RUNNER" "$CI" r-tree >/dev/null 2>&1 &
+wait_state r-tree locked
+D="$CI/proj/treeb"; mkdir -p "$D"
+( cd "$REF" && git ls-files -z ) > "$CI/.lin-test/runs/r-tree/manifest"
+( cd "$REF" && git ls-files -z | rsync -a --from0 --files-from=- ./ "$D/" )
+echo stray > "$D/stray.txt"; printf 'gone.txt\0' >> "$CI/.lin-test/runs/r-tree/manifest"
+touch "$CI/.lin-test/runs/r-tree/synced"
+wait_state r-tree done 60; wait
+check "the snapshot's tree id equals the real repository's" 'grep -qx "$REF_TREE" "$CI/.lin-test/runs/r-tree/run.log"' "want $REF_TREE; got: $(git -C "$D" rev-parse 'HEAD^{tree}' 2>&1)"
+check "git ls-files -s matches line for line"               '[ "$(git -C "$D" ls-files -s)" = "$(git -C "$REF" ls-files -s)" ]' "$(diff <(git -C "$D" ls-files -s) <(git -C "$REF" ls-files -s))"
+check "a tracked file that matches an ignore rule is in"    'git -C "$D" ls-files --error-unmatch data/.gitkeep >/dev/null 2>&1'
+check "an executable keeps mode 100755"                     'git -C "$D" ls-files -s secrets/seed.sh | grep -q "^100755 "'
+check "a file on disk that was not synced is left out"      '! git -C "$D" ls-files --error-unmatch stray.txt >/dev/null 2>&1'
+
 new_run r-clean proj feat 'ls' CLEAN=1
 run_to_end r-clean proj feat keep.txt
 check "--clean wipes the branch folder before the sync" '[ ! -e "$CI/proj/feat/node_modules" ] && [ -f "$CI/proj/feat/keep.txt" ]'

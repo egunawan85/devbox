@@ -86,6 +86,14 @@ Two things about what the box has, which can make a check behave differently the
 - **No git history.** The folder on the box has a stand-in repository holding one
   snapshot commit, so `git ls-files` works, but a check that reads real history or a
   remote will fail there. Report that too.
+- **Same tree as a clean worktree.** The snapshot holds exactly the files that were
+  synced, by name and mode — tracked files that match an ignore rule included. So for a
+  worktree with nothing uncommitted or untracked, `lin-test.sh -- git rev-parse
+  'HEAD^{tree}'` prints the same id as `git rev-parse 'HEAD^{tree}'` in the worktree,
+  and `git ls-files -s` matches line for line: that equality confirms the box tested the
+  contents the commit names. With local changes the ids differ, which is right. It does
+  not hold for submodules, Git LFS, a repository with `core.autocrlf` or
+  `core.fileMode=false`, or tracked files under `tmp/lin-test/` (see the spec, S5a).
 
 - **Nothing built by hand.** The box has only what the command makes. Tests that run
   only when something was built beforehand on the machine — a local Docker image, a

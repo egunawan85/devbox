@@ -98,10 +98,20 @@ Each requirement is observable — you can check whether a given setup satisfies
   before the files, and a sync that is given up on partway is added to the branch's
   record, so files it did deliver are still reconciled by the next run. `--clean` wipes
   the folder first.
-- **S5** The folder holds a **stand-in git repository**: one snapshot commit of what is
-  there, re-made each run, with no history, no remote and no credentials — so a check
-  that asks git for the project's files works. A check that needs real history or a
-  remote fails there, and that is a finding to report, not something to work around.
+- **S5** The folder holds a **stand-in git repository**: one snapshot commit, re-made each
+  run, with no history, no remote and no credentials — so a check that asks git for the
+  project's files works. A check that needs real history or a remote fails there, and
+  that is a finding to report, not something to work around.
+- **S5a** The snapshot holds **exactly the files the run synced** (§S1's list), by name
+  and with their modes — a file the real repository tracks despite an ignore rule
+  included, a file on the box's disk that was not synced left out. So for a **clean
+  worktree** the box's `git rev-parse 'HEAD^{tree}'` equals the worktree's, and
+  `git ls-files -s` matches line for line; callers rely on that equality to confirm
+  the box tested the contents a commit names. With uncommitted or untracked files the
+  ids differ, as they should. It cannot hold for submodules (a folder is synced, not a
+  commit pointer), Git LFS or other clean filters (not installed on the box), a
+  worktree whose repository sets `core.autocrlf` or `core.fileMode=false`, or tracked
+  files under `tmp/lin-test/` (never synced).
 - **S6** Folders are **self-garbage-collected** each run, under the lock: drop those
   unused for more than `CI_RETAIN_DAYS` (default 14) and those of the run's own
   repository whose branch no longer exists there; evict least-recently-used first while

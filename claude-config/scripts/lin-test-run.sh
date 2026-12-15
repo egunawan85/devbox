@@ -190,16 +190,33 @@ fi
 
 # A check may ask git what the project's files are (`git ls-files`), and the worktree's
 # own .git cannot be synced — in a linked worktree it is a pointer into another checkout.
-# So the folder gets a stand-in repository: one snapshot commit of exactly what is here,
-# re-made each run. It has no history, no remote and no credentials; a check that needs
-# real history will fail here, and that is a finding to report, not something to fake.
+# So the folder gets a stand-in repository: one snapshot commit, re-made each run. It has
+# no history, no remote and no credentials; a check that needs real history will fail
+# here, and that is a finding to report, not something to fake.
+# The commit holds exactly the files this run synced — the manifest, by name — never
+# "whatever is on disk": the index is emptied and refilled from that list. update-index
+# takes the names literally (no pathspec globbing) and ignores .gitignore, so a file the
+# real repository tracks despite an ignore rule (added with -f) is here too, with the
+# mode rsync carried over; a listed name not on disk is dropped. For a clean worktree
+# this makes HEAD^{tree} here equal the worktree's own HEAD^{tree} — callers rely on that
+# (commands/lin-test.md, spec S5). Without a manifest it falls back to `add -A`.
 # (Lock descriptor closed and automatic gc off: git must not leave a background process
 # holding the box's lock after this run.)
 (
   cd "$DEST" || exit 1
   [ -d .git ] || git init -q . || exit 1
   g() { git -c user.name=lin-test -c user.email=lin-test@invalid -c core.hooksPath=/dev/null -c commit.gpgsign=false -c gc.auto=0 -c maintenance.auto=false "$@"; }
-  g add -A || exit 1
+  if [ -f "$RUNDIR/manifest" ]; then
+    g read-tree --empty || exit 1
+    # A real directory (a submodule's folder) cannot be an index entry and would make
+    # update-index refuse the whole list, so it is left out; a symlink to one is kept.
+    while IFS= read -r -d '' p; do
+      [ -d "$p" ] && [ ! -L "$p" ] && continue
+      printf '%s\0' "$p"
+    done < "$RUNDIR/manifest" | g update-index -z --add --remove --stdin || exit 1
+  else
+    g add -A || exit 1
+  fi
   if git rev-parse -q --verify HEAD >/dev/null 2>&1; then
     g commit -q --amend --allow-empty --no-verify -m "lin-test snapshot"
   else
