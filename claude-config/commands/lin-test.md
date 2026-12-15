@@ -30,6 +30,14 @@ has a `check` script. If the project says neither, the run is refused: give a co
 after `--` rather than guessing one silently. Anything after `--` is run instead, e.g.
 `/lin-test -- corepack pnpm test`.
 
+The words after `--` are joined into one line that the **box's shell reads again** — that
+is what lets `-- corepack pnpm install && corepack pnpm check` chain on the box. So your
+own shell's quotes are gone by then, and a `$` meant for the box is expanded there to
+nothing: `-- pwsh -NoProfile -Command '$PSVersionTable.PSVersion'` reaches PowerShell as
+`.PSVersion` and fails. Give such a command as one string, with the `$` escaped and the
+quotes the box needs inside it:
+`-- "pwsh -NoProfile -Command '\$PSVersionTable.PSVersion'"` (or `--cmd "…"` likewise).
+
 What the script does:
 
 - chooses one of the test boxes (`lin-test`, `lin-test-2`): one no run is using — the
