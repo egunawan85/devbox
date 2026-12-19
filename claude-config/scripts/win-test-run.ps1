@@ -8,9 +8,13 @@
   Invoked over SSH by claude-config/scripts/win-test.sh (the Linux orchestrator). It never
   starts or stops the VM — lifecycle is the idle-monitor's job (spec §L). Responsibilities:
 
-    1. Acquire a box-wide lock. The integration suites share a single (localdb)\MSSQLLocalDB
-       with a fixed 'TestRunegate' catalog, so two runs at once would clobber the same DB.
-       Concurrent invocations queue here rather than corrupt each other.
+    1. Acquire a box-wide lock. Every run uses the one (localdb)\MSSQLLocalDB instance, and a
+       repo's test catalogs have fixed names, so two runs of the same repo at once (two
+       branches, say) would drop and rebuild each other's databases. Concurrent invocations
+       queue here rather than corrupt each other. Within one run, a repo may let its test
+       projects run side by side (LANES below): that is safe only because the repo's
+       projects use catalogs and server logins of their own, which the repo vouches for by
+       opting in.
     2. Ensure LocalDB is up (SqlLocalDB start MSSQLLocalDB).
     3. dotnet test the suite's projects, emitting a TRX + console log into
        <RepoDir>/tmp/win-test/ (win-test.sh rsyncs that back). Each project is routed
@@ -48,6 +52,21 @@
 
   The summary is also carried in done.json, so the orchestrator can report the verdict
   without parsing the console log at all.
+
+  LANES. A repo can let several of its test projects run at once by setting
+  WIN_TEST_LANES=<n> in its scripts/win-test.env (capped at the box's processor count).
+  Unset, or 1, the projects run one after another exactly as before. With n > 1:
+    - the selected SDK-style projects are built once, together, through a throwaway
+      solution (one `dotnet build`, so shared projects are built once and never by two
+      builds at the same moment), and every project is then tested --no-build;
+    - up to n projects run at a time, in the usual order, each in its own child process
+      whose output goes only to its own <name>.log;
+    - each project's log, its WIN-TEST-PROJECT line and the summary are printed in the
+      usual order, as soon as that project and every one before it have finished, so the
+      results have the same shape as a one-at-a-time run.
+  In both modes the per-project time limit stops only that project's own processes: those
+  Windows records as descended from the process the project was started in, and started
+  since the project began.
 
   WHICH ACCOUNT RUNS THE TESTS. The SSH session is a key-only login with no password behind
   it (the box account's password is random and discarded at create). Windows will not unlock
@@ -106,6 +125,8 @@ $script:err = $null
 # null on paths that never reach a verdict — a lock timeout or a build throw — so the
 # orchestrator prints nothing rather than a summary of a run that did not happen.
 $script:summary = $null
+# The projects running in lanes, if any (see LANES above), so teardown can stop them.
+$script:laneSlots = $null
 
 # Appliance state lives outside any one branch dir so it survives GC and --clean.
 $StateDir  = 'C:\ci\.win-test'
@@ -120,6 +141,51 @@ $results = Join-Path $RepoDir 'tmp\win-test'
 New-Item -ItemType Directory -Force -Path $results | Out-Null
 
 function Touch-Heartbeat { Set-Content -Path $Heartbeat -Value (Get-Date -Format o) }
+
+# A project's own processes, for the per-project time limit. Windows records each process's
+# parent, so a project's processes are the tree below the process it was started in. A
+# child counts only if it started no earlier than the parent it names (a dead parent's id
+# can be reused by an unrelated process) and, at the end, only if it started since the
+# project began. sqlservr is never stopped: LocalDB serves every project and is stopped
+# once, at teardown. Kept as text so the watchdog thread jobs can define the same functions.
+$TreeFunctions = @'
+function Get-ProcessTree([int] $RootPid, [datetime] $Since) {
+  $all = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId, ParentProcessId, CreationDate, Name -ErrorAction SilentlyContinue)
+  $byParent = @{}
+  foreach ($p in $all) {
+    $k = [int]$p.ParentProcessId
+    if (-not $byParent.ContainsKey($k)) { $byParent[$k] = [Collections.Generic.List[object]]::new() }
+    $byParent[$k].Add($p)
+  }
+  $root = @($all | Where-Object { [int]$_.ProcessId -eq $RootPid }) | Select-Object -First 1
+  if (-not $root) { return @() }
+  $found = [Collections.Generic.List[object]]::new()
+  $queue = [Collections.Generic.Queue[object]]::new()
+  $queue.Enqueue($root)
+  while ($queue.Count -gt 0) {
+    $parent = $queue.Dequeue()
+    $kids = $byParent[[int]$parent.ProcessId]
+    if (-not $kids) { continue }
+    foreach ($c in $kids) {
+      if ([int]$c.ProcessId -eq [int]$parent.ProcessId) { continue }
+      if ($c.CreationDate -lt $parent.CreationDate) { continue }
+      $found.Add($c)
+      $queue.Enqueue($c)
+    }
+  }
+  return @($found | Where-Object { $_.CreationDate -ge $Since })
+}
+function Stop-ProcessTree([int] $RootPid, [datetime] $Since, [string[]] $Names = @(), [switch] $IncludeRoot) {
+  foreach ($p in @(Get-ProcessTree -RootPid $RootPid -Since $Since)) {
+    $n = [IO.Path]::GetFileNameWithoutExtension([string]$p.Name)
+    if ($n -like 'sqlservr') { continue }
+    if ($Names.Count -gt 0 -and -not @($Names | Where-Object { $n -like $_ })) { continue }
+    Stop-Process -Id ([int]$p.ProcessId) -Force -ErrorAction SilentlyContinue
+  }
+  if ($IncludeRoot) { Stop-Process -Id $RootPid -Force -ErrorAction SilentlyContinue }
+}
+'@
+. ([scriptblock]::Create($TreeFunctions))
 
 # --- 0. the run happens as SYSTEM (see WHICH ACCOUNT RUNS THE TESTS, above) ----------
 # Over SSH this script relays: it hands the run to a one-off SYSTEM scheduled task running
@@ -501,6 +567,23 @@ try {
   }
   Write-Host "win-test-run: per-project time limit ${ProjectTimeoutSec}s"
 
+  # --- lanes: how many projects may run at once (see LANES above) ----------------------
+  # The repo's opt-in, from its scripts/win-test.env. Anything but a whole number >= 1 is
+  # ignored, aloud, and the run goes one project at a time: the safe default, never a
+  # reason to fail. More lanes than processors only adds contention, so it is capped there.
+  $lanes = 1
+  if ($env:WIN_TEST_LANES) {
+    $parsedLanes = 0
+    if ([int]::TryParse($env:WIN_TEST_LANES, [ref]$parsedLanes) -and $parsedLanes -ge 1) {
+      $cores = [Math]::Max(1, [Environment]::ProcessorCount)
+      $lanes = [Math]::Min($parsedLanes, $cores)
+      if ($lanes -lt $parsedLanes) { Write-Host "win-test-run: WIN_TEST_LANES=$parsedLanes capped at $lanes, the box's processor count" }
+    }
+    else { Write-Host "win-test-run: ignoring WIN_TEST_LANES='$($env:WIN_TEST_LANES)' (not a whole number of 1 or more); running one project at a time" }
+  }
+  $lanes = [Math]::Min($lanes, @($projects).Count)
+  if ($lanes -gt 1) { Write-Host "win-test-run: up to $lanes projects at a time (WIN_TEST_LANES)" }
+
   # Shape check. SDK-style is any of the three spellings MSBuild accepts: an Sdk attribute
   # on the root <Project>, an <Import Sdk="..."/>, or a <Sdk Name="..."/> child. A file
   # that is none of those is classic. Regex rather than [xml]: a csproj that will not
@@ -686,8 +769,71 @@ try {
     Write-Host "win-test-run: excluding $($gitDependentClasses.Count) test class(es) by name (tests that need the .git dir the sync omits, plus any listed in WIN_TEST_EXCLUDE_CLASSES): $($gitDependentClasses -join ', ')"
   }
 
+  # --- one project's result (both modes) ------------------------------------------------
+  # Reads the project's TRX, applies the verdict rules and prints its WIN-TEST-PROJECT line.
+  # $OutputText is the project's own console output from this run, read for a host crash.
   $failed = 0
+  function Complete-Project([string] $Name, [int] $RcTest, [bool] $Stalled, [string] $OutputText) {
+    $trx = Join-Path $results "$Name.trx"
+    if ($Stalled) {
+      $RcTest = 124
+      Write-Host "win-test-run: $Name was still running at the ${ProjectTimeoutSec}s per-project limit, so its test processes were stopped. This is a stall, not a test verdict; the counts below are whatever finished first."
+    }
+    # A project that discovers/executes zero tests must FAIL the run (spec §X5: a run that
+    # could not execute is a loud failure, never a silent pass) — vstest exits 0 for it.
+    $executed = 0; $passed = 0; $failedTests = 0; $total = 0
+    if (Test-Path $trx) {
+        $counters    = ([xml](Get-Content $trx)).TestRun.ResultSummary.Counters
+        $executed    = [int]$counters.executed
+        $passed      = [int]$counters.passed
+        $failedTests = [int]$counters.failed
+        $total       = [int]$counters.total
+    }
+    # 'total' counts what was DISCOVERED, 'executed' what actually ran, so the difference
+    # is everything skipped — [Fact(Skip=...)] and anything the --filter above removed.
+    $skipped = [Math]::Max(0, $total - $executed)
+    $projOk  = $true
+    if ($RcTest -ne 0) { $script:failed++; $projOk = $false }
+    elseif ($executed -eq 0) { Write-Host "win-test-run: $Name executed ZERO tests — failing loud (spec X5)"; $script:failed++; $projOk = $false }
+    # A test host that crashes mid-run (a background thread throwing, say) aborts the run:
+    # every counter is green, only the exit code is red, and the tests the host never
+    # reached are simply missing from the counts. Say so, so the reader looks at the crash
+    # in the log instead of hunting a failing test, and doesn't take the pass count for the
+    # whole project.
+    if ($RcTest -ne 0 -and -not $Stalled -and $failedTests -eq 0 -and $passed -gt 0 -and
+        ($OutputText -match 'Test host process crashed')) {
+      Write-Host "win-test-run: $Name — no test failed, but its test host crashed and the run was aborted, so tests after the crash did not run (see $Name.log). Counted as a failure."
+    }
+    # One machine-readable line per project, so a reader never has to correlate a
+    # Passed!/Failed! console line with the project that produced it.
+    Write-Host ("WIN-TEST-PROJECT name={0} rc={1} passed={2} failed={3} skipped={4} total={5} stalled={6}" -f `
+                $Name, $RcTest, $passed, $failedTests, $skipped, $total, [int]$Stalled)
+    return [pscustomobject]@{
+        Name = $Name; Ok = $projOk; Passed = $passed; Failed = $failedTests
+        Skipped = $skipped; Total = $total; Stalled = $Stalled
+    }
+  }
+
+  # The time-limit watchdog. A thread job inside this process — not a child process, so it
+  # holds none of the SSH session's handles — sleeps out the limit. If the work is still
+  # running then, it records the stall and stops the test processes below $RootPid that
+  # started since $Since: test hosts first, which is what lets `dotnet test` itself return,
+  # then after a grace period any dotnet process still left (a hung build or vstest).
+  function Start-Watchdog([int] $RootPid, [datetime] $Since, [string] $Marker) {
+    Start-ThreadJob -ArgumentList $ProjectTimeoutSec, $Since, $Marker, $RootPid, $TreeFunctions -ScriptBlock {
+      param($limitSec, $since, $marker, $rootPid, $treeFunctions)
+      . ([scriptblock]::Create($treeFunctions))
+      Start-Sleep -Seconds $limitSec
+      Set-Content -Path $marker -Value (Get-Date -Format o)
+      Stop-ProcessTree -RootPid $rootPid -Since $since -Names 'testhost*', 'vstest.console'
+      Start-Sleep -Seconds 30
+      Stop-ProcessTree -RootPid $rootPid -Since $since -Names 'dotnet'
+    }
+  }
+
   $projectStats = @()
+  if ($lanes -le 1) {
+  # --- one project at a time (the default) ----------------------------------------------
   foreach ($p in $projects) {
     $name = [IO.Path]::GetFileNameWithoutExtension($p.Name)
     # By shape (see 3 above), never by suite name. Classic projects were prebuilt by the
@@ -708,28 +854,12 @@ try {
     $trx = Join-Path $results "$name.trx"
     Remove-Item $trx -Force -ErrorAction SilentlyContinue
 
-    # The per-project watchdog. A thread job inside this process — not a child process, so it
-    # holds none of the SSH session's handles — sleeps out the limit. If the project is still
-    # running then, it records the stall and stops the test processes this project started:
-    # test hosts first, which is what lets `dotnet test` itself return, then after a grace
-    # period any dotnet process still left from the project (a hung build or vstest). Start
-    # time is the ownership test: the box lock means this runner is the only one here, so
-    # anything started since the project began belongs to it.
+    # The per-project watchdog (Start-Watchdog above). `dotnet test` is a direct child of this
+    # runner and only one project runs at a time, so this project's processes are the ones
+    # below the runner that started since the project began.
     $stallMarker = Join-Path $results "$name.stalled"
     Remove-Item $stallMarker -Force -ErrorAction SilentlyContinue
-    $watchdog = Start-ThreadJob -ArgumentList $ProjectTimeoutSec, (Get-Date), $stallMarker, $PID -ScriptBlock {
-      param($limitSec, $since, $marker, $runnerPid)
-      function Stop-StartedSince([string[]] $names) {
-        Get-Process -Name $names -ErrorAction SilentlyContinue |
-          Where-Object { $_.Id -ne $runnerPid -and $(try { $_.StartTime -ge $since } catch { $false }) } |
-          Stop-Process -Force -ErrorAction SilentlyContinue
-      }
-      Start-Sleep -Seconds $limitSec
-      Set-Content -Path $marker -Value (Get-Date -Format o)
-      Stop-StartedSince @('testhost*', 'vstest.console')
-      Start-Sleep -Seconds 30
-      Stop-StartedSince @('dotnet')
-    }
+    $watchdog = Start-Watchdog -RootPid $PID -Since (Get-Date) -Marker $stallMarker
     $projOut = $null
     & dotnet test $p.FullName @buildArgs --nologo @projAdapter @filterArgs `
         --logger "trx;LogFileName=$name.trx" --results-directory $results `
@@ -738,44 +868,180 @@ try {
     $stalled = Test-Path $stallMarker
     Stop-Job -Job $watchdog -ErrorAction SilentlyContinue
     Remove-Job -Job $watchdog -Force -ErrorAction SilentlyContinue
-    if ($stalled) {
-      $rcTest = 124
-      Write-Host "win-test-run: $name was still running at the ${ProjectTimeoutSec}s per-project limit, so its test processes were stopped. This is a stall, not a test verdict; the counts below are whatever finished first."
-    }
-    # A project that discovers/executes zero tests must FAIL the run (spec §X5: a run that
-    # could not execute is a loud failure, never a silent pass) — vstest exits 0 for it.
-    $executed = 0; $passed = 0; $failedTests = 0; $total = 0
-    if (Test-Path $trx) {
-        $counters    = ([xml](Get-Content $trx)).TestRun.ResultSummary.Counters
-        $executed    = [int]$counters.executed
-        $passed      = [int]$counters.passed
-        $failedTests = [int]$counters.failed
-        $total       = [int]$counters.total
-    }
-    # 'total' counts what was DISCOVERED, 'executed' what actually ran, so the difference
-    # is everything skipped — [Fact(Skip=...)] and anything the --filter above removed.
-    $skipped = [Math]::Max(0, $total - $executed)
-    $projOk  = $true
-    if ($rcTest -ne 0) { $failed++; $projOk = $false }
-    elseif ($executed -eq 0) { Write-Host "win-test-run: $name executed ZERO tests — failing loud (spec X5)"; $failed++; $projOk = $false }
-    # A test host that crashes mid-run (a background thread throwing, say) aborts the run:
-    # every counter is green, only the exit code is red, and the tests the host never
-    # reached are simply missing from the counts. Say so, so the reader looks at the crash
-    # in the log instead of hunting a failing test, and doesn't take the pass count for the
-    # whole project.
-    if ($rcTest -ne 0 -and -not $stalled -and $failedTests -eq 0 -and $passed -gt 0 -and
-        (($projOut | Out-String) -match 'Test host process crashed')) {
-      Write-Host "win-test-run: $name — no test failed, but its test host crashed and the run was aborted, so tests after the crash did not run (see $name.log). Counted as a failure."
-    }
-    # One machine-readable line per project, so a reader never has to correlate a
-    # Passed!/Failed! console line with the project that produced it.
-    Write-Host ("WIN-TEST-PROJECT name={0} rc={1} passed={2} failed={3} skipped={4} total={5} stalled={6}" -f `
-                $name, $rcTest, $passed, $failedTests, $skipped, $total, [int]$stalled)
-    $projectStats += [pscustomobject]@{
-        Name = $name; Ok = $projOk; Passed = $passed; Failed = $failedTests
-        Skipped = $skipped; Total = $total; Stalled = $stalled
-    }
+    $projectStats += Complete-Project -Name $name -RcTest $rcTest -Stalled $stalled -OutputText ($projOut | Out-String)
     Touch-Heartbeat
+  }
+  }
+  else {
+  # --- several projects at a time (WIN_TEST_LANES, see LANES above) ----------------------
+  # Build first, once. Projects that build themselves under `dotnet test` would each build
+  # the shared projects they reference, and two builds writing the same obj\ and bin\ at
+  # the same moment clash. So the SDK-style projects that would have built themselves go
+  # into one throwaway solution and one `dotnet build`, which builds each shared project
+  # once; every project is then tested --no-build. (Not the Build Tools MSBuild of 3a/3b:
+  # it cannot load an SDK newer than itself.) Classic and repo-prebuilt projects are built
+  # already. A failed or stalled build fails the run with no verdict: nothing was tested.
+  $toBuild = @(if (-not $prebuilt) { $sdkStyle })
+  if ($toBuild.Count -gt 0) {
+    $buildDir = Join-Path $RepoDir 'tmp\win-test-build'
+    $buildLog = Join-Path $results 'build.log'
+    Remove-Item $buildDir -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
+    & dotnet new sln --name win-test-lanes --output $buildDir *>&1 | Tee-Object -FilePath $buildLog -Append
+    if ($LASTEXITCODE -ne 0) { throw "win-test-run: could not make the build-first solution (dotnet new sln exit $LASTEXITCODE)" }
+    $lanesSln = Get-ChildItem -Path $buildDir -File |
+                  Where-Object { $_.Name -in @('win-test-lanes.sln', 'win-test-lanes.slnx') } | Select-Object -First 1
+    if (-not $lanesSln) { throw "win-test-run: dotnet new sln made no win-test-lanes solution in $buildDir" }
+    & dotnet sln $lanesSln.FullName add --in-root @($toBuild | ForEach-Object { $_.FullName }) *>&1 |
+      Tee-Object -FilePath $buildLog -Append
+    if ($LASTEXITCODE -ne 0) { throw "win-test-run: could not add the projects to the build-first solution (dotnet sln add exit $LASTEXITCODE)" }
+    Touch-Heartbeat
+
+    Write-Host "win-test-run: dotnet build of the $($toBuild.Count) sdk-style project(s), once, before testing up to $lanes at a time"
+    # The build gets the per-project limit too: today a hung build is caught by it.
+    $buildMarker = Join-Path $results 'build.stalled'
+    Remove-Item $buildMarker -Force -ErrorAction SilentlyContinue
+    $watchdog = Start-Watchdog -RootPid $PID -Since (Get-Date) -Marker $buildMarker
+    & dotnet build $lanesSln.FullName --nologo *>&1 | Tee-Object -FilePath $buildLog -Append
+    $rcBuild      = $LASTEXITCODE
+    $buildStalled = Test-Path $buildMarker
+    Stop-Job -Job $watchdog -ErrorAction SilentlyContinue
+    Remove-Job -Job $watchdog -Force -ErrorAction SilentlyContinue
+    if ($buildStalled) { throw "win-test-run: the build-first step was still running at the ${ProjectTimeoutSec}s limit and was stopped; no project was tested" }
+    if ($rcBuild -ne 0) { throw "win-test-run: the build-first step failed (dotnet build exit $rcBuild); no project was tested — see build.log" }
+    Touch-Heartbeat
+  }
+
+  # Each project runs in a child pwsh of its own, which runs `dotnet test` with the same
+  # arguments the one-at-a-time path uses (plus --no-build) and appends its output to the
+  # project's own log. The child's process id is the root of the project's process tree,
+  # which is what the time limit stops. Its arguments travel as -EncodedCommand, so nothing
+  # needs quoting for its command line; the environment (repo env, forwarded credentials)
+  # is inherited, never written into the command.
+  function ConvertTo-PsLiteral([string] $s) { "'" + ($s -replace "'", "''") + "'" }
+  $pwshExe = (Get-Process -Id $PID).Path
+  function Start-LaneProject($Slot) {
+    $testArgs = @('test', $Slot.Project.FullName, '--no-build', '--no-restore', '--nologo')
+    if (-not $Slot.IsSdk) { $testArgs += $adapterArgs }
+    $testArgs += $filterArgs
+    $testArgs += @('--logger', "trx;LogFileName=$($Slot.Name).trx", '--results-directory', $results)
+    # MSBUILDDISABLENODEREUSE: an MSBuild worker left over from one project and picked up by
+    # another would sit outside the second project's process tree, out of reach of its
+    # time limit. Anything the child itself fails on goes into the project's log, which is
+    # where a reader looks, and exits non-zero.
+    $logLit = ConvertTo-PsLiteral $Slot.Log
+    $cmd = @(
+      '$ErrorActionPreference = ''Stop'''
+      '$env:MSBUILDDISABLENODEREUSE = ''1'''
+      'try {'
+      ('  & dotnet ' + (($testArgs | ForEach-Object { ConvertTo-PsLiteral $_ }) -join ' ') +
+       ' *>&1 | Tee-Object -FilePath ' + $logLit + ' -Append | Out-Null')
+      '} catch {'
+      ('  Add-Content -Path ' + $logLit + ' -Value ("win-test-run: running this project failed: " + $_)')
+      '  exit 1'
+      '}'
+      'if ($null -eq $LASTEXITCODE) { exit 1 } else { exit $LASTEXITCODE }'
+    ) -join "`n"
+    $psi = [Diagnostics.ProcessStartInfo]::new($pwshExe)
+    foreach ($a in @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand',
+                     [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd)))) { $psi.ArgumentList.Add($a) }
+    $psi.UseShellExecute  = $false
+    $psi.WorkingDirectory = (Get-Location).ProviderPath
+    # Pipes of its own, drained and discarded (its output is in its log). Inheriting this
+    # runner's stdout instead would let any process the project leaves behind hold the
+    # SYSTEM task's console open after the run (the §X6 hang, one level down).
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError  = $true
+    $psi.RedirectStandardInput  = $true
+    # Where this run's output starts: the log is appended to across runs, as on the
+    # one-at-a-time path, and only this run's part is printed and read for a host crash.
+    $Slot.LogStart = if (Test-Path $Slot.Log) { (Get-Item $Slot.Log).Length } else { 0L }
+    # Taken before the start, so every process of the project started since it.
+    $Slot.Started = Get-Date
+    $Slot.Proc    = [Diagnostics.Process]::Start($psi)
+    $Slot.Proc.StandardInput.Close()
+    $Slot.Proc.BeginOutputReadLine()
+    $Slot.Proc.BeginErrorReadLine()
+    Write-Host "win-test-run:   started $($Slot.Name)"
+  }
+  # This run's part of a log. Shared read: nothing should still be writing it, but a
+  # lingering process the time limit missed must not make the read throw.
+  function Read-LogSince([string] $Path, [long] $Offset) {
+    if (-not (Test-Path $Path)) { return '' }
+    $fs = [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite, Delete')
+    try {
+      if ($fs.Length -le $Offset) { return '' }
+      $null = $fs.Seek($Offset, 'Begin')
+      $reader = [IO.StreamReader]::new($fs, [Text.UTF8Encoding]::new($false))
+      return $reader.ReadToEnd()
+    } finally { $fs.Dispose() }
+  }
+
+  $script:laneSlots = @(foreach ($p in $projects) {
+    $isSdk = $sdkStyle.FullName -contains $p.FullName
+    $name  = [IO.Path]::GetFileNameWithoutExtension($p.Name)
+    [pscustomobject]@{
+      Name = $name; Project = $p; IsSdk = $isSdk; Shape = $(if ($isSdk) { 'sdk-style' } else { 'classic' })
+      Log = (Join-Path $results "$name.log"); LogStart = 0L
+      Proc = $null; Started = $null; Stalled = $false; KillAt = $null; Done = $false; Rc = 1
+    }
+  })
+  # Every TRX cleared up front, for the reason given on the one-at-a-time path.
+  foreach ($s in $script:laneSlots) { Remove-Item (Join-Path $results "$($s.Name).trx") -Force -ErrorAction SilentlyContinue }
+
+  $slotCount = $script:laneSlots.Count
+  $next = 0; $report = 0; $lastBeat = Get-Date
+  while ($report -lt $slotCount) {
+    # Start projects, in the usual order, while a lane is free.
+    while ($next -lt $slotCount -and
+           @($script:laneSlots | Where-Object { $_.Proc -and -not $_.Done }).Count -lt $lanes) {
+      Start-LaneProject $script:laneSlots[$next]
+      $next++
+    }
+    # Collect the finished, and hold each running project to its own limit, counted from
+    # when it started: test hosts first, then after 30 s everything left of its tree.
+    $now = Get-Date
+    foreach ($s in @($script:laneSlots | Where-Object { $_.Proc -and -not $_.Done })) {
+      if ($s.Proc.HasExited) {
+        # ExitCode, not WaitForExit(): with the pipes redirected, the no-argument wait also
+        # waits for them to close, which a process the project left behind could hold off.
+        $s.Rc   = $s.Proc.ExitCode
+        $s.Done = $true
+        Write-Host ("win-test-run:   finished {0} (rc {1}, {2:N0}s)" -f $s.Name, $s.Rc, ($now - $s.Started).TotalSeconds)
+      }
+      elseif (-not $s.Stalled -and ($now - $s.Started).TotalSeconds -ge $ProjectTimeoutSec) {
+        $s.Stalled = $true
+        $s.KillAt  = $now.AddSeconds(30)
+        Write-Host "win-test-run:   $($s.Name) reached the ${ProjectTimeoutSec}s per-project limit; stopping its test hosts"
+        Stop-ProcessTree -RootPid $s.Proc.Id -Since $s.Started -Names 'testhost*', 'vstest.console'
+      }
+      elseif ($s.Stalled -and $now -ge $s.KillAt) {
+        Stop-ProcessTree -RootPid $s.Proc.Id -Since $s.Started -IncludeRoot
+        $s.KillAt = $now.AddSeconds(30)
+      }
+    }
+    # Report, in the usual order, every project whose turn has come.
+    while ($report -lt $slotCount -and $script:laneSlots[$report].Done) {
+      $s = $script:laneSlots[$report]
+      Write-Host "win-test-run: dotnet test $($s.Name) ($($s.Shape))"
+      $text = Read-LogSince -Path $s.Log -Offset $s.LogStart
+      if ($text) {
+        Write-Host -NoNewline $text
+        if (-not $text.EndsWith("`n")) { Write-Host '' }
+      }
+      $projectStats += Complete-Project -Name $s.Name -RcTest $s.Rc -Stalled $s.Stalled -OutputText $text
+      $report++
+    }
+    if (((Get-Date) - $lastBeat).TotalSeconds -ge 30) { Touch-Heartbeat; $lastBeat = Get-Date }
+    if ($report -lt $slotCount) { Start-Sleep -Milliseconds 500 }
+  }
+  Touch-Heartbeat
+  }
+
+  # Every selected project must have a result line: a project that never ran must never be
+  # left out of the count and read as a pass.
+  if (@($projectStats).Count -ne @($projects).Count) {
+    throw ("win-test-run: {0} project(s) were selected but {1} reported a result" -f @($projects).Count, @($projectStats).Count)
   }
 
   if ($failed -gt 0) { Write-Host "win-test-run: $failed project(s) failed."; $script:rc = 1 }
@@ -817,6 +1083,20 @@ finally {
   # sqlservr.exe holds the SSH session's stdio open, which is exactly the hang this
   # teardown prevents. Stop only — never delete the instance; that would discard the
   # warm TestRunegate catalog the deallocate-not-destroy lifecycle keeps (spec §L5).
+  #
+  # First, any project still running in a lane — the run is ending early (a throw) — is
+  # stopped, its whole tree: it must not outlive the lock, or keep testing against a LocalDB
+  # that is about to stop, or hold the SSH session's handles.
+  if ($script:laneSlots) {
+    foreach ($s in $script:laneSlots) {
+      try {
+        if ($s.Proc -and -not $s.Proc.HasExited) {
+          Write-Host "win-test-run: stopping $($s.Name), still running as the run ends"
+          Stop-ProcessTree -RootPid $s.Proc.Id -Since $s.Started -IncludeRoot
+        }
+      } catch { Write-Host "win-test-run: couldn't stop $($s.Name) ($_)" }
+    }
+  }
   try {
     Write-Host "win-test-run: stopping MSSQLLocalDB…"
     & SqlLocalDB stop MSSQLLocalDB | Out-Null

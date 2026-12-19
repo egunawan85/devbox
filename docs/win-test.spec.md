@@ -55,9 +55,10 @@ Each requirement is observable — you can check whether a given setup satisfies
 ## C — Concurrency
 
 - **C1** Test runs are **serialized by a box-wide lock**. Rationale: the integration
-  suites share a single `(localdb)\MSSQLLocalDB` with a fixed `TestRunegate` catalog;
-  two runs at once would clobber the same DB. Concurrent invocations **queue** (FIFO),
-  they do not fail.
+  suites share a single `(localdb)\MSSQLLocalDB`, and a repo's test catalogs have fixed
+  names, so two runs of the same repo at once (two branches, say) would drop and rebuild
+  each other's databases. Concurrent invocations **queue** (FIFO), they do not fail.
+  Within one run, a repo may opt its projects into running side by side (§X7b).
 - **C2** Each run maintains a **heartbeat** (updated while holding *and* while waiting for
   the lock) that L3/L4 read. A queued run keeps the box alive.
 - **C3** Lock acquisition **times out** (30 min) rather than hanging forever, surfacing a
@@ -205,13 +206,33 @@ Each requirement is observable — you can check whether a given setup satisfies
   message.
 - **X7a** Behind that backstop, the box-side runner gives **each test project its own time
   limit** (`WIN_TEST_PROJECT_TIMEOUT`, default 600 s, or the repo's value in
-  `scripts/win-test.env`). A project still running at the limit has the test processes it
-  started stopped — test hosts first, then any leftover `dotnet` — is reported
+  `scripts/win-test.env`). A project still running at the limit has **its own** test
+  processes stopped — test hosts first, then after 30 s the rest — is reported
   `stalled=1` with rc 124 in its §X9 line, and the run **moves on to the next project**.
   A stall is never a verdict. The motivating case: a unit test host that crashed on a
   background thread partway through its run sat idle for 27 minutes, and every
-  project queued behind it waited too. The limit is enforced from a thread job inside the
-  runner, which holds none of the SSH session's handles (§X6).
+  project queued behind it waited too. "Its own" means the processes Windows records as
+  descended from the process the project was started in (each child started no earlier
+  than the parent it names, so a reused process id never counts) and started since the
+  project began; `sqlservr` is never stopped. Run one at a time, the project is started
+  by the runner itself and the limit is enforced from a thread job inside the runner,
+  which holds none of the SSH session's handles (§X6); in lanes (§X7b) the runner's own
+  loop enforces it on each project's process.
+- **X7b** **Lanes, by the repo's opt-in.** A repo may set `WIN_TEST_LANES=<n>` in
+  `scripts/win-test.env` to run up to `n` of its test projects at once (capped at the
+  box's processor count; unset, `1` or not a whole number runs them one at a time, as
+  before). Only the repo can know its projects use catalogs and server logins of their
+  own, so it is never set from the orchestrator. With lanes on: the SDK-style projects
+  that would have built themselves are built **first, once, together** — one
+  `dotnet build` of a throwaway solution listing exactly them, so shared projects are never
+  built by two builds at the same moment — under the §X7a limit, and a failed or stalled
+  build fails the run with no verdict; every project is then tested `--no-build`, each in
+  a child process of its own whose output goes only to its own log; projects start in the
+  usual order; and each project's log, its §X9 line and the summary are printed **in the
+  usual order**, as soon as that project and every one before it have finished. The
+  §X6/§X9 results keep their shape. A run that ends early stops every project still
+  running before LocalDB is stopped, and a run in which any selected project has no
+  result fails rather than summarising.
 - **X8** Result fetch is **loud**: a failed fetch is reported, and a run that claims pass
   without a TRX from this run fetched locally is reported as a **failure** (green needs
   evidence — X5).
