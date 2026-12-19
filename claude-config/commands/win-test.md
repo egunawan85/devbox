@@ -83,6 +83,13 @@ if Build Tools MSBuild can't load the newest SDK, `WIN_TEST_SDK_PIN=<N.N.N>`) in
 `scripts/win-test.env`: the runner then prebuilds that solution with Build Tools MSBuild and
 runs every project `--no-build`.
 
+A repo whose test projects each use their own databases and logins can let several run at
+once: `WIN_TEST_LANES=<n>` in its `scripts/win-test.env` (capped at the box's processor
+count; unset or 1 runs them one at a time, as before). The runner then builds the projects
+once, together, and tests up to `n` at a time. Each project's log and result line still
+come out in the usual order, just in bursts rather than as a stream. Only the repo can
+vouch that its projects don't share a database, so only the repo sets it.
+
 The script's exit code mirrors the suite (0 = all passed). Exit 124 means the run
 **timed out — possible hang**, not a suite verdict: report it as such.
 

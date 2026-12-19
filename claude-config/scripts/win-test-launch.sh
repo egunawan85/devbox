@@ -40,7 +40,7 @@ WIN_TEST="${WIN_TEST_SCRIPT:-$HERE/win-test.sh}"
 [ -x "$WIN_TEST" ] || [ -r "$WIN_TEST" ] || die "can't find win-test.sh at $WIN_TEST"
 
 # --- the appliance is single-tenant ---------------------------------------------
-# One box, one LocalDB, one 'TestRunegate' catalog. The box-side runner does hold a lock,
+# One box, one LocalDB, fixed catalog names per repo. The box-side runner does hold a lock,
 # so a second run queues rather than corrupts — but it queues for up to 30 minutes and
 # then may still time out, which reads as a mysterious failure rather than "you started
 # two". Refuse here, where the cause is obvious and the fix is to wait.
