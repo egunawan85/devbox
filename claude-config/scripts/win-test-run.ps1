@@ -203,6 +203,22 @@ function Select-Orphans($Table, [datetime] $Since) {
       -not $byId.ContainsKey([int]$_.ParentProcessId) -or
       $byId[[int]$_.ParentProcessId].CreationDate -gt $_.CreationDate) })
 }
+# What leftover dotnet processes — ones whose parent is gone, however old, such as an
+# MSBuild worker node an earlier build left and this project's build reused — have started
+# since $Since. Their own start predates the project, so Select-Orphans skips them; what
+# they run for the project (vstest, a test host) is found here.
+function Select-UnderLeftovers($Table, [datetime] $Since) {
+  $byId = @{}
+  foreach ($p in @($Table)) { $byId[[int]$p.ProcessId] = $p }
+  $found = @()
+  foreach ($p in @($Table)) {
+    if ([IO.Path]::GetFileNameWithoutExtension([string]$p.Name) -ne 'dotnet') { continue }
+    $parentGone = -not $byId.ContainsKey([int]$p.ParentProcessId) -or
+                  $byId[[int]$p.ParentProcessId].CreationDate -gt $p.CreationDate
+    if ($parentGone) { $found += @(Select-ProcessTree $Table ([int]$p.ProcessId) $Since) }
+  }
+  return $found
+}
 function Stop-Listed($Procs, [string[]] $Names = @()) {
   foreach ($p in @($Procs)) {
     if (-not $p) { continue }
@@ -236,20 +252,28 @@ function Stop-StalledAlone([int] $RootPid, [datetime] $Since, [int] $GraceSec) {
     return
   }
   $snap = @(Select-ProcessTree $t $RootPid $Since)
-  Stop-Listed (@($snap) + @(Select-Orphans $t $Since)) $phase1
+  Stop-Listed (@($snap) + @(Select-Orphans $t $Since) + @(Select-UnderLeftovers $t $Since)) $phase1
   Start-Sleep -Seconds $GraceSec
   $t = Get-ProcessTable
-  Stop-Listed (@(Select-ProcessTree $t $RootPid $Since) + $snap + @(Select-Orphans $t $Since)) $phase2
+  Stop-Listed (@(Select-ProcessTree $t $RootPid $Since) + $snap + @(Select-Orphans $t $Since) +
+               @(Select-UnderLeftovers $t $Since)) $phase2
 }
 '@
 . ([scriptblock]::Create($TreeFunctions))
-# A lane's whole project: its tree now, what its tree was when it stalled, and its root. The
-# root is stopped through the handle this runner holds (Process.Kill), never by id, so a
-# reused id cannot point it at another process.
+# A lane's whole project: its tree now, what its tree was when it stalled, whatever those
+# recorded processes have started since (if they are still the same processes), and its
+# root. All but the root go through Stop-Listed, so sqlservr is never among them; the root
+# alone is stopped through the handle this runner holds (Process.Kill, not its tree form,
+# which would take sqlservr too), never by id, so a reused id cannot point it elsewhere.
 function Stop-LaneTree($Slot) {
   $table = Get-ProcessTable
-  Stop-Listed (@(Select-ProcessTree $table $Slot.Proc.Id $Slot.Started) + @($Slot.Snap))
-  try { if (-not $Slot.Proc.HasExited) { $Slot.Proc.Kill($true) } } catch { }
+  $list  = @(Select-ProcessTree $table $Slot.Proc.Id $Slot.Started) + @($Slot.Snap)
+  foreach ($e in @($Slot.Snap)) {
+    $same = @($table | Where-Object { [int]$_.ProcessId -eq [int]$e.ProcessId -and $_.CreationDate -eq $e.CreationDate })
+    if ($same.Count -gt 0) { $list += @(Select-ProcessTree $table ([int]$e.ProcessId) $Slot.Started) }
+  }
+  Stop-Listed $list
+  try { if (-not $Slot.Proc.HasExited) { $Slot.Proc.Kill() } } catch { }
 }
 
 # --- 0. the run happens as SYSTEM (see WHICH ACCOUNT RUNS THE TESTS, above) ----------
@@ -973,13 +997,39 @@ try {
     # DLL from an earlier run could sit where the test looks and be tested instead. So ask
     # each project where its output goes, as `dotnet test` will, delete it, and after the
     # build require it to exist again. (Deleting it costs only a copy from obj\.)
-    $outputs = @($toBuild | ForEach-Object -ThrottleLimit 4 -Parallel {
-      $o = @(& dotnet msbuild $_.FullName -nologo -getProperty:TargetPath)
-      [pscustomobject]@{ Project = $_; Rc = $LASTEXITCODE; Path = (($o | ForEach-Object { "$_" }) -join "`n").Trim() }
+    # (-getProperty needs .NET SDK 8 or later. A project that names one framework in
+    # <TargetFrameworks> is asked again for that framework, as `dotnet test` builds it; one
+    # that names several is refused here, before any build: lanes test single-target
+    # projects only, and without the setting such a project builds itself.)
+    $outputs = @($toBuild | ForEach-Object -ThrottleLimit 4 -TimeoutSeconds 300 -Parallel {
+      $proj = $_.FullName
+      function Get-Props([string] $Project, [string[]] $Extra) {
+        $o  = @(& dotnet msbuild $Project -nologo -getProperty:TargetPath -getProperty:TargetFrameworks @Extra)
+        $rc = $LASTEXITCODE
+        $text = (($o | ForEach-Object { "$_" }) -join "`n").Trim()
+        $props = $null
+        try { $props = ($text | ConvertFrom-Json -ErrorAction Stop).Properties } catch { }
+        [pscustomobject]@{ Rc = $rc; Raw = $text
+                           Path = $(if ($props) { [string]$props.TargetPath } else { '' })
+                           Frameworks = $(if ($props) { ([string]$props.TargetFrameworks).Trim().Trim(';') } else { '' }) }
+      }
+      $r = Get-Props $proj @()
+      if ($r.Rc -eq 0 -and $r.Frameworks -and $r.Frameworks -notmatch ';') {
+        $one = Get-Props $proj @("-p:TargetFramework=$($r.Frameworks)")
+        $one.Frameworks = $r.Frameworks
+        $r = $one
+      }
+      [pscustomobject]@{ Project = $_; Rc = $r.Rc; Raw = $r.Raw; Path = $r.Path; Frameworks = $r.Frameworks }
     })
+    if ($outputs.Count -ne $toBuild.Count) {
+      throw ("win-test-run: asking where each project builds to answered for {0} of {1} project(s) within 300 s; no project was tested" -f $outputs.Count, $toBuild.Count)
+    }
     foreach ($o in $outputs) {
-      if ($o.Rc -ne 0 -or -not $o.Path -or $o.Path.Contains("`n") -or -not [IO.Path]::IsPathRooted($o.Path)) {
-        throw ("win-test-run: could not tell where {0} builds to (dotnet msbuild -getProperty:TargetPath exit {1}: '{2}'). WIN_TEST_LANES needs single-target test projects; without it the project builds itself." -f $o.Project.Name, $o.Rc, $o.Path)
+      if ($o.Frameworks -match ';') {
+        throw ("win-test-run: {0} targets several frameworks ({1}); WIN_TEST_LANES runs single-target test projects only (without the setting the project builds itself)" -f $o.Project.Name, $o.Frameworks)
+      }
+      if ($o.Rc -ne 0 -or -not $o.Path -or -not [IO.Path]::IsPathRooted($o.Path)) {
+        throw ("win-test-run: could not tell where {0} builds to (dotnet msbuild -getProperty exit {1}: '{2}'). WIN_TEST_LANES needs .NET SDK 8 or later for this; without the setting the project builds itself." -f $o.Project.Name, $o.Rc, $o.Raw)
       }
       Remove-Item -LiteralPath $o.Path -Force -ErrorAction SilentlyContinue
       if (Test-Path -LiteralPath $o.Path) { throw "win-test-run: could not remove the earlier build output $($o.Path)" }

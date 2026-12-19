@@ -217,8 +217,9 @@ Each requirement is observable — you can check whether a given setup satisfies
   project began — both the tree as it stood when the stall was declared and as it stands
   at the second stop, so a child orphaned by the first stop is still reached. Where only
   one thing runs (one-at-a-time, or the X7b build), a process started since then whose
-  parent is gone also counts: under the §C1 lock it can only be this run's (an MSBuild
-  node reused across projects, say). If Windows will not list processes, that path falls
+  parent is gone also counts, and so does anything started since then under a `dotnet`
+  process whose parent is gone, however old — an MSBuild node an earlier build left and
+  this project reused: under the §C1 lock either can only be this run's. If Windows will not list processes, that path falls
   back to stopping by name and start time. Every stop re-checks the process's creation
   time, so an id reused in between is left alone; `sqlservr` is never stopped. Run one at a time, the project is started
   by the runner itself and the limit is enforced from a thread job inside the runner,
@@ -233,7 +234,9 @@ Each requirement is observable — you can check whether a given setup satisfies
   `dotnet build` of a throwaway solution listing exactly them, so shared projects are never
   built by two builds at the same moment — under the §X7a limit, and a failed or stalled
   build fails the run with no verdict. Each test project's output (its `TargetPath`, as
-  the project evaluates alone, which is what `dotnet test --no-build` reads) is deleted
+  the project evaluates alone, which is what `dotnet test --no-build` reads; asked with
+  `-getProperty`, so .NET SDK 8 or later; a project with several target frameworks is
+  refused before the build) is deleted
   before that build and must exist after it, else the run fails: the sync keeps `bin\`
   between runs, and a solution build can put output elsewhere, so without this a DLL from
   an earlier run could be what gets tested. Lanes refuse two projects with one file name
@@ -241,8 +244,9 @@ Each requirement is observable — you can check whether a given setup satisfies
   a child process of its own whose output goes only to its own log; projects start in the
   usual order; and each project's log, its §X9 line and the summary are printed **in the
   usual order**, as soon as that project and every one before it have finished. The
-  §X6/§X9 results keep their shape. A stalled lane is stopped through the handle the
-  runner holds, never by bare id; one that still will not stop after three tries, 30 s
+  §X6/§X9 results keep their shape. A stalled lane's root is stopped through the handle
+  the runner holds, never by bare id, and alone (not .NET's tree kill, which would reach
+  `sqlservr`); the rest of its tree goes by the rules above; one that still will not stop after three tries, 30 s
   apart, is reported stalled and the run goes on. A run that ends early stops every project still
   running before LocalDB is stopped, and a run in which any selected project has no
   result fails rather than summarising.
