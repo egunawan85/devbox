@@ -265,15 +265,29 @@ function Stop-StalledAlone([int] $RootPid, [datetime] $Since, [int] $GraceSec) {
 # root. All but the root go through Stop-Listed, so sqlservr is never among them; the root
 # alone is stopped through the handle this runner holds (Process.Kill, not its tree form,
 # which would take sqlservr too), never by id, so a reused id cannot point it elsewhere.
+#
+# Two passes, each from a fresh listing, so a process started while the first pass ran (a
+# test host respawned as its predecessor died) is caught by the second. If Windows will not
+# list processes at all, the root's whole tree goes by .NET's own tree kill instead: that
+# could reach sqlservr, but a lane left running is the worse outcome.
 function Stop-LaneTree($Slot) {
-  $table = Get-ProcessTable
-  $list  = @(Select-ProcessTree $table $Slot.Proc.Id $Slot.Started) + @($Slot.Snap)
-  foreach ($e in @($Slot.Snap)) {
-    $same = @($table | Where-Object { [int]$_.ProcessId -eq [int]$e.ProcessId -and $_.CreationDate -eq $e.CreationDate })
-    if ($same.Count -gt 0) { $list += @(Select-ProcessTree $table ([int]$e.ProcessId) $Slot.Started) }
+  $listed = $false
+  foreach ($pass in 1, 2) {
+    $table = Get-ProcessTable
+    if ($table.Count -eq 0) { continue }
+    $listed = $true
+    $list   = @(Select-ProcessTree $table $Slot.Proc.Id $Slot.Started) + @($Slot.Snap)
+    foreach ($e in @($Slot.Snap)) {
+      $same = @($table | Where-Object { [int]$_.ProcessId -eq [int]$e.ProcessId -and $_.CreationDate -eq $e.CreationDate })
+      if ($same.Count -gt 0) { $list += @(Select-ProcessTree $table ([int]$e.ProcessId) $Slot.Started) }
+    }
+    Stop-Listed $list
   }
-  Stop-Listed $list
-  try { if (-not $Slot.Proc.HasExited) { $Slot.Proc.Kill() } } catch { }
+  try {
+    if (-not $Slot.Proc.HasExited) {
+      if ($listed) { $Slot.Proc.Kill() } else { $Slot.Proc.Kill($true) }
+    }
+  } catch { }
 }
 
 # --- 0. the run happens as SYSTEM (see WHICH ACCOUNT RUNS THE TESTS, above) ----------
@@ -1004,14 +1018,16 @@ try {
     $outputs = @($toBuild | ForEach-Object -ThrottleLimit 4 -TimeoutSeconds 300 -Parallel {
       $proj = $_.FullName
       function Get-Props([string] $Project, [string[]] $Extra) {
-        $o  = @(& dotnet msbuild $Project -nologo -getProperty:TargetPath -getProperty:TargetFrameworks @Extra)
+        $o  = @(& dotnet msbuild $Project -nologo -getProperty:TargetPath -getProperty:TargetFramework -getProperty:TargetFrameworks @Extra)
         $rc = $LASTEXITCODE
         $text = (($o | ForEach-Object { "$_" }) -join "`n").Trim()
         $props = $null
         try { $props = ($text | ConvertFrom-Json -ErrorAction Stop).Properties } catch { }
         [pscustomobject]@{ Rc = $rc; Raw = $text
                            Path = $(if ($props) { [string]$props.TargetPath } else { '' })
-                           Frameworks = $(if ($props) { ([string]$props.TargetFrameworks).Trim().Trim(';') } else { '' }) }
+                           # TargetFramework wins when set, as it does for the build.
+                           Frameworks = $(if (-not $props -or ([string]$props.TargetFramework).Trim()) { '' } else {
+                             (@(([string]$props.TargetFrameworks) -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })) -join ';' }) }
       }
       $r = Get-Props $proj @()
       if ($r.Rc -eq 0 -and $r.Frameworks -and $r.Frameworks -notmatch ';') {
@@ -1155,6 +1171,9 @@ try {
     $now = Get-Date
     foreach ($s in @($script:laneSlots | Where-Object { $_.Proc -and -not $_.Done })) {
       if ($s.Proc.HasExited) {
+        # A stalled project's root can exit before the rest of its tree: one last sweep of
+        # what was recorded, before the lane is closed and nothing looks at it again.
+        if ($s.Stalled) { Stop-LaneTree $s }
         # ExitCode, not WaitForExit(): with the pipes redirected, the no-argument wait also
         # waits for them to close, which a process the project left behind could hold off.
         $s.Rc   = $s.Proc.ExitCode
@@ -1179,7 +1198,8 @@ try {
         # A process that will not stop must not hold the run forever: after three tries the
         # project is reported as what it is, stalled, and the run goes on.
         if ($s.Kills -ge 3 -and -not $s.Proc.HasExited) {
-          Write-Host "win-test-run:   $($s.Name) could not be stopped; reporting it stalled and going on"
+          $left = @($s.Snap | ForEach-Object { "$([IO.Path]::GetFileNameWithoutExtension([string]$_.Name)):$($_.ProcessId)" }) -join ' '
+          Write-Host "win-test-run:   $($s.Name) could not be stopped (root pid $($s.Proc.Id); recorded: $left); reporting it stalled and going on"
           $s.Rc = 124; $s.Done = $true
         }
       }
