@@ -214,7 +214,13 @@ Each requirement is observable — you can check whether a given setup satisfies
   project queued behind it waited too. "Its own" means the processes Windows records as
   descended from the process the project was started in (each child started no earlier
   than the parent it names, so a reused process id never counts) and started since the
-  project began; `sqlservr` is never stopped. Run one at a time, the project is started
+  project began — both the tree as it stood when the stall was declared and as it stands
+  at the second stop, so a child orphaned by the first stop is still reached. Where only
+  one thing runs (one-at-a-time, or the X7b build), a process started since then whose
+  parent is gone also counts: under the §C1 lock it can only be this run's (an MSBuild
+  node reused across projects, say). If Windows will not list processes, that path falls
+  back to stopping by name and start time. Every stop re-checks the process's creation
+  time, so an id reused in between is left alone; `sqlservr` is never stopped. Run one at a time, the project is started
   by the runner itself and the limit is enforced from a thread job inside the runner,
   which holds none of the SSH session's handles (§X6); in lanes (§X7b) the runner's own
   loop enforces it on each project's process.
@@ -226,11 +232,18 @@ Each requirement is observable — you can check whether a given setup satisfies
   that would have built themselves are built **first, once, together** — one
   `dotnet build` of a throwaway solution listing exactly them, so shared projects are never
   built by two builds at the same moment — under the §X7a limit, and a failed or stalled
-  build fails the run with no verdict; every project is then tested `--no-build`, each in
+  build fails the run with no verdict. Each test project's output (its `TargetPath`, as
+  the project evaluates alone, which is what `dotnet test --no-build` reads) is deleted
+  before that build and must exist after it, else the run fails: the sync keeps `bin\`
+  between runs, and a solution build can put output elsewhere, so without this a DLL from
+  an earlier run could be what gets tested. Lanes refuse two projects with one file name
+  (they would share a log and TRX). Every project is then tested `--no-build`, each in
   a child process of its own whose output goes only to its own log; projects start in the
   usual order; and each project's log, its §X9 line and the summary are printed **in the
   usual order**, as soon as that project and every one before it have finished. The
-  §X6/§X9 results keep their shape. A run that ends early stops every project still
+  §X6/§X9 results keep their shape. A stalled lane is stopped through the handle the
+  runner holds, never by bare id; one that still will not stop after three tries, 30 s
+  apart, is reported stalled and the run goes on. A run that ends early stops every project still
   running before LocalDB is stopped, and a run in which any selected project has no
   result fails rather than summarising.
 - **X8** Result fetch is **loud**: a failed fetch is reported, and a run that claims pass
