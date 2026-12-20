@@ -250,6 +250,30 @@ Each requirement is observable — you can check whether a given setup satisfies
   apart, is reported stalled and the run goes on. A run that ends early stops every project still
   running before LocalDB is stopped, and a run in which any selected project has no
   result fails rather than summarising.
+- **X7c** **A project run by the repo's own script, by the repo's opt-in.**
+  `WIN_TEST_PROJECT_SCRIPT=<project>=<repo-relative .ps1>[,...]` in `scripts/win-test.env`
+  runs that test project through the named script instead of `dotnet test` — for a repo
+  that splits one slow project across several test processes (kash-cards' integration
+  project, each process on a catalog of its own). Unset, nothing changes. A malformed
+  entry, or a script that is not a `.ps1` inside the repo that exists, fails the run; an
+  entry naming a project the run did not select is reported and ignored. The project is
+  built as it otherwise would be (prebuilt, the §X7b build, or a `dotnet build` of it
+  inside its time limit), then the script runs from the repo root under the runner's own
+  PowerShell 7, as SYSTEM like every test (§X10): `-NoProfile -NonInteractive
+  -ExecutionPolicy Bypass -File <script> -NoBuild -Configuration Debug -ResultsDirectory
+  tmp\win-test\<project>.shards`, plus `-Filter '<the §X5a filter>'` when there is one. It
+  takes the project's place in both modes: its console is the project's log, and the
+  §X7a limit covers it and everything it starts (on the one-at-a-time path the second
+  stop adds the script's `pwsh` to the names it stops). **The verdict stays the runner's**:
+  the results folder is emptied before the script starts; the counts are the sum of every
+  `*.trx` in it; and the project passes only if the script exited 0, at least one results
+  file is there and every one parses, the sum shows tests executed and none failed, and
+  the script's last `TOTAL <p> passed, <f> failed, <s> skipped; <ran> ran of <discovered>
+  discovered` line is present, matches the summed passed and failed counts, reports no
+  failures, and has `ran` at least `discovered`. Anything else is a failed project, never a
+  run without a verdict. It is still one project in §X9 (`projects=`, one
+  `WIN-TEST-PROJECT` line), and `excluded=` reads as before. The §C1 lock is unchanged:
+  processes of one run may share LocalDB, two runs still may not.
 - **X8** Result fetch is **loud**: a failed fetch is reported, and a run that claims pass
   without a TRX from this run fetched locally is reported as a **failure** (green needs
   evidence — X5).
