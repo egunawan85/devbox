@@ -2,8 +2,9 @@
 # win-test.sh — run a worktree's Windows-only test suite on the ephemeral Azure
 # appliance, from the Linux devbox.
 #
-# The runegate / kash-cards integration suites target .NET Framework 4.8 + SQL Server
-# LocalDB, which only run on Windows. This script is the Linux-side orchestrator: it
+# The kash-cards integration suites target .NET Framework 4.8 + SQL Server LocalDB,
+# which only run on Windows (runegate, now .NET 10, runs its regular lane on lin-test and
+# comes here for an occasional Windows canary). This script is the Linux-side orchestrator: it
 # wakes the `win-test` appliance, syncs the current worktree to it, runs the suite over
 # SSH, and brings the results back — so you develop on Linux and still get a real Windows
 # test result. See docs/win-test.overview.md (why) and docs/win-test.spec.md (contract).

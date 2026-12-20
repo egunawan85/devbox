@@ -28,7 +28,8 @@ run side by side instead of waiting for each other.
    Linux devbox (workspace)                          Azure lin-test, lin-test-2
   ┌──────────────────────────┐                      ┌─────────────────────────────┐
   │ edit code, git worktrees │   /lin-test          │  Ubuntu 24.04               │─┐
-  │ quick tests locally      │ ────────────────────►│  Node + corepack, Docker    │ │
+  │ quick tests locally      │ ────────────────────►│  Node + corepack, .NET 10,  │ │
+  │                          │                      │  Docker (+ SQL Server image)│ │
   │                          │  1 pick a free box   │  Playwright libraries       │ │
   │ several sessions at once │  2 wake (az start)   │  /srv/ci/<repo>/<branch>    │ │
   │                          │  3 take its run lock │   (kept warm between runs)  │ │
@@ -101,8 +102,37 @@ Measured on the appliance in November 2026, with anvil's check (about 1,290 test
 - **The project says what its check is.** `scripts/lin-test.env` in the repo, or the
   obvious thing for a pnpm project with a `check` script. A project that says neither
   gets a refusal, not a guess.
+- **No container outlives a run.** A check's database runs in Docker, and Docker's
+  containers are not stopped when the check is: one killed or timed out would leave its
+  databases holding memory and ports for the next run. So the runner removes every
+  container on the box just before each command and again after it, whatever the
+  outcome; a runner killed outright is cleaned up after by the next run. The box only
+  runs checks, one at a time, so nothing on it is meant to last longer than that. The
+  images stay, and the ones a check needs are pulled when the box is set up, so a run
+  does not start with a download.
 - **The runner travels with the run.** The box-side half is copied over each time rather
   than installed, so there is no second copy on the box to drift from the devbox's.
+
+## .NET checks and SQL Server
+
+runegate's tests are .NET 10 and start one SQL Server container per test project,
+because SQL Server logins belong to the server and the projects cannot share one. They
+have run here since December 2026; the Windows box is kept for kash-cards (.NET Framework) and
+for runegate's occasional Windows canary before a production release.
+
+The box's 16 GB is the limit. Each SQL Server wants about 2 GB and must be capped
+(`--memory` and `MSSQL_MEMORY_LIMIT_MB`): uncapped, each one sizes itself to most of the
+machine. After the system, Docker and the build and test processes, about **four or
+five** fit at once, so a check runs its projects in batches of that size rather than
+all fourteen together. All at once would need 64 GB (`E8as_v7`, 8 vCPU, $0.599/hour, or
+`D16as_v7`, 16 vCPU, $0.912/hour); `E4as_v7` (4 vCPU, 32 GB, $0.300/hour) would fit
+about eleven. Those prices are per running hour; an idle box costs the same as now.
+
+A check that uses both boxes at once (the .NET lane on one, the rest on the other) is
+two runs: each is placed on its own, and they land on different boxes when both are
+free. If another session is on one of them, the second run may queue behind the first
+instead. `LIN_TEST_RUNNER_ENV` pins a run to one box; each run's log is the path its
+launcher printed, since `tmp/lin-test/latest` names only the newest.
 
 ## What it costs
 
@@ -134,6 +164,6 @@ and its extra local disk is of no use to a box that deallocates between runs.
   suites cannot run without one; nothing here needs it yet, and not having it is what
   makes "credential-free" a property of the box rather than a habit.
 - Suites that need real git history or a remote: the box's copy has neither.
-- Pruning Docker images. The box prunes its own branch folders, not what a check pulls;
-  with one small database image that is nothing, and `down` + `up` is the reset if it
-  ever is something.
+- Pruning Docker images. The box prunes its own branch folders and every run's
+  containers, not the images a check pulls; with a few database images that is little,
+  and `down` + `up` is the reset if it ever is something.

@@ -30,9 +30,17 @@ Each requirement is observable — you can check whether a given setup satisfies
 - **R4** The box carries the **engine**, not the project: git, rsync, a C toolchain, Node
   (the profile's `NODE_MAJOR` line) with corepack enabled, Docker Engine (with buildx, so
   BuildKit builds work) usable without sudo, the Playwright Chromium libraries with
-  their AppArmor grant ([devbox.spec T6]), and PowerShell 7 (`pwsh` on the PATH of an
+  their AppArmor grant ([devbox.spec T6]), PowerShell 7 (`pwsh` on the PATH of an
   ssh command, the `powershell` snap as on the devbox) for checks that run `*.ps1`
-  scripts and Pester tests. Source arrives per run (§S).
+  scripts and Pester tests, and the **.NET 10 SDK** (Ubuntu's `dotnet-sdk-10.0`, the
+  10.0.1xx band, from the archive or else `ppa:dotnet/backports`) for checks that run
+  `dotnet test`. Source arrives per run (§S).
+- **R4a** The Docker images a check starts are **pulled ahead**, by `up` and
+  `toolchain`: the profile's `APPLIANCE_IMAGES` (default
+  `mcr.microsoft.com/mssql/server:2022-CU28-GDR1-ubuntu-22.04`, the SQL Server runegate's
+  .NET tests start). An image already on the box is never pulled again, so the list
+  names pinned tags, and a check names exactly the tag listed here; moving it is a
+  change to both. Images are never pruned by a run.
 - **R5** The box is **credential-free**. `up` gives it no clone of this repo, no Claude
   Code, no forwarded SSH agent and no vault; the profile says so with `CREDENTIAL_FREE=1`,
   and the `vault` subcommands refuse it. Nothing a run sends is secret (§S2, §X3). The one
@@ -136,8 +144,17 @@ Each requirement is observable — you can check whether a given setup satisfies
 - **C4** Nothing the command leaves running can hold the lock or outlive its turn: it is
   started with the lock's descriptor closed, whatever is still running in its process
   group when it exits is stopped before the lock is given up, and if the runner itself is
-  killed outright its command is stopped within seconds and its heartbeat ends. Docker
-  containers are the daemon's, not the command's, and are left as the project left them.
+  killed outright its command is stopped within seconds and its heartbeat ends.
+- **C4a** **No Docker container outlives a run.** Containers are the daemon's, not the
+  command's, so stopping the command does not stop them. Under the lock, the runner
+  removes **every container on the box**, with its anonymous volumes, and prunes unused
+  networks: just before the command starts, and again once it has ended — passed,
+  failed, timed out (§X5), abandoned or stopped by a signal. A runner killed outright
+  cleans nothing up; the next run's sweep before its command does. A run that is only
+  queued touches nothing. Images and named volumes stay. The sweep never fails a run: a
+  daemon that will not answer is logged as a warning. So a check may start fixed names
+  and ports and needs no cleanup of its own to protect the next run, though it should
+  still clean up after itself.
 - **C5** Every appliance is **shared** by every session. Throughput comes from more
   appliances (§R2a, §P), never from parallel runs on one.
 
@@ -205,7 +222,7 @@ Each requirement is observable — you can check whether a given setup satisfies
 - **X9** The run ends with a **machine-readable line**:
 
   ```
-  LIN-TEST-SUMMARY repo=<r> branch=<b> rc=<n> seconds=<n> counts=vitest runs=<k> passed=<n> failed=<n> skipped=<n> box=<appliance>
+  LIN-TEST-SUMMARY repo=<r> branch=<b> rc=<n> seconds=<n> counts=<kind> runs=<k> passed=<n> failed=<n> skipped=<n> box=<appliance>
   LIN-TEST-SUMMARY repo=<r> branch=<b> rc=<n> seconds=<n> counts=none box=<appliance>
   ```
 
@@ -213,9 +230,11 @@ Each requirement is observable — you can check whether a given setup satisfies
   reads as it did when there was one appliance.
 
   `rc` is the verdict. The counts are read from the test runner's own summary lines in
-  the log (vitest's `Tests  N passed | M failed`), summed over every test run in it;
-  `counts=none` when the output has no summary the runner recognizes — never zeros that
-  would read as "nothing failed".
+  the log, summed over every test run in it: `counts=vitest` from vitest's
+  `Tests  N passed | M failed`, `counts=dotnet` from `dotnet test`'s per-project
+  `Passed!  - Failed: N, Passed: N, Skipped: N, Total: N` (or `Failed!  - …`), and
+  `counts=vitest+dotnet` when the log has both. `counts=none` when the output has no
+  summary the runner recognizes — never zeros that would read as "nothing failed".
 
 ## I — Invocation & wiring
 
@@ -246,11 +265,13 @@ Each requirement is observable — you can check whether a given setup satisfies
 
 - `tests/lin-test.test.sh` exercises the box-side runner against a scratch directory (lock
   and queueing, sync hand-off and deletions, the stand-in repository, limits, abandonment,
-  the verdict and its counts, pruning), the idle monitor's decision in dry-run, the
+  the verdict and its counts, the container sweep of §C4a against a stand-in `docker`
+  put first on PATH for the whole suite, pruning), the idle monitor's decision in dry-run, the
   command resolution of §X2, and placement (§P) — the order of choice, and whole runs
   across two stand-in appliances: three at once, a box that will not start, a box that
   cannot be reached. No network.
-- Live, on the appliance: `devbox -p lin-test up` from nothing, `doctor`, a full
+- Live, on the appliance: `devbox -p lin-test up` from nothing (its verify lists the .NET
+  SDK and each pre-pulled image), `doctor`, a full
   `/lin-test` of a project's check with counts compared against the same check on the
   devbox, three runs asked for at once (two side by side on different appliances, the
   third queued), and every box found deallocated (`az vm list -d`) after being left alone.

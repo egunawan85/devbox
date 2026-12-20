@@ -12,6 +12,9 @@
 # box: each case plays the orchestrator's part by hand (write the run's parameters,
 # wait for `locked`, put files in place, signal `synced`) and reads the verdict.
 # The orchestrator's cases replace az, ssh and rsync on PATH, so nothing leaves this machine.
+# docker is replaced on PATH for the whole suite, before the first case: the runner
+# removes every container it can see, and the machine running this suite may have real
+# ones of its own.
 # No network, no ssh, no Azure. Scratch lives under ./tmp/ and is removed on success.
 #
 # Run: tests/lin-test.test.sh
@@ -24,6 +27,28 @@ MONITOR="$ROOT/deploy/azure/idle-monitor.sh"
 mkdir -p "$ROOT/tmp"
 SCRATCH=$(mktemp -d "$ROOT/tmp/lin-test-tests.XXXXXX")
 CI="$SCRATCH/ci"; mkdir -p "$CI/.lin-test/runs"
+
+# A stand-in docker: a container is a file named for it under $FAKE_DOCKER/c. It knows
+# `run -d --name N`, `ps -aq`, `rm -f -v ID...` and `network prune -f`; with
+# $FAKE_DOCKER/broken present every call fails, like a daemon that will not answer.
+FD="$SCRATCH/fakedocker"; mkdir -p "$FD/bin" "$FD/c"
+cat >"$FD/bin/docker" <<'EOF'
+#!/usr/bin/env bash
+[ -e "$FAKE_DOCKER/broken" ] && { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
+echo "$*" >>"$FAKE_DOCKER/calls"
+case "$1" in
+  run) name=""; prev=""; for a in "$@"; do [ "$prev" = --name ] && name=$a; prev=$a; done
+       : >"$FAKE_DOCKER/c/${name:-anon$$}"; echo "${name:-anon$$}" ;;
+  ps)  ls "$FAKE_DOCKER/c" ;;
+  rm)  shift; for a in "$@"; do case "$a" in -*) ;; *) rm -f -- "$FAKE_DOCKER/c/$a" ;; esac; done ;;
+  network) ;;
+  *) echo "fake docker: unsupported: $*" >&2; exit 1 ;;
+esac
+EOF
+chmod +x "$FD/bin/docker"
+export FAKE_DOCKER="$FD" PATH="$FD/bin:$PATH"
+[ "$(command -v docker)" = "$FD/bin/docker" ] || { echo "could not put the stand-in docker first on PATH; refusing to run" >&2; exit 1; }
+containers() { ls "$FD/c" | wc -l | tr -d ' '; }
 
 pass=0; fail=0
 ok()   { pass=$((pass + 1)); printf '  ok    %s\n' "$1"; }
@@ -130,6 +155,77 @@ for _ in $(seq 1 200); do pgrep -f "sleep 472" >/dev/null || break; sleep 0.1; d
 check "its command is stopped, not left running without the lock" '! pgrep -f "sleep 472" >/dev/null'
 sleep 6; touch -d '1 hour ago' "$CI/.lin-test/last-activity"; sleep 7
 check "its heartbeat stops, so the box can go idle"    '[ $(( $(date +%s) - $(stat -c %Y "$CI/.lin-test/last-activity") )) -gt 3000 ]'
+
+new_run r-dotnet proj main 'printf "Passed!  - Failed:     0, Passed:   353, Skipped:     2, Total:   355, Duration: 2 s - A.Tests.dll (net10.0)\n\033[31mFailed!  - Failed:     1, Passed:    10, Skipped:     0, Total:    11, Duration: 1 s - B.Tests.dll (net10.0)\033[0m\n"; exit 1'
+run_to_end r-dotnet proj main a.txt
+check "dotnet test summary lines are summed across projects" '[[ "$(summary_of r-dotnet)" == *"counts=dotnet runs=2 passed=363 failed=1 skipped=2" ]]' "$(summary_of r-dotnet)"
+new_run r-mixed proj main 'echo "      Tests  5 passed (5)"; echo "Passed!  - Failed:     0, Passed:     7, Skipped:     0, Total:     7, Duration: 1 s - C.Tests.dll (net10.0)"'
+run_to_end r-mixed proj main a.txt
+check "a log with both is counted as both, and says so"      '[[ "$(summary_of r-mixed)" == *"counts=vitest+dotnet runs=2 passed=12 failed=0 skipped=0" ]]' "$(summary_of r-mixed)"
+
+echo "containers"
+
+# Every container on the box is gone before the command starts and after it ends,
+# however it ends: a database a killed check left behind must not hold the next run's
+# memory and ports.
+: >"$FD/c/left-by-an-earlier-run"
+new_run r-ct-pass proj main 'echo "seen=$(docker ps -aq | wc -l | tr -d " ")"; docker run -d --name db1 img >/dev/null; docker run -d --name db2 img >/dev/null; echo started'
+run_to_end r-ct-pass proj main a.txt
+check "the command starts with no containers on the box"     'grep -q "^seen=0$" "$CI/.lin-test/runs/r-ct-pass/run.log"' "$(grep seen= "$CI/.lin-test/runs/r-ct-pass/run.log")"
+check "the containers a passing run left are removed"        '[ "$(rc_of r-ct-pass)" = 0 ] && [ "$(containers)" = 0 ]' "rc=$(rc_of r-ct-pass) left=$(ls "$FD/c")"
+check "with their anonymous volumes, and unused networks"    'grep -q "^rm -f -v " "$FD/calls" && grep -q "^network prune -f" "$FD/calls"'
+
+new_run r-ct-timeout proj main 'docker run -d --name db img >/dev/null; sleep 475' RUN_TIMEOUT=2
+run_to_end r-ct-timeout proj main a.txt
+check "a timed-out run leaves no containers"                 '[ "$(rc_of r-ct-timeout)" = 124 ] && [ "$(containers)" = 0 ]' "rc=$(rc_of r-ct-timeout) left=$(ls "$FD/c")"
+
+new_run r-ct-abort proj main 'docker run -d --name db img >/dev/null; sleep 476'
+bash "$RUNNER" "$CI" r-ct-abort >/dev/null 2>&1 &
+wait_state r-ct-abort locked; sync_files r-ct-abort proj main a.txt; wait_state r-ct-abort running
+for _ in $(seq 1 50); do [ -e "$FD/c/db" ] && break; sleep 0.1; done
+touch "$CI/.lin-test/runs/r-ct-abort/abort"; wait_state r-ct-abort done 30; wait
+check "an abandoned run leaves no containers"                '[ "$(rc_of r-ct-abort)" = 130 ] && [ "$(containers)" = 0 ]' "rc=$(rc_of r-ct-abort) left=$(ls "$FD/c")"
+
+new_run r-ct-term proj main 'docker run -d --name db img >/dev/null; sleep 477'
+bash "$RUNNER" "$CI" r-ct-term >/dev/null 2>&1 &
+tpid=$!
+wait_state r-ct-term locked; sync_files r-ct-term proj main a.txt; wait_state r-ct-term running
+for _ in $(seq 1 50); do [ -e "$FD/c/db" ] && break; sleep 0.1; done
+kill -TERM "$tpid"; wait "$tpid" 2>/dev/null
+check "a runner stopped by a signal leaves no containers"    '[ "$(rc_of r-ct-term)" = 143 ] && [ "$(containers)" = 0 ]' "rc=$(rc_of r-ct-term) left=$(ls "$FD/c")"
+
+# Killed outright, the runner cleans nothing up; the next run's sweep does it before its
+# own command starts.
+new_run r-ct-kill9 proj main 'docker run -d --name db img >/dev/null; sleep 478'
+bash "$RUNNER" "$CI" r-ct-kill9 >/dev/null 2>&1 &
+kpid=$!
+wait_state r-ct-kill9 locked; sync_files r-ct-kill9 proj main a.txt; wait_state r-ct-kill9 running
+for _ in $(seq 1 50); do [ -e "$FD/c/db" ] && break; sleep 0.1; done
+kill -9 "$kpid"; wait "$kpid" 2>/dev/null
+for _ in $(seq 1 200); do pgrep -f "sleep 478" >/dev/null || break; sleep 0.1; done
+check "a runner killed outright leaves its container (no trap runs)" '[ -e "$FD/c/db" ]'
+new_run r-ct-next proj main 'echo "seen=$(docker ps -aq | wc -l | tr -d " ")"'
+run_to_end r-ct-next proj main a.txt
+check "the next run starts with none"                        'grep -q "^seen=0$" "$CI/.lin-test/runs/r-ct-next/run.log" && [ "$(containers)" = 0 ]' "$(grep seen= "$CI/.lin-test/runs/r-ct-next/run.log")"
+
+# A run waiting for the lock must not touch the containers of the run that holds it.
+: >"$FD/c/the-holders-db"
+( flock 8; sleep 8 ) 8>>"$CI/.lin-test/run.lock" &
+lpid=$!
+sleep 0.5
+new_run r-ct-queued proj main 'echo never'
+bash "$RUNNER" "$CI" r-ct-queued >/dev/null 2>&1 &
+qpid=$!
+for _ in $(seq 1 50); do grep -q "another run holds the box" "$CI/.lin-test/runs/r-ct-queued/run.log" 2>/dev/null && break; sleep 0.1; done
+kill -TERM "$qpid"; wait "$qpid" 2>/dev/null
+check "a queued run that is stopped leaves the holder's containers alone" '[ -e "$FD/c/the-holders-db" ]'
+kill "$lpid" 2>/dev/null; wait "$lpid" 2>/dev/null; rm -f "$FD/c/the-holders-db"
+
+touch "$FD/broken"
+new_run r-ct-broken proj main 'echo ran'
+run_to_end r-ct-broken proj main a.txt
+check "a Docker daemon that will not answer does not fail the run" '[ "$(rc_of r-ct-broken)" = 0 ] && grep -q "WARNING: could not list Docker containers" "$CI/.lin-test/runs/r-ct-broken/run.log"' "rc=$(rc_of r-ct-broken)"
+rm -f "$FD/broken"
 
 echo "sync hand-off"
 

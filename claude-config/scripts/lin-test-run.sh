@@ -28,6 +28,8 @@
 # One process holds the lock from before the sync until after the command, so two runs
 # can never interleave: not their files in one branch folder, and not their Docker
 # containers on the box's fixed local ports. Runs that arrive meanwhile wait their turn.
+# Each run starts with no containers on the box and leaves none behind: see
+# clear_containers below.
 # This script starts nothing in Azure and stops nothing: the box turns itself off
 # (deploy/azure/idle-monitor.sh), reading the lock and the heartbeat kept here.
 set -uo pipefail
@@ -100,8 +102,34 @@ cleanup() { kill "$HB_PID" $GUARD_PID 2>/dev/null || true; touch "$HEARTBEAT" 2>
 # usual source). The login user has passwordless sudo; every path given here is built
 # from names already held to a strict character set.
 remove_tree() { rm -rf -- "$1" 2>/dev/null; [ ! -e "$1" ] || sudo -n rm -rf -- "$1" 2>/dev/null; [ ! -e "$1" ]; }
+# ---- containers ------------------------------------------------------------------
+# A container belongs to the Docker daemon, not to the command's process group, so
+# stopping the command does not stop it: a check that was killed or ran out of time would
+# leave its databases holding memory and ports for the next run. So every container on
+# the box is removed, with its anonymous volumes, before each command starts and again
+# once it has ended, however it ended; networks left unused go too. Images stay. The
+# box exists only to run checks one at a time under this lock, so nothing on it is
+# meant to outlive a run. The sweep before the command is also what clears up after a
+# runner that was killed outright, which runs no cleanup of its own.
+# Never fails a run: without Docker, or with a daemon that will not answer, it says so
+# and the run goes on.
+clear_containers() { # $1 = when, for the log
+  command -v docker >/dev/null 2>&1 || return 0
+  local ids n
+  if ! ids=$(timeout 60 docker ps -aq 2>/dev/null); then
+    say "WARNING: could not list Docker containers $1; none removed"; return 0
+  fi
+  if [ -n "$ids" ]; then
+    n=$(printf '%s\n' "$ids" | wc -l | tr -d ' ')
+    say "removing $n Docker container(s) $1"
+    # shellcheck disable=SC2086  # one id per word
+    timeout 120 docker rm -f -v $ids >/dev/null 2>&1 || say "WARNING: could not remove every Docker container $1"
+  fi
+  timeout 60 docker network prune -f >/dev/null 2>&1 || true
+  return 0
+}
 trap cleanup EXIT
-trap 'say "stopped by a signal"; stop_command; finish 143 "the runner was stopped by a signal" ""; exit 143' TERM INT HUP
+trap 'say "stopped by a signal"; stop_command; [ -z "$CMD_PID" ] || clear_containers "after the stopped command"; finish 143 "the runner was stopped by a signal" ""; exit 143' TERM INT HUP
 
 # ---- parameters ----------------------------------------------------------------
 # Read, never sourced: each value is held to a strict character set, so nothing the
@@ -226,6 +254,7 @@ fi
 touch "$STATE/used/$KEY"
 
 # ---- 4. run the command --------------------------------------------------------
+clear_containers "before the command"
 # In its own session, so the whole tree it starts can be stopped as one group; with the
 # lock's descriptor closed, so nothing it leaves running can hold the box's lock; and
 # with stdin closed, so nothing in it can wait on input that will never come.
@@ -254,24 +283,28 @@ done
 if [ -z "$rc" ]; then wait "$CMD_PID"; rc=$?; else wait "$CMD_PID" 2>/dev/null; fi
 # Whatever the command left running in its process group goes with it, before the lock
 # is given up: the next run must not meet this one's stray processes on the same ports.
-# (Containers belong to the Docker daemon, not to this group, and are left as the
-# project left them — as they would be on the devbox.)
+# Then its containers, which are not in that group.
 if kill -0 -- "-$CMD_PID" 2>/dev/null; then
   say "stopping processes the command left running"
   stop_command
 fi
+clear_containers "after the command"
 kill "$GUARD_PID" 2>/dev/null; GUARD_PID=""
 CMD_PID=""
 say "command exited $rc after $(( $(date +%s) - cmd_start ))s"
 
 # ---- 5. the summary line -------------------------------------------------------
 # The exit code is the verdict. The counts are an aid, read from the log where the
-# output is one this script recognizes (vitest's "Tests  N passed | M failed" lines,
-# summed over every run in the log); where it is not, counts=none says so rather than
-# printing zeros that would read as "nothing failed".
+# output is one this script recognizes, summed over every test run in the log:
+#   vitest       "Tests  N passed | M failed" (one line per vitest run)
+#   dotnet test  "Passed!  - Failed: N, Passed: N, Skipped: N, Total: N, ..." (or
+#                "Failed!  - ...": one line per test project, VSTest's console summary)
+# A log with both is counted as both, and says so (counts=vitest+dotnet). Where the log
+# has neither, counts=none says so rather than printing zeros that would read as
+# "nothing failed".
 counts=$(sed 's/\x1b\[[0-9;]*[A-Za-z]//g' "$LOG" | awk '
   /^[[:space:]]*Tests[[:space:]]+[0-9]/ {
-    runs++
+    vruns++
     n = split($0, part, /[|(]/)
     for (i = 1; i <= n; i++) {
       if (match(part[i], /[0-9]+ passed/))  passed  += substr(part[i], RSTART, RLENGTH) + 0
@@ -279,9 +312,22 @@ counts=$(sed 's/\x1b\[[0-9;]*[A-Za-z]//g' "$LOG" | awk '
       if (match(part[i], /[0-9]+ skipped/)) skipped += substr(part[i], RSTART, RLENGTH) + 0
       if (match(part[i], /[0-9]+ todo/))    skipped += substr(part[i], RSTART, RLENGTH) + 0
     }
+    next
+  }
+  /^[[:space:]]*(Passed|Failed)![[:space:]]+-[[:space:]]+Failed:[[:space:]]*[0-9]+,[[:space:]]*Passed:[[:space:]]*[0-9]+/ {
+    druns++
+    n = split($0, part, /,/)
+    for (i = 1; i <= n; i++) {
+      if (match(part[i], /Failed:[[:space:]]*[0-9]+/))  { v = substr(part[i], RSTART, RLENGTH); sub(/[^0-9]+/, "", v); failed  += v }
+      if (match(part[i], /Passed:[[:space:]]*[0-9]+/))  { v = substr(part[i], RSTART, RLENGTH); sub(/[^0-9]+/, "", v); passed  += v }
+      if (match(part[i], /Skipped:[[:space:]]*[0-9]+/)) { v = substr(part[i], RSTART, RLENGTH); sub(/[^0-9]+/, "", v); skipped += v }
+    }
   }
   END {
-    if (runs) printf "counts=vitest runs=%d passed=%d failed=%d skipped=%d", runs, passed, failed, skipped
+    kind = ""
+    if (vruns) kind = "vitest"
+    if (druns) kind = kind (kind ? "+" : "") "dotnet"
+    if (kind) printf "counts=%s runs=%d passed=%d failed=%d skipped=%d", kind, vruns + druns, passed, failed, skipped
     else      printf "counts=none"
   }')
 summary="LIN-TEST-SUMMARY repo=$REPO branch=$BRANCH rc=$rc seconds=$(( $(date +%s) - START )) $counts"

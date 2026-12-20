@@ -7,8 +7,9 @@ allowed-tools: Bash(~/.claude/scripts/win-test.sh:*), Bash(~/.claude/scripts/win
 # /win-test — run Windows-only tests on the appliance
 
 You're on the Linux devbox. Some suites (this project's own CLAUDE.md says which — the
-runegate / kash-cards integration + regression tests target .NET Framework 4.8 + SQL
-Server LocalDB) **cannot run here**. This command runs them for real on the ephemeral
+kash-cards integration + regression tests target .NET Framework 4.8 + SQL Server LocalDB)
+**cannot run here**. (runegate's tests are .NET 10 and run on Linux, via `/lin-test`; it
+uses this box only for an occasional Windows canary run.) This command runs them for real on the ephemeral
 Windows box and brings the results back. It does not "simulate" — a green here means the
 suite actually passed on Windows.
 

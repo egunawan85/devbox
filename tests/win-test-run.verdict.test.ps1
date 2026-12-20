@@ -129,7 +129,7 @@ $r = Invoke-Verdict 0 'Passed!' '' -Name 'R.Tests.Unit'
 Check 'no TRX at all: zero tests, a fail' (-not $r.Result.Ok -and $r.Text -match 'ZERO tests') $r.Text
 
 Write-Output 'how the script is called'
-$filterExpr = 'FullyQualifiedName!~Issue1943_GitignoreDataAnchorRegressionTests'
+$filterExpr = 'FullyQualifiedName!~Some_GitDependentTests'
 $a = Get-ProjectScriptArgs -ScriptPath 'C:\ci\b\scripts\s.ps1' -Dir 'C:\ci\b\tmp\win-test\P.shards'
 Check 'the arguments, with the filter' ((@($a) -join ' ') -eq "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\ci\b\scripts\s.ps1 -NoBuild -Configuration Debug -ResultsDirectory C:\ci\b\tmp\win-test\P.shards -Filter $filterExpr") (@($a) -join ' ')
 $filterExpr = ''

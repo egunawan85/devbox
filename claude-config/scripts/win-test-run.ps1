@@ -899,10 +899,9 @@ try {
   # --- tests that cannot run on this appliance, by construction --------------------
   # win-test.sh syncs the worktree with `rsync --exclude '.git/'` — deliberately, since
   # the history is large and no test needs it. But a repo can carry tests that shell out
-  # to git against their own checkout (runegate's gitignore-anchor regression tests run
-  # `git check-ignore`). On the box those do not fail because the code regressed; they
-  # fail with "fatal: not a git repository" because the thing they inspect was never
-  # shipped here. Counting that as a suite failure poisons an otherwise green run and
+  # to git against their own checkout (`git check-ignore`, say). On the box those do not
+  # fail because the code regressed; they fail with "fatal: not a git repository"
+  # because the thing they inspect was never shipped here. Counting that as a suite failure poisons an otherwise green run and
   # trains the reader to discount real red — so exclude them, LOUDLY: the filter is
   # printed below and the count rides in the machine-readable summary, so a skip is
   # always visible and never mistaken for a pass.
@@ -910,8 +909,9 @@ try {
   # This is the narrow case "the sync cannot carry what the test reads". It is NOT a
   # place to silence a test that genuinely fails on Windows — that is a real verdict and
   # must stay red. A repo extends the list from its own scripts/win-test.env
-  # (WIN_TEST_EXCLUDE_CLASSES=Foo,Bar), versioned with its tests.
-  $gitDependentClasses = @('Issue1943_GitignoreDataAnchorRegressionTests')
+  # (WIN_TEST_EXCLUDE_CLASSES=Foo,Bar), versioned with its tests; this script names none
+  # of its own.
+  $gitDependentClasses = @()
   if ($env:WIN_TEST_EXCLUDE_CLASSES) {
     $gitDependentClasses += ($env:WIN_TEST_EXCLUDE_CLASSES -split ',' |
                              ForEach-Object { $_.Trim() } | Where-Object { $_ })

@@ -556,14 +556,31 @@ EOF
 # are really there (Node and corepack come from first boot; rsync and git carry the
 # sync), plus PowerShell 7 for projects whose check runs *.ps1 scripts and Pester tests.
 # pwsh is the `powershell` snap, as on the devbox (/snap/bin/pwsh, on PATH for ssh
-# commands via /etc/environment). Idempotent; a converged box changes nothing.
+# commands via /etc/environment).
+# Also the .NET SDK, for projects whose check is `dotnet test`: Ubuntu's own build,
+# package dotnet-sdk-10.0 (the 10.0.1xx band), from the archive when 24.04 carries it and
+# otherwise from Ubuntu's .NET backports archive (ppa:dotnet/backports), the source
+# Ubuntu names for newer .NET on an LTS. apt keeps it on the 10.0 line, patch releases
+# only. And the Docker images a check starts, pulled ahead (APPLIANCE_IMAGES), so a run
+# does not spend its first minutes downloading a database. A pulled image is never
+# pulled again, so name pinned tags: a moving tag like `2022-latest` stays at whatever it
+# was on the day it was first pulled. Idempotent; a converged box changes nothing.
+#
+# APPLIANCE_IMAGES default: SQL Server 2022, for runegate's .NET tests, which start one
+# container of it per test project. Pinned to a cumulative update; move it on purpose,
+# together with the tag the project's own script names.
+APPLIANCE_IMAGES_DEFAULT="mcr.microsoft.com/mssql/server:2022-CU28-GDR1-ubuntu-22.04"
 install_appliance_layout() {
-  local host=$1
+  local host=$1 images img
   [ -n "${CI_DIR:-}" ] || return 0
   case "$CI_DIR" in /*) ;; *) die "CI_DIR must be an absolute path on a Linux appliance, got '$CI_DIR'" ;; esac
   case "$CI_DIR" in *[!a-zA-Z0-9/._-]*|*..*) die "CI_DIR has characters outside [a-zA-Z0-9/._-]: '$CI_DIR'" ;; esac
-  log "ensuring the appliance work area on $host ($CI_DIR)"
-  ssh_box "$host" "CI_DIR='$CI_DIR' bash -s" <<'EOF'
+  images=${APPLIANCE_IMAGES-$APPLIANCE_IMAGES_DEFAULT}
+  for img in $images; do
+    case "$img" in -*|*[!a-zA-Z0-9/._:@-]*) die "APPLIANCE_IMAGES has a name outside [a-zA-Z0-9/._:@-]: '$img'" ;; esac
+  done
+  log "ensuring the appliance work area on $host ($CI_DIR), the .NET SDK and the pre-pulled images"
+  ssh_box "$host" "CI_DIR='$CI_DIR' IMAGES='$(echo $images)' bash -s" <<'EOF'
 set -eu
 me=$(id -un)
 sudo install -d -o "$me" -g "$me" -m 0755 "$CI_DIR"
@@ -574,6 +591,28 @@ else
   echo "appliance: installing PowerShell 7 (snap powershell --classic)"
   sudo snap install powershell --classic
 fi
+if dpkg-query -W -f='${Status}' dotnet-sdk-10.0 2>/dev/null | grep -q 'install ok installed'; then
+  echo "appliance: dotnet-sdk-10.0 already installed"
+else
+  sudo apt-get update -qq
+  if [ -z "$(apt-cache policy dotnet-sdk-10.0 2>/dev/null | sed -n 's/^ *Candidate: //p' | grep -v '(none)')" ]; then
+    echo "appliance: dotnet-sdk-10.0 is not in this release's archive; adding ppa:dotnet/backports"
+    sudo add-apt-repository -y ppa:dotnet/backports
+    sudo apt-get update -qq
+  fi
+  echo "appliance: installing dotnet-sdk-10.0"
+  sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq dotnet-sdk-10.0
+fi
+# sudo: images are the daemon's, whoever pulls them, and a login user added to the
+# docker group in this same `up` does not have the group until its next login.
+for img in $IMAGES; do
+  if sudo docker image inspect "$img" >/dev/null 2>&1; then
+    echo "appliance: image $img already pulled"
+  else
+    echo "appliance: pulling $img"
+    sudo timeout 1800 docker pull -q "$img" || { echo "appliance: could not pull $img" >&2; exit 1; }
+  fi
+done
 bad=0
 check() { if eval "$2" >/dev/null 2>&1; then echo "  ok    $1"; else echo "  FAIL  $1"; bad=$((bad+1)); fi; }
 check "work area $CI_DIR writable"   "test -w '$CI_DIR/.lin-test/runs'"
@@ -584,6 +623,10 @@ check "rsync"                        "rsync --version"
 check "jq"                           "jq --version"
 check "flock"                        "command -v flock"
 check "pwsh"                         "pwsh -NoProfile -Command '\$PSVersionTable.PSVersion'"
+check ".NET SDK 10.0.1xx"            "dotnet --list-sdks | grep -q '^10\.0\.1'"
+for img in $IMAGES; do
+  check "image $img"                 "sudo docker image inspect '$img'"
+done
 [ "$bad" -eq 0 ] && echo "verify: all checks passed" || { echo "verify: $bad check(s) failed"; exit 1; }
 EOF
 }

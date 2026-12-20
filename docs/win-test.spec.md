@@ -167,8 +167,9 @@ Each requirement is observable — you can check whether a given setup satisfies
      execute tests;
   2. tests that shell out to **git against their own checkout**, which cannot work
      because §S excludes `.git` from the sync (they fail "fatal: not a git
-     repository"). Excluded by `--filter` from a named class list the runner carries,
-     extensible per repo via `scripts/win-test.env` (`WIN_TEST_EXCLUDE_CLASSES`).
+     repository"). Excluded by `--filter` from the class list a repo names in its
+     `scripts/win-test.env` (`WIN_TEST_EXCLUDE_CLASSES`); the runner names none of its
+     own.
 
   Both exclusions are **loud, never silent**: the applied filter is printed and the
   class names and counts ride in the §X9 summary, so a skip can never read as a pass.

@@ -84,6 +84,11 @@ CI_DIR=/srv/ci
 # CI_MIN_FREE_GB.
 CI_RETAIN_DAYS=14
 CI_MIN_FREE_GB=20
+# Docker images pulled when the box is set up (`up`, `toolchain`), so a run does not
+# start with a download. Space-separated; pinned tags, since a pulled image is never
+# pulled again. Unset = SQL Server 2022 at a pinned cumulative update (deploy/os/linux.sh,
+# APPLIANCE_IMAGES_DEFAULT); empty = none.
+#APPLIANCE_IMAGES="mcr.microsoft.com/mssql/server:2022-CU28-GDR1-ubuntu-22.04"
 # Idle-monitor: the box deallocates itself when no run is active AND it has been idle
 # this long. Doubles as the crash-safety net (stops the box even if a run dies
 # mid-flight). Shorter than win-test's 20 because a Linux box is back in about a minute.

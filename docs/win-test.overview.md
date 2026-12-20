@@ -6,9 +6,12 @@
 
 ## Why
 
-I develop on the Linux **devbox**, but two projects (`runegate`, `kash-cards`) have test
-suites that **only run on Windows** — they target .NET Framework 4.8 and SQL Server
-LocalDB, neither of which exists on Linux. I don't want to develop on Windows just to run
+I develop on the Linux **devbox**, but `kash-cards` has test suites that **only run on
+Windows** — they target .NET Framework 4.8 and SQL Server LocalDB, neither of which
+exists on Linux. (`runegate` was the other, until its test projects moved to .NET 10:
+its regular test lane now runs on the Linux test appliances, [lin-test](./lin-test.overview.md),
+against SQL Server in Docker, and it keeps this box for an occasional Windows canary run
+before a production release.) I don't want to develop on Windows just to run
 those tests, and I don't want to pay for a Windows box that sits idle 24/7 (the old
 workspace box idled at ~4% CPU and still cost ~$360/mo).
 
@@ -37,7 +40,7 @@ worktree, hands back the results, and deallocates itself. I stay on Linux the wh
 
 ## How a run feels
 
-I'm in a `runegate` worktree and ask for the integration tests. Claude knows (from the
+I'm in a `kash-cards` worktree and ask for the integration tests. Claude knows (from the
 global rule + the project's CLAUDE.md) that these need Windows, so it runs `/win-test`.
 The box wakes (~60s the first time, instant if still warm from a recent run), my worktree
 syncs over, `dotnet test` runs on real Windows against LocalDB, and the pass/fail comes
@@ -66,8 +69,9 @@ session or thought about Windows.
 
 ## Out of scope (for now)
 
-- Porting the suites off Windows (net48 → net8, LocalDB → containerized SQL). A real
-  migration; not worth it just to retire a VM.
+- Porting kash-cards' suites off Windows (net48 → modern .NET, LocalDB → containerized
+  SQL). A real migration; not worth it just to retire a VM. (runegate made that move for
+  its own reasons, and its regular lane went to lin-test with it.)
 - Running the E2E/Playwright staging suite here — that's the scheduled GitHub Action's job.
 - Parallel test execution on one box — the shared LocalDB forces serialization. If
   throughput ever matters, stand up a second appliance and shard.
