@@ -2,9 +2,8 @@
 # win-test.sh — run a worktree's Windows-only test suite on the ephemeral Azure
 # appliance, from the Linux devbox.
 #
-# The kash-cards integration suites target .NET Framework 4.8 + SQL Server LocalDB,
-# which only run on Windows (runegate, now .NET 10, runs its regular lane on lin-test and
-# comes here for an occasional Windows canary). This script is the Linux-side orchestrator: it
+# Some projects' test suites target .NET Framework 4.x or SQL Server LocalDB, which only
+# run on Windows. This script is the Linux-side orchestrator: it
 # wakes the `win-test` appliance, syncs the current worktree to it, runs the suite over
 # SSH, and brings the results back — so you develop on Linux and still get a real Windows
 # test result. See docs/win-test.overview.md (why) and docs/win-test.spec.md (contract).
@@ -19,7 +18,7 @@
 #               [--project <name>[,<name>...]] [--env-file <path>]
 #     <worktree>   path to the checkout to test (default: the current git worktree root)
 #     --project    run exactly these test projects — the .csproj base name, e.g.
-#                  PGCrypto.Backend.Identity.Tests — of either shape, instead of a suite.
+#                  Foo.Identity.Tests — of either shape, instead of a suite.
 #                  For iterating on one area: a single modern project takes a few minutes
 #                  where --suite full takes about twelve. Cannot be combined with --suite.
 #                  A name that matches no test project fails the run and lists the names.
@@ -133,7 +132,7 @@ if [ "$SUITE" != e2e ]; then
 fi
 
 # --- credential forwarding (--env-file) -----------------------------------------
-# Some suites configure themselves from the PROCESS ENVIRONMENT only — PGCrypto.Tests.Smoke
+# Some suites configure themselves from the PROCESS ENVIRONMENT only — a smoke suite, say,
 # reads its API url/key/secret via Environment.GetEnvironmentVariable and ships no dotenv
 # loader — so with nothing forwarded its Tier 0 gate fails and nothing is actually verified.
 # Those secrets can't ride along in the worktree either: they live in gitignored symlinks

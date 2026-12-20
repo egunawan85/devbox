@@ -63,7 +63,7 @@ What the script does:
 The run ends with a machine-readable line — **read this, don't scrape the log**:
 
 ```
-LIN-TEST-SUMMARY repo=anvil branch=my-branch rc=0 seconds=431 counts=vitest runs=2 passed=1312 failed=0 skipped=4 box=lin-test
+LIN-TEST-SUMMARY repo=myrepo branch=my-branch rc=0 seconds=431 counts=vitest runs=2 passed=1312 failed=0 skipped=4 box=lin-test
 ```
 
 - `rc` is the command's exit code and **is the verdict**. `0` = passed.
