@@ -89,6 +89,10 @@ CI_MIN_FREE_GB=20
 # pulled again. Unset = SQL Server 2022 at a pinned cumulative update (deploy/os/linux.sh,
 # APPLIANCE_IMAGES_DEFAULT); empty = none.
 #APPLIANCE_IMAGES="mcr.microsoft.com/mssql/server:2022-CU28-GDR1-ubuntu-22.04"
+# .NET SDK feature bands installed (newest patch of each) into /usr/share/dotnet, where
+# one dotnet sees them all and a project's global.json picks its own. Space-separated.
+# Unset = 10.0.1xx and 10.0.4xx (deploy/os/linux.sh, DOTNET_SDK_CHANNELS_DEFAULT).
+#DOTNET_SDK_CHANNELS="10.0.1xx 10.0.4xx"
 # Idle-monitor: the box deallocates itself when no run is active AND it has been idle
 # this long. Doubles as the crash-safety net (stops the box even if a run dies
 # mid-flight). Shorter than win-test's 20 because a Linux box is back in about a minute.
