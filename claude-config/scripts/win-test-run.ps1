@@ -550,19 +550,6 @@ try {
   Write-Host "win-test-run: ensuring MSSQLLocalDB is started…"
   & SqlLocalDB start MSSQLLocalDB | Out-Null
 
-  # QryptoOmni.Tests.Integration (PR #214) defaults to the shared Docker SQL Server on
-  # 127.0.0.1:1433 and — by design — does NOT fall back to LocalDB when that engine is
-  # absent. This appliance only stands up LocalDB (above), so point QO's suite at the
-  # built-in Windows-auth opt-in it ships for exactly this case. Scoped to the QO repo:
-  # these QO_TEST_DB_* vars are unread by the runegate / kash-cards suites that share
-  # this runner, but the guard keeps it self-documenting. To instead test the same
-  # engine CI uses, stand up runegate2-db-sqlserver-1 on :1433 and unset these.
-  if (Test-Path (Join-Path $RepoDir 'QryptoOmni.Tests.Integration')) {
-    Write-Host "win-test-run: QryptoOmni repo — routing integration suite to LocalDB (QO_TEST_DB_INTEGRATED_SECURITY)."
-    $env:QO_TEST_DB_INTEGRATED_SECURITY = '1'
-    $env:QO_TEST_DB_SERVER = '(localdb)\MSSQLLocalDB'
-  }
-
   # A synced repo may declare the env its tests need in scripts/win-test.env — simple
   # KEY=VALUE lines; blank lines and # comments ignored. Each key is set for this process
   # only when the environment doesn't already provide it, so an operator-set value always
@@ -586,7 +573,7 @@ try {
   # — not its filename — decides which one a project gets:
   #
   #   classic   packages.config, .NET Framework 4.x, no Sdk attribute on <Project>. The
-  #             recipe is the repos' own (runegate audit/TEST_STRATEGY.md + CLAUDE.md):
+  #             recipe is the one the repos' own docs give:
   #             nuget restore -> msbuild build (VS BuildTools, via vswhere) -> dotnet test
   #             --no-build. NOT a bare `dotnet test` (that assumes PackageReference restore
   #             and fails on packages.config). Verified/tuned on the first Slice-1 run.
@@ -598,10 +585,9 @@ try {
   #
   # Routing used to follow the filename — *.Tests.<Suite>.csproj meant classic, and only
   # the 'modern' glob's *.Tests.csproj went to a self-building `dotnet test`. That broke
-  # the day a repo kept the classic names but migrated the projects: qrypto-omni's
-  # QryptoOmni.Tests.{Unit,Integration,...}.csproj are SDK-style net10, matched the
-  # classic glob, were fed to MSBuild 17, and every one failed SDK resolution with no test
-  # run. The name predicts nothing; the file's own <Project> element is the truth. Any
+  # the day a repo kept the classic names but migrated the projects: its
+  # Foo.Tests.{Unit,Integration,...}.csproj were SDK-style net10, matched the classic
+  # glob, were fed to MSBuild 17, and every one failed SDK resolution with no test run. The name predicts nothing; the file's own <Project> element is the truth. Any
   # repo that migrates off .NET Framework hits the same thing, and the E2E runner builds
   # these same projects on this box — so the shape check is the durable fix, not a newer
   # Build Tools.
@@ -614,11 +600,10 @@ try {
   # zero-tests-fails-loud rule, failing an otherwise green run on a library that is doing
   # exactly what it was written to do. Excluding them here (rather than special-casing
   # their result below) keeps §X5 itself absolute: every project we DO run must execute
-  # tests. Support joined this list after a green runegate classic run reported "2
-  # project(s) failed" — one of them PGCrypto.Tests.Support, which has no tests by design.
+  # tests. Support joined this list after a green classic run reported "2 project(s)
+  # failed" — one of them a Foo.Tests.Support library, which has no tests by design.
   # 'modern' = the test projects that follow the <Project>.Tests.csproj convention
-  # (PGCrypto.Admin.Api.Tests, PGCrypto.API.Audit.Tests, PGCrypto.Backend.Worker.Tests,
-  # ...) and so match none of the *.Tests.<Suite>.csproj suite globs. The glob only
+  # (Foo.Api.Tests, Foo.Worker.Tests, ...) and so match none of the *.Tests.<Suite>.csproj suite globs. The glob only
   # decides WHICH projects are in the suite; how each is built is decided per file below.
   # 'projects' reaches both shapes (Foo.Tests.csproj and Foo.Tests.Unit.csproj) and is then
   # narrowed to exactly the names asked for, below.
@@ -771,13 +756,13 @@ try {
   # --- 3a. prebuild the CLASSIC projects' solutions ------------------------------------
   # Only when there is something classic to build, and only the solutions that actually
   # contain a selected classic project. Building a solution because it sits at the repo
-  # root is what fed qrypto-omni's SDK-style solution to MSBuild 17; a solution that holds
+  # root is what once fed an SDK-style solution to MSBuild 17; a solution that holds
   # none of the classic projects we are about to test has no business in this pass.
   #
-  # Which solutions to consider: a dedicated *.Tests.sln (kash-cards has one) is
-  # self-contained, so it wins outright. Otherwise EVERY root *.sln is a candidate, not
-  # just the first: a repo can carry more than one root solution (runegate post-admin-v2
-  # has both Runegate.sln and the net8 PGCrypto.Admin.Api.sln). Building only the
+  # Which solutions to consider: a dedicated *.Tests.sln is self-contained, so it wins
+  # outright. Otherwise EVERY root *.sln is a candidate, not just the first: a repo can
+  # carry more than one root solution (a main one and a separate net8 API one, say).
+  # Building only the
   # alphabetically-first one left the other solution's test DLLs unbuilt, so `dotnet test
   # --no-build` reported them as "test source file not found" — a spurious failure that
   # looked like a suite verdict. Membership is read from the .sln's own Project() lines.
@@ -840,8 +825,8 @@ try {
   # --- 3b. repo-declared solution prebuild (SDK-style .NET Framework tests) -------------
   # Shape routing sends an SDK-style test project to a self-building `dotnet test`. That is
   # wrong for one case: an SDK-style *.NET Framework* test project that ProjectReferences
-  # classic packages.config tiers (kash-cards: net48 xunit projects over WebForms/WCF web
-  # applications). Under `dotnet test`'s Core MSBuild those tiers never get their
+  # classic packages.config tiers (net48 xunit projects over WebForms/WCF web
+  # applications, say). Under `dotnet test`'s Core MSBuild those tiers never get their
   # packages.config restore, import the VS WebApplication targets from a path that doesn't
   # exist, and hit DotNetCompilerPlatform's CodeTaskFactory tasks, which Core MSBuild does not
   # support — so nothing builds and zero tests run. Only the repo knows its projects need this,
@@ -1060,8 +1045,8 @@ try {
     # By shape (see 3 above), never by suite name. Classic projects were prebuilt by the
     # msbuild pass (--no-build keeps dotnet test off packages.config restore) and need
     # the repo-local adapter dirs. SDK-style projects restore and build themselves —
-    # they are not all members of a root .sln either (PGCrypto.API.Audit.Tests is
-    # deliberately sln-decoupled), so a solution build could not cover them anyway.
+    # they are not all members of a root .sln either (a repo may keep one deliberately
+    # out of it), so a solution build could not cover them anyway.
     $isSdk = $sdkStyle.FullName -contains $p.FullName
     $shape = if ($isSdk) { 'sdk-style' } else { 'classic' }
     $projScript = Get-ProjectScript $name
@@ -1428,7 +1413,7 @@ finally {
   # stopping after release could yank it out from under that run). A lingering
   # sqlservr.exe holds the SSH session's stdio open, which is exactly the hang this
   # teardown prevents. Stop only — never delete the instance; that would discard the
-  # warm TestRunegate catalog the deallocate-not-destroy lifecycle keeps (spec §L5).
+  # warm test catalogs the deallocate-not-destroy lifecycle keeps (spec §L5).
   #
   # First, any project still running in a lane — the run is ending early (a throw) — is
   # stopped, its whole tree: it must not outlive the lock, or keep testing against a LocalDB

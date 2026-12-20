@@ -19,7 +19,7 @@
 #
 #   win-test-launch.sh --suite full          # classic + modern on one boot
 #   win-test-launch.sh --suite modern        # just the net10 projects
-#   win-test-launch.sh --project PGCrypto.Backend.Identity.Tests   # one project, either shape
+#   win-test-launch.sh --project Foo.Identity.Tests   # one project, either shape
 #   win-test-launch.sh /path/to/worktree --suite all --clean
 #
 # Every argument is passed through to win-test.sh untouched; this script parses only

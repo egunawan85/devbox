@@ -29,7 +29,7 @@ current git worktree; default suite is `integration`. The script:
 - leaves the box running; it self-deallocates after it's been idle a while.
 
 `--project <name>[,<name>]` runs exactly those test projects (the `.csproj` base name, e.g.
-`PGCrypto.Backend.Identity.Tests`), of either shape, instead of a suite. Use it while
+`Foo.Identity.Tests`), of either shape, instead of a suite. Use it while
 iterating on one area — one modern project takes a few minutes where `--suite full` takes
 about twelve — and keep `--suite full` for the run before a PR. It cannot be combined with
 `--suite`; a name that matches no project fails the run and lists the names that exist.
