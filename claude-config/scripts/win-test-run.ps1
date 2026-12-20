@@ -66,6 +66,24 @@
     - each project's log, its WIN-TEST-PROJECT line and the summary are printed in the
       usual order, as soon as that project and every one before it have finished, so the
       results have the same shape as a one-at-a-time run.
+  PROJECT SCRIPTS. A repo can have one of its test projects run by a script of its own in
+  place of `dotnet test` — to split one slow project across several test processes, say —
+  by setting, in its scripts/win-test.env:
+    WIN_TEST_PROJECT_SCRIPT=<project>=<repo-relative .ps1>[,<project>=<path>...]
+  The project is built exactly as it would be otherwise, and the script is then run, from
+  the repo root, as
+    <this runner's pwsh> -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <script>
+        -NoBuild -Configuration Debug -ResultsDirectory <results>\<project>.shards
+        [-Filter '<the dotnet test filter a plain run would use>']
+  in the project's slot: its console goes to <project>.log, and the per-project time limit
+  covers it and every process it starts. The folder is emptied first. The verdict stays the
+  runner's: the counts are the sum of every *.trx the script left in the folder, and the
+  project passes only if the script exited 0, at least one results file is there and
+  readable, the sum shows tests executed and none failed, and the script's last line
+  `TOTAL <p> passed, <f> failed, <s> skipped; <ran> ran of <discovered> discovered` names
+  the same passed and failed counts, no failures, and no fewer ran than discovered. It is
+  still one project in the summary. A malformed entry, or a script that is not a .ps1 inside
+  the repo, fails the run.
   In both modes the per-project time limit stops only that project's own processes: those
   Windows records as descended from the process the project was started in (as they stood
   when it stalled, and as they stand 30 s later), and started since the project began.
@@ -241,7 +259,10 @@ function Stop-ByNameSince([string[]] $Names, [datetime] $Since) {
 }
 # The time limit for work that runs alone (see (b) above), from a thread job: the old rule,
 # by name and start time, if Windows will not list processes at all.
-function Stop-StalledAlone([int] $RootPid, [datetime] $Since, [int] $GraceSec) {
+# $ExtraNames joins the second stop on the listed path only (never the by-name fallback):
+# a project run through the repo's script adds 'pwsh', the script's own process, which is a
+# child of this runner and started since the project began.
+function Stop-StalledAlone([int] $RootPid, [datetime] $Since, [int] $GraceSec, [string[]] $ExtraNames = @()) {
   $phase1 = @('testhost*', 'vstest.console')
   $phase2 = @('dotnet', 'testhost*', 'vstest.console')
   $t = Get-ProcessTable
@@ -256,7 +277,7 @@ function Stop-StalledAlone([int] $RootPid, [datetime] $Since, [int] $GraceSec) {
   Start-Sleep -Seconds $GraceSec
   $t = Get-ProcessTable
   Stop-Listed (@(Select-ProcessTree $t $RootPid $Since) + $snap + @(Select-Orphans $t $Since) +
-               @(Select-UnderLeftovers $t $Since)) $phase2
+               @(Select-UnderLeftovers $t $Since)) (@($phase2) + @($ExtraNames))
 }
 '@
 . ([scriptblock]::Create($TreeFunctions))
@@ -651,6 +672,38 @@ try {
   }
   if (-not $projects) { throw "win-test-run: every project '$pattern' selected needs credentials, and none were forwarded with --env-file" }
 
+  # --- projects the repo runs through a script of its own (see PROJECT SCRIPTS above) -----
+  # WIN_TEST_PROJECT_SCRIPT=<project>=<repo-relative .ps1>[,<project>=<path>...]. Every entry
+  # must be well formed and name a .ps1 inside the repo that exists: a setting that cannot be
+  # honoured fails the run rather than quietly testing the project some other way. An entry
+  # for a project this run did not select is said aloud and otherwise ignored.
+  $projectScripts = @{}
+  if ($env:WIN_TEST_PROJECT_SCRIPT) {
+    $repoRootPs = [IO.Path]::GetFullPath($RepoDir).TrimEnd('\') + '\'
+    foreach ($entry in @($env:WIN_TEST_PROJECT_SCRIPT -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
+      $pn, $ps = $entry -split '=', 2
+      $pn = "$pn".Trim(); $ps = "$ps".Trim()
+      if (-not $pn -or -not $ps) { throw "win-test-run: WIN_TEST_PROJECT_SCRIPT entry '$entry' is not <project>=<script path>" }
+      $full = [IO.Path]::GetFullPath((Join-Path $RepoDir $ps))
+      if (-not $full.StartsWith($repoRootPs, [StringComparison]::OrdinalIgnoreCase)) { throw "win-test-run: WIN_TEST_PROJECT_SCRIPT script '$ps' resolves outside the repo" }
+      if ([IO.Path]::GetExtension($full) -ne '.ps1') { throw "win-test-run: WIN_TEST_PROJECT_SCRIPT script '$ps' is not a .ps1" }
+      if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { throw "win-test-run: WIN_TEST_PROJECT_SCRIPT script '$ps' not found under $RepoDir" }
+      $key = $pn.ToLowerInvariant()
+      if ($projectScripts.ContainsKey($key)) { throw "win-test-run: WIN_TEST_PROJECT_SCRIPT names $pn more than once" }
+      $projectScripts[$key] = $full
+    }
+    $selectedNames = @($projects | ForEach-Object { [IO.Path]::GetFileNameWithoutExtension($_.Name).ToLowerInvariant() })
+    foreach ($k in $projectScripts.Keys) {
+      $rel = $projectScripts[$k].Substring($repoRootPs.Length)
+      if ($selectedNames -contains $k) { Write-Host "win-test-run: $k runs through the repo's script $rel (WIN_TEST_PROJECT_SCRIPT), not dotnet test" }
+      else { Write-Host "win-test-run: WIN_TEST_PROJECT_SCRIPT names $k, which this run did not select; ignored" }
+    }
+  }
+  function Get-ProjectScript([string] $Name) {
+    $k = $Name.ToLowerInvariant()
+    if ($projectScripts.ContainsKey($k)) { return $projectScripts[$k] } else { return $null }
+  }
+
   # --- the per-project time limit ----------------------------------------------------
   # A test host that stops making progress — deadlocked, or crashed and left waiting — used
   # to hold the whole run until the orchestrator's suite timeout, and every project after
@@ -863,11 +916,13 @@ try {
   }
   $gitDependentClasses = @($gitDependentClasses | Select-Object -Unique)
   $filterArgs = @()
+  $filterExpr = ''
   if ($gitDependentClasses.Count -gt 0) {
     # vstest filter grammar: FullyQualifiedName!~X&FullyQualifiedName!~Y (substring, ANDed
     # so every listed class is excluded). One --filter argument; repeating the flag would
     # keep only the last.
     $expr = ($gitDependentClasses | ForEach-Object { "FullyQualifiedName!~$_" }) -join '&'
+    $filterExpr = $expr
     $filterArgs = @('--filter', $expr)
     Write-Host "win-test-run: excluding $($gitDependentClasses.Count) test class(es) by name (tests that need the .git dir the sync omits, plus any listed in WIN_TEST_EXCLUDE_CLASSES): $($gitDependentClasses -join ', ')"
   }
@@ -876,8 +931,9 @@ try {
   # Reads the project's TRX, applies the verdict rules and prints its WIN-TEST-PROJECT line.
   # $OutputText is the project's own console output from this run, read for a host crash.
   $failed = 0
-  function Complete-Project([string] $Name, [int] $RcTest, [bool] $Stalled, [string] $OutputText) {
-    $trx = Join-Path $results "$Name.trx"
+  # $ScriptDir is set for a project run through the repo's script (PROJECT SCRIPTS above): its
+  # results are every TRX in that folder, summed, and its own TOTAL line must agree with them.
+  function Complete-Project([string] $Name, [int] $RcTest, [bool] $Stalled, [string] $OutputText, [string] $ScriptDir = '') {
     if ($Stalled) {
       $RcTest = 124
       Write-Host "win-test-run: $Name was still running at the ${ProjectTimeoutSec}s per-project limit, so its test processes were stopped. This is a stall, not a test verdict; the counts below are whatever finished first."
@@ -885,19 +941,62 @@ try {
     # A project that discovers/executes zero tests must FAIL the run (spec §X5: a run that
     # could not execute is a loud failure, never a silent pass) — vstest exits 0 for it.
     $executed = 0; $passed = 0; $failedTests = 0; $total = 0
-    if (Test-Path $trx) {
-        $counters    = ([xml](Get-Content $trx)).TestRun.ResultSummary.Counters
-        $executed    = [int]$counters.executed
-        $passed      = [int]$counters.passed
-        $failedTests = [int]$counters.failed
-        $total       = [int]$counters.total
+    # @(...) around the if, not inside it: an if-expression unrolls a one-element array.
+    $trxFiles = @(if ($ScriptDir) { Get-ChildItem -LiteralPath $ScriptDir -Filter '*.trx' -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName } }
+                  else { Join-Path $results "$Name.trx" | Where-Object { Test-Path $_ } })
+    # A results file that will not parse (a test process stopped mid-write) adds nothing and
+    # fails the project, rather than ending the whole run without a verdict.
+    $unreadable = @()
+    foreach ($trx in $trxFiles) {
+      try {
+        $counters     = ([xml](Get-Content -LiteralPath $trx -Raw)).TestRun.ResultSummary.Counters
+        if (-not $counters) { throw 'no ResultSummary counters' }
+        $executed    += [int]$counters.executed
+        $passed      += [int]$counters.passed
+        $failedTests += [int]$counters.failed
+        $total       += [int]$counters.total
+      } catch { $unreadable += (Split-Path $trx -Leaf) }
     }
     # 'total' counts what was DISCOVERED, 'executed' what actually ran, so the difference
     # is everything skipped — [Fact(Skip=...)] and anything the --filter above removed.
     $skipped = [Math]::Max(0, $total - $executed)
+    # For a scripted project the exit code is the script's, and is not enough on its own: the
+    # runner's own reading of the results must show a pass too, and the script's TOTAL line
+    # must name the same counts, so a shard whose results file is missing cannot hide behind
+    # an exit code of 0. Any of these turns the project's rc to 1 (it is not a pass).
+    $scriptProblem = $null
+    if ($ScriptDir -and -not $Stalled) {
+      $totalLine = @(($OutputText -split "`r?`n") | Where-Object { $_ -match '^\s*TOTAL (\d+) passed, (\d+) failed, (\d+) skipped; (\d+) ran of (\d+) discovered' }) | Select-Object -Last 1
+      if ($trxFiles.Count -eq 0) { $scriptProblem = "its script left no results file in $ScriptDir" }
+      elseif ($unreadable.Count -gt 0) { $scriptProblem = "results file(s) that could not be read: $($unreadable -join ', ')" }
+      elseif (-not $totalLine) { $scriptProblem = 'its script printed no TOTAL line' }
+      else {
+        $null = $totalLine -match '^\s*TOTAL (\d+) passed, (\d+) failed, (\d+) skipped; (\d+) ran of (\d+) discovered'
+        $tPassed = [int]$Matches[1]; $tFailed = [int]$Matches[2]; $tRan = [int]$Matches[4]; $tDiscovered = [int]$Matches[5]
+        if ($tPassed -ne $passed -or $tFailed -ne $failedTests) {
+          $scriptProblem = "its TOTAL line ($tPassed passed, $tFailed failed) does not match its $($trxFiles.Count) results file(s) ($passed passed, $failedTests failed)"
+        }
+        elseif ($tFailed -gt 0 -or $tRan -lt $tDiscovered) { $scriptProblem = "its TOTAL line reports $tFailed failed, $tRan ran of $tDiscovered discovered" }
+      }
+      Write-Host ("win-test-run: $Name (script) — {0} results file(s): {1} passed, {2} failed, {3} executed of {4}" -f $trxFiles.Count, $passed, $failedTests, $executed, $total)
+      if ($scriptProblem) {
+        Write-Host "win-test-run: $Name — $scriptProblem. Counted as a failure."
+        if ($RcTest -eq 0) { $RcTest = 1 }
+      }
+    }
+    elseif (-not $ScriptDir -and $unreadable.Count -gt 0) {
+      Write-Host "win-test-run: $Name — its results file could not be read. Counted as a failure."
+      if ($RcTest -eq 0) { $RcTest = 1 }
+    }
     $projOk  = $true
     if ($RcTest -ne 0) { $script:failed++; $projOk = $false }
     elseif ($executed -eq 0) { Write-Host "win-test-run: $Name executed ZERO tests — failing loud (spec X5)"; $script:failed++; $projOk = $false }
+    elseif ($failedTests -gt 0) {
+      # Not reachable from dotnet test (it exits non-zero on a failed test), but a script's
+      # exit code is the script's word, and the results file is the runner's evidence.
+      Write-Host "win-test-run: $Name exited 0 but its results show $failedTests failed test(s). Counted as a failure."
+      $RcTest = 1; $script:failed++; $projOk = $false
+    }
     # A test host that crashes mid-run (a background thread throwing, say) aborts the run:
     # every counter is green, only the exit code is red, and the tests the host never
     # reached are simply missing from the counts. Say so, so the reader looks at the crash
@@ -923,14 +1022,32 @@ try {
   # running then, it records the stall and stops that work's processes (Stop-StalledAlone
   # above): test hosts first, which is what lets `dotnet test` itself return, then after a
   # grace period any dotnet process still left (a hung build or vstest).
-  function Start-Watchdog([datetime] $Since, [string] $Marker) {
-    Start-ThreadJob -ArgumentList $ProjectTimeoutSec, $Since, $Marker, $PID, $TreeFunctions -ScriptBlock {
-      param($limitSec, $since, $marker, $runnerPid, $treeFunctions)
+  function Start-Watchdog([datetime] $Since, [string] $Marker, [string[]] $ExtraNames = @()) {
+    # The names travel as one comma-joined string: an array in -ArgumentList is spread.
+    Start-ThreadJob -ArgumentList $ProjectTimeoutSec, $Since, $Marker, $PID, $TreeFunctions, (@($ExtraNames) -join ',') -ScriptBlock {
+      param($limitSec, $since, $marker, $runnerPid, $treeFunctions, $extraNamesText)
+      $extraNames = @("$extraNamesText" -split ',' | Where-Object { $_ })
       . ([scriptblock]::Create($treeFunctions))
       Start-Sleep -Seconds $limitSec
       Set-Content -Path $marker -Value (Get-Date -Format o)
-      Stop-StalledAlone -RootPid $runnerPid -Since $since -GraceSec 30
+      Stop-StalledAlone -RootPid $runnerPid -Since $since -GraceSec 30 -ExtraNames @($extraNames)
     }
+  }
+  $pwshExe = (Get-Process -Id $PID).Path
+  # How a project run through the repo's script is called (PROJECT SCRIPTS above): the
+  # runner's own pwsh, the build the runner made, a results folder of its own, and the filter
+  # the plain run would use. As arguments, never one command line, so nothing needs quoting.
+  function Get-ProjectScriptArgs([string] $ScriptPath, [string] $Dir) {
+    $a = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $ScriptPath,
+           '-NoBuild', '-Configuration', 'Debug', '-ResultsDirectory', $Dir)
+    if ($filterExpr) { $a += @('-Filter', $filterExpr) }
+    return ,$a
+  }
+  # The folder starts empty, so nothing an earlier run left can be counted as this run's.
+  function Reset-ScriptResults([string] $Dir) {
+    Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $Dir) { throw "win-test-run: could not clear the earlier results in $Dir" }
+    New-Item -ItemType Directory -Force -Path $Dir | Out-Null
   }
 
   $projectStats = @()
@@ -945,6 +1062,38 @@ try {
     # deliberately sln-decoupled), so a solution build could not cover them anyway.
     $isSdk = $sdkStyle.FullName -contains $p.FullName
     $shape = if ($isSdk) { 'sdk-style' } else { 'classic' }
+    $projScript = Get-ProjectScript $name
+    if ($projScript) {
+      # Run through the repo's script (PROJECT SCRIPTS above). It never builds, so a project
+      # that would have built itself under dotnet test is built here first, inside the same
+      # time limit. Its console goes to the project's log as dotnet test's would; its results
+      # go to a folder of its own, which the verdict reads in full.
+      Write-Host "win-test-run: $(Split-Path $projScript -Leaf) for $name ($shape)"
+      $scriptDir = Join-Path $results "$name.shards"
+      Reset-ScriptResults $scriptDir
+      $stallMarker = Join-Path $results "$name.stalled"
+      Remove-Item $stallMarker -Force -ErrorAction SilentlyContinue
+      $projLog = Join-Path $results "$name.log"
+      $watchdog = Start-Watchdog -Since (Get-Date) -Marker $stallMarker -ExtraNames @('pwsh')
+      $projOut = $null
+      $rcTest  = 0
+      if ($isSdk -and -not $prebuilt) {
+        & dotnet build $p.FullName --nologo *>&1 | Tee-Object -FilePath $projLog -Append | Tee-Object -Variable buildOut | Out-Null
+        $rcTest = $LASTEXITCODE
+        if ($rcTest -ne 0) { Write-Host "win-test-run: building $name failed (dotnet build exit $rcTest); its script was not run — see $name.log" }
+      }
+      if ($rcTest -eq 0 -and -not (Test-Path $stallMarker)) {
+        $scriptArgs = Get-ProjectScriptArgs -ScriptPath $projScript -Dir $scriptDir
+        & $pwshExe @scriptArgs *>&1 | Tee-Object -FilePath $projLog -Append | Tee-Object -Variable projOut
+        $rcTest = if ($null -eq $LASTEXITCODE) { 1 } else { $LASTEXITCODE }
+      }
+      $stalled = Test-Path $stallMarker
+      Stop-Job -Job $watchdog -ErrorAction SilentlyContinue
+      Remove-Job -Job $watchdog -Force -ErrorAction SilentlyContinue
+      $projectStats += Complete-Project -Name $name -RcTest $rcTest -Stalled $stalled -OutputText ($projOut | Out-String) -ScriptDir $scriptDir
+      Touch-Heartbeat
+      continue
+    }
     Write-Host "win-test-run: dotnet test $name ($shape)"
     # Assigned in branches, not `= if (...) { $arr }`: an if-expression unrolls a one-element
     # array to a bare string, and splatting a string passes it character by character.
@@ -1084,12 +1233,20 @@ try {
   Remove-Item $laneDir -Recurse -Force -ErrorAction SilentlyContinue
   New-Item -ItemType Directory -Force -Path $laneDir | Out-Null
   function ConvertTo-PsLiteral([string] $s) { "'" + ($s -replace "'", "''") + "'" }
-  $pwshExe = (Get-Process -Id $PID).Path
   function Start-LaneProject($Slot) {
-    $testArgs = @('test', $Slot.Project.FullName, '--no-build', '--no-restore', '--nologo')
-    if (-not $Slot.IsSdk) { $testArgs += $adapterArgs }
-    $testArgs += $filterArgs
-    $testArgs += @('--logger', "trx;LogFileName=$($Slot.Name).trx", '--results-directory', $results)
+    # A project run through the repo's script (PROJECT SCRIPTS above) runs that script in
+    # place of dotnet test, under this same child, so the lane's tree holds all it starts.
+    if ($Slot.Script) {
+      Reset-ScriptResults $Slot.ScriptDir
+      $exe = $pwshExe
+      $testArgs = Get-ProjectScriptArgs -ScriptPath $Slot.Script -Dir $Slot.ScriptDir
+    } else {
+      $exe = 'dotnet'
+      $testArgs = @('test', $Slot.Project.FullName, '--no-build', '--no-restore', '--nologo')
+      if (-not $Slot.IsSdk) { $testArgs += $adapterArgs }
+      $testArgs += $filterArgs
+      $testArgs += @('--logger', "trx;LogFileName=$($Slot.Name).trx", '--results-directory', $results)
+    }
     # MSBUILDDISABLENODEREUSE: an MSBuild worker left over from one project and picked up by
     # another would sit outside the second project's process tree, out of reach of its
     # time limit. Anything the child itself fails on goes into the project's log, which is
@@ -1099,7 +1256,7 @@ try {
       '$ErrorActionPreference = ''Stop'''
       '$env:MSBUILDDISABLENODEREUSE = ''1'''
       'try {'
-      ('  & dotnet ' + (($testArgs | ForEach-Object { ConvertTo-PsLiteral $_ }) -join ' ') +
+      ('  & ' + (ConvertTo-PsLiteral $exe) + ' ' + (($testArgs | ForEach-Object { ConvertTo-PsLiteral $_ }) -join ' ') +
        ' *>&1 | Tee-Object -FilePath ' + $logLit + ' -Append | Out-Null')
       '} catch {'
       ('  Add-Content -Path ' + $logLit + ' -Value ("win-test-run: running this project failed: " + $_)')
@@ -1148,8 +1305,10 @@ try {
   $script:laneSlots = @(foreach ($p in $projects) {
     $isSdk = $sdkStyle.FullName -contains $p.FullName
     $name  = [IO.Path]::GetFileNameWithoutExtension($p.Name)
+    $projScript = Get-ProjectScript $name
     [pscustomobject]@{
       Name = $name; Project = $p; IsSdk = $isSdk; Shape = $(if ($isSdk) { 'sdk-style' } else { 'classic' })
+      Script = $projScript; ScriptDir = $(if ($projScript) { Join-Path $results "$name.shards" } else { '' })
       Log = (Join-Path $results "$name.log"); LogStart = 0L
       Proc = $null; Started = $null; Stalled = $false; KillAt = $null; Snap = @(); Kills = 0; Done = $false; Rc = 1
     }
@@ -1207,13 +1366,14 @@ try {
     # Report, in the usual order, every project whose turn has come.
     while ($report -lt $slotCount -and $script:laneSlots[$report].Done) {
       $s = $script:laneSlots[$report]
-      Write-Host "win-test-run: dotnet test $($s.Name) ($($s.Shape))"
+      if ($s.Script) { Write-Host "win-test-run: $(Split-Path $s.Script -Leaf) for $($s.Name) ($($s.Shape))" }
+      else           { Write-Host "win-test-run: dotnet test $($s.Name) ($($s.Shape))" }
       $text = Read-LogSince -Path $s.Log -Offset $s.LogStart
       if ($text) {
         Write-Host -NoNewline $text
         if (-not $text.EndsWith("`n")) { Write-Host '' }
       }
-      $projectStats += Complete-Project -Name $s.Name -RcTest $s.Rc -Stalled $s.Stalled -OutputText $text
+      $projectStats += Complete-Project -Name $s.Name -RcTest $s.Rc -Stalled $s.Stalled -OutputText $text -ScriptDir $s.ScriptDir
       $report++
     }
     if (((Get-Date) - $lastBeat).TotalSeconds -ge 30) { Touch-Heartbeat; $lastBeat = Get-Date }

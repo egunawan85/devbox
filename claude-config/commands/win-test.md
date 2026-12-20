@@ -90,6 +90,12 @@ once, together, and tests up to `n` at a time. Each project's log and result lin
 come out in the usual order, just in bursts rather than as a stream. Only the repo can
 vouch that its projects don't share a database, so only the repo sets it.
 
+A repo can have one slow test project run by a script of its own instead of `dotnet test`
+(to split it across several test processes): `WIN_TEST_PROJECT_SCRIPT=<project>=<script.ps1>`
+in its `scripts/win-test.env`. The script's results land in `tmp/win-test/<project>.shards/`;
+the project still counts as one in the summary, and passes only when the script exits 0
+and the runner's own count of those results shows tests run and none failed.
+
 The script's exit code mirrors the suite (0 = all passed). Exit 124 means the run
 **timed out — possible hang**, not a suite verdict: report it as such.
 
