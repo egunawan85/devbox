@@ -6,11 +6,9 @@ allowed-tools: Bash(~/.claude/scripts/win-test.sh:*), Bash(~/.claude/scripts/win
 
 # /win-test — run Windows-only tests on the appliance
 
-You're on the Linux devbox. Some suites (this project's own CLAUDE.md says which — the
-kash-cards integration + regression tests target .NET Framework 4.8 + SQL Server LocalDB)
-**cannot run here**. (runegate's tests are .NET 10 and run on Linux, via `/lin-test`; it
-uses this box only for an occasional Windows canary run.) This command runs them for real on the ephemeral
-Windows box and brings the results back. It does not "simulate" — a green here means the
+You're on the Linux devbox. Some suites — .NET Framework 4.x or SQL Server LocalDB; the
+project's own CLAUDE.md says which — **cannot run here**. This command runs them for real
+on the ephemeral Windows box and brings the results back. It does not "simulate" — a green here means the
 suite actually passed on Windows.
 
 ## Step 1 — Run it
@@ -55,17 +53,13 @@ the runner prebuilds with nuget/msbuild), these are built by `dotnet test` itsel
 of them belong to a root `.sln`.
 
 `--suite e2e` is special: instead of the generic nuget/msbuild/dotnet-test runner it routes
-to the repo's own box-side runner (`scripts/win-test-e2e.ps1`), which deploys the full IIS
-stack (API + INT + BFF), builds and stages the SPA, installs Chromium, and runs the
-Playwright `QryptoOmni.Tests.E2E` suite against the local origin. It needs the appliance to
-have IIS (auto-provisioned via `deploy-iis.ps1 setup`) and a SQL Server on `localhost:1433`
-(LocalDB alone is not enough); the runner fails loudly if the SQL prereq is missing.
+to the repo's own box-side runner (`scripts/win-test-e2e.ps1`). What it deploys and needs
+is in that repo's docs.
 
 `--env-file <path>` forwards that file's `KEY=VALUE` pairs to the suite as **environment
 variables on the box**. Use it for suites that configure themselves from the process
-environment and would otherwise fail their own preflight gate — `smoke`
-(`PGCrypto.Tests.Smoke`) reads its API url/key/secret via `Environment.GetEnvironmentVariable`
-with no dotenv fallback, and `e2e` needs the same. Those secrets can't simply be synced:
+environment and would otherwise fail their own preflight gate — a smoke suite that reads
+its API url/key/secret via `Environment.GetEnvironmentVariable` with no dotenv fallback, say. Those secrets can't simply be synced:
 they live in gitignored symlinks that rsync ships as links that dangle on Windows.
 
 The values go over the ssh channel's stdin, base64-encoded, into a box-side wrapper that
@@ -122,7 +116,7 @@ as failures.
 
 `stalled=` names projects stopped at the per-project time limit. That is a stall, not a
 test verdict: report it as a possible hang in that project, with the log tail. `notrun=`
-names projects the repo marks as needing forwarded credentials (runegate's smoke suite) that
+names projects the repo marks as needing forwarded credentials (a smoke suite, say) that
 a broad suite left out because no `--env-file` came with the run; mention it rather than let
 the count read as full coverage. A project whose tests all passed but whose test host then
 crashed fails with a line saying so — report the crash, not a failing test.

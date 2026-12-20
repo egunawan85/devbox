@@ -229,6 +229,10 @@ Each requirement is observable — you can check whether a given setup satisfies
   `box` is the appliance the run was on, and is the last field: everything before it
   reads as it did when there was one appliance.
 
+  Projects' own scripts parse this line, so its fields are never renamed or dropped,
+  only added before `box`. They match ` rc=0 ` with a space each side, so `rc` is never
+  the last field; the line may carry a `lin-test: ` or `lin-test-run: ` prefix.
+
   `rc` is the verdict. The counts are read from the test runner's own summary lines in
   the log, summed over every test run in it: `counts=vitest` from vitest's
   `Tests  N passed | M failed`, `counts=dotnet` from `dotnet test`'s per-project
