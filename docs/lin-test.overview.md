@@ -120,6 +120,11 @@ because SQL Server logins belong to the server and the projects cannot share one
 have run here since December 2026; the Windows box is kept for kash-cards (.NET Framework) and
 for runegate's occasional Windows canary before a production release.
 
+The box carries one .NET install, Microsoft's, with the SDK bands projects pin (10.0.1xx
+and 10.0.4xx today) side by side in `/usr/share/dotnet`; each project's `global.json`
+picks its own (spec §R4b). Ubuntu's own .NET packages are not used: Ubuntu builds only
+the 1xx band, which a project pinning 10.0.400 cannot use.
+
 The box's 16 GB is the limit. Each SQL Server wants about 2 GB and must be capped
 (`--memory` and `MSSQL_MEMORY_LIMIT_MB`): uncapped, each one sizes itself to most of the
 machine. After the system, Docker and the build and test processes, about **four or

@@ -32,9 +32,18 @@ Each requirement is observable — you can check whether a given setup satisfies
   BuildKit builds work) usable without sudo, the Playwright Chromium libraries with
   their AppArmor grant ([devbox.spec T6]), PowerShell 7 (`pwsh` on the PATH of an
   ssh command, the `powershell` snap as on the devbox) for checks that run `*.ps1`
-  scripts and Pester tests, and the **.NET 10 SDK** (Ubuntu's `dotnet-sdk-10.0`, the
-  10.0.1xx band, from the archive or else `ppa:dotnet/backports`) for checks that run
-  `dotnet test`. Source arrives per run (§S).
+  scripts and Pester tests, and the **.NET SDKs** for checks that run `dotnet test`
+  (§R4b). Source arrives per run (§S).
+- **R4b** The .NET SDKs are the newest patch of each feature band in the profile's
+  `DOTNET_SDK_CHANNELS` (default `10.0.1xx 10.0.4xx`), all in **one install root**,
+  `/usr/share/dotnet`, which `/usr/bin/dotnet` points to. So one `dotnet` sees every
+  band and a project's `global.json` picks its own; a project without one gets the
+  newest. They are Microsoft's builds, installed by Microsoft's `dotnet-install.sh`:
+  Ubuntu builds only the 1xx band, and Microsoft's package feed has no .NET 10 for
+  24.04. No Ubuntu .NET package is installed — a second root would shadow this one. A
+  band moves to its newest patch when the box is set up (`up`, `toolchain`), and only
+  then. The list names bands, not projects: a project that pins a new band adds it
+  here.
 - **R4a** The Docker images a check starts are **pulled ahead**, by `up` and
   `toolchain`: the profile's `APPLIANCE_IMAGES` (default
   `mcr.microsoft.com/mssql/server:2022-CU28-GDR1-ubuntu-22.04`, the SQL Server runegate's
@@ -274,8 +283,8 @@ Each requirement is observable — you can check whether a given setup satisfies
   command resolution of §X2, and placement (§P) — the order of choice, and whole runs
   across two stand-in appliances: three at once, a box that will not start, a box that
   cannot be reached. No network.
-- Live, on the appliance: `devbox -p lin-test up` from nothing (its verify lists the .NET
-  SDK and each pre-pulled image), `doctor`, a full
+- Live, on the appliance: `devbox -p lin-test up` from nothing (its verify lists each .NET
+  SDK band, that a `global.json` pinning it resolves, and each pre-pulled image), `doctor`, a full
   `/lin-test` of a project's check with counts compared against the same check on the
   devbox, three runs asked for at once (two side by side on different appliances, the
   third queued), and every box found deallocated (`az vm list -d`) after being left alone.

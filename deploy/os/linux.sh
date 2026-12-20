@@ -557,11 +557,16 @@ EOF
 # sync), plus PowerShell 7 for projects whose check runs *.ps1 scripts and Pester tests.
 # pwsh is the `powershell` snap, as on the devbox (/snap/bin/pwsh, on PATH for ssh
 # commands via /etc/environment).
-# Also the .NET SDK, for projects whose check is `dotnet test`: Ubuntu's own build,
-# package dotnet-sdk-10.0 (the 10.0.1xx band), from the archive when 24.04 carries it and
-# otherwise from Ubuntu's .NET backports archive (ppa:dotnet/backports), the source
-# Ubuntu names for newer .NET on an LTS. apt keeps it on the 10.0 line, patch releases
-# only. And the Docker images a check starts, pulled ahead (APPLIANCE_IMAGES), so a run
+# Also the .NET SDKs, for projects whose check is `dotnet test`: the newest patch of each
+# SDK feature band in DOTNET_SDK_CHANNELS, all in ONE install root, /usr/share/dotnet,
+# with /usr/bin/dotnet pointing there, so a single dotnet sees every one and each
+# project's global.json picks its own. They are Microsoft's builds, put there by
+# Microsoft's dotnet-install.sh: Ubuntu builds only the 10.0.1xx band (its archive and
+# ppa:dotnet/backports alike), and Microsoft's package feed carries no .NET 10 for 24.04.
+# Ubuntu's own .NET packages are removed, so there is no second root to shadow this one.
+# A band is installed at its newest patch when the box is set up (`up`, `toolchain`) and
+# moves only then; older patches stay and the newest wins. The list names SDK bands, not
+# projects: when a project pins a new band, add the band. And the Docker images a check starts, pulled ahead (APPLIANCE_IMAGES), so a run
 # does not spend its first minutes downloading a database. A pulled image is never
 # pulled again, so name pinned tags: a moving tag like `2022-latest` stays at whatever it
 # was on the day it was first pulled. Idempotent; a converged box changes nothing.
@@ -570,8 +575,11 @@ EOF
 # container of it per test project. Pinned to a cumulative update; move it on purpose,
 # together with the tag the project's own script names.
 APPLIANCE_IMAGES_DEFAULT="mcr.microsoft.com/mssql/server:2022-CU28-GDR1-ubuntu-22.04"
+# DOTNET_SDK_CHANNELS default: the 10.0 feature bands projects pin today — 10.0.1xx, the
+# band a plain .NET 10 install gives, and 10.0.4xx, the newest.
+DOTNET_SDK_CHANNELS_DEFAULT="10.0.1xx 10.0.4xx"
 install_appliance_layout() {
-  local host=$1 images img
+  local host=$1 images img channels ch
   [ -n "${CI_DIR:-}" ] || return 0
   case "$CI_DIR" in /*) ;; *) die "CI_DIR must be an absolute path on a Linux appliance, got '$CI_DIR'" ;; esac
   case "$CI_DIR" in *[!a-zA-Z0-9/._-]*|*..*) die "CI_DIR has characters outside [a-zA-Z0-9/._-]: '$CI_DIR'" ;; esac
@@ -579,8 +587,12 @@ install_appliance_layout() {
   for img in $images; do
     case "$img" in -*|*[!a-zA-Z0-9/._:@-]*) die "APPLIANCE_IMAGES has a name outside [a-zA-Z0-9/._:@-]: '$img'" ;; esac
   done
-  log "ensuring the appliance work area on $host ($CI_DIR), the .NET SDK and the pre-pulled images"
-  ssh_box "$host" "CI_DIR='$CI_DIR' IMAGES='$(echo $images)' bash -s" <<'EOF'
+  channels=${DOTNET_SDK_CHANNELS-$DOTNET_SDK_CHANNELS_DEFAULT}
+  for ch in $channels; do
+    [[ "$ch" =~ ^[0-9]+\.[0-9]+\.[0-9]xx$ ]] || die "DOTNET_SDK_CHANNELS names an SDK feature band like 10.0.4xx, not '$ch'"
+  done
+  log "ensuring the appliance work area on $host ($CI_DIR), the .NET SDKs and the pre-pulled images"
+  ssh_box "$host" "CI_DIR='$CI_DIR' IMAGES='$(echo $images)' CHANNELS='$(echo $channels)' bash -s" <<'EOF'
 set -eu
 me=$(id -un)
 sudo install -d -o "$me" -g "$me" -m 0755 "$CI_DIR"
@@ -591,18 +603,46 @@ else
   echo "appliance: installing PowerShell 7 (snap powershell --classic)"
   sudo snap install powershell --classic
 fi
-if dpkg-query -W -f='${Status}' dotnet-sdk-10.0 2>/dev/null | grep -q 'install ok installed'; then
-  echo "appliance: dotnet-sdk-10.0 already installed"
+DOTNET_DIR=/usr/share/dotnet
+# What Microsoft's builds need from the OS on 24.04. Installed by name, so they stay when
+# Ubuntu's .NET packages, which pulled some of them in, are removed below.
+need=""
+for pkg in ca-certificates curl libc6 libgcc-s1 libicu74 liblttng-ust1t64 libssl3t64 libstdc++6 libunwind8 zlib1g; do
+  dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q 'install ok installed' || need="$need $pkg"
+done
+if [ -z "$need" ]; then
+  echo "appliance: .NET's OS libraries already installed"
 else
+  echo "appliance: installing .NET's OS libraries:$need"
   sudo apt-get update -qq
-  if [ -z "$(apt-cache policy dotnet-sdk-10.0 2>/dev/null | sed -n 's/^ *Candidate: //p' | grep -v '(none)')" ]; then
-    echo "appliance: dotnet-sdk-10.0 is not in this release's archive; adding ppa:dotnet/backports"
-    sudo add-apt-repository -y ppa:dotnet/backports
-    sudo apt-get update -qq
-  fi
-  echo "appliance: installing dotnet-sdk-10.0"
-  sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq dotnet-sdk-10.0
+  # shellcheck disable=SC2086
+  sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $need
 fi
+# The SDKs first, so a failed download leaves the box as it was.
+installer=$(mktemp)
+trap 'rm -f "$installer"' EXIT
+curl -fsSL --retry 3 https://dot.net/v1/dotnet-install.sh -o "$installer" ||
+  { echo "appliance: could not download dotnet-install.sh" >&2; exit 1; }
+for ch in $CHANNELS; do
+  # Resolves the band's newest patch, and says so when that one is already there.
+  out=$(sudo bash "$installer" --channel "$ch" --install-dir "$DOTNET_DIR" --no-path 2>&1) ||
+    { printf '%s\n' "$out" >&2; echo "appliance: dotnet-install.sh failed for .NET SDK $ch" >&2; exit 1; }
+  echo "appliance: .NET SDK $ch:"
+  printf '%s\n' "$out" | grep -i -E 'already installed|installed version|installation finished' |
+    sed 's/^dotnet-install: */appliance:   /' || true
+done
+# Then Ubuntu's own .NET goes: a second install root would shadow this one.
+ubuntu_dotnet=$(dpkg-query -W -f='${Package} ${Status}\n' 'dotnet*' 'aspnetcore*' 'netstandard*' 2>/dev/null |
+                awk '/ install ok installed$/ {print $1}' | tr '\n' ' ')
+if [ -n "$ubuntu_dotnet" ]; then
+  echo "appliance: removing Ubuntu's .NET packages: $ubuntu_dotnet"
+  # shellcheck disable=SC2086
+  sudo env DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq $ubuntu_dotnet >/dev/null
+fi
+sudo ln -sfn "$DOTNET_DIR/dotnet" /usr/bin/dotnet
+# Where an app host looks for .NET when DOTNET_ROOT is unset.
+sudo install -d -m 0755 /etc/dotnet
+echo "$DOTNET_DIR" | sudo tee /etc/dotnet/install_location >/dev/null
 # sudo: images are the daemon's, whoever pulls them, and a login user added to the
 # docker group in this same `up` does not have the group until its next login.
 for img in $IMAGES; do
@@ -623,7 +663,21 @@ check "rsync"                        "rsync --version"
 check "jq"                           "jq --version"
 check "flock"                        "command -v flock"
 check "pwsh"                         "pwsh -NoProfile -Command '\$PSVersionTable.PSVersion'"
-check ".NET SDK 10.0.1xx"            "dotnet --list-sdks | grep -q '^10\.0\.1'"
+check "dotnet is $DOTNET_DIR's"       "[ \"\$(readlink -f \"\$(command -v dotnet)\")\" = '$DOTNET_DIR/dotnet' ]"
+check "no Ubuntu .NET package"        "! dpkg-query -W -f='\${Status}\\n' 'dotnet*' 'aspnetcore*' 'netstandard*' 2>/dev/null | grep -q 'install ok installed'"
+# Each band is there, and a global.json pinning that band's first release finds it: the
+# exact question `dotnet` answers for a project before running anything.
+pin_resolves() {
+  local d rc; d=$(mktemp -d)
+  printf '{ "sdk": { "version": "%s", "rollForward": "latestPatch" } }\n' "$1" > "$d/global.json"
+  (cd "$d" && dotnet --version) >/dev/null 2>&1; rc=$?
+  rm -rf "$d"; return $rc
+}
+for ch in $CHANNELS; do
+  band=${ch%xx}
+  check ".NET SDK $ch in $DOTNET_DIR"  "dotnet --list-sdks | grep -q '^${band//./\\.}[0-9][0-9] \[$DOTNET_DIR/sdk\]'"
+  check "global.json pin ${band}00 resolves" "pin_resolves '${band}00'"
+done
 for img in $IMAGES; do
   check "image $img"                 "sudo docker image inspect '$img'"
 done
