@@ -107,8 +107,7 @@ Two things about what the box has, which can make a check behave differently the
   only when something was built beforehand on the machine — a local Docker image, a
   downloaded browser — are *skipped* there, not failed. So compare the **skipped** count
   with a devbox run, and when it is higher say which tests were skipped and why; the
-  remedy is for the project's `LIN_TEST_CMD` to build what its check needs (for anvil:
-  `infra/workspace-image.sh && infra/gateway-image.sh` before the check).
+  remedy is for the project's `LIN_TEST_CMD` to build what its check needs.
 
 **Never** report a check as passed without a run whose `rc=0` you actually saw. If you
 couldn't run it, say exactly that and why.

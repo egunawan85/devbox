@@ -79,19 +79,24 @@ otherwise do work on a repo, follow this workflow:
      through a lock.** Several sessions share the devbox, and
      two full checks at once fail on timeouts that say nothing
      about the code. A project's _full check_ is its complete
-     test command; a quick, targeted test — one file, a
-     typecheck, a lint — is not one and needs none of this.
+     test command. Its _quick check_, if it has one (only the
+     parts a change touches), counts as a full check: it can
+     grow into the whole thing. One test file, a typecheck or a
+     lint needs none of this, and nor does a check whose tests
+     all run on the test machines while the devbox only sends
+     files and waits.
 
      1. Run a full check on the devbox by default, in the
         background, and only through the lock:
         `flock -n -E 75 ~/.config/devbox/full-check.lock <full check command>`
      2. If that exits **75** straight away, another session's
         full check holds the lock. Don't retry it and don't run
-        the check without the lock — run it on the ephemeral
-        Linux box with `/lin-test` instead, and wait there if it
-        queues. If the project's check cannot run on the Linux
-        box, wait for the lock instead: the same command
-        without `-n -E 75`.
+        the check without the lock — run it off the devbox
+        instead: through the project's own check if its docs say
+        it can send its tests to the test machines, otherwise with
+        `/lin-test`, and wait there if it queues. If neither works,
+        wait for the lock instead: the same command without
+        `-n -E 75`.
      3. If it runs, that is the result. The lock is released
         when the check ends; there is nothing to unlock by hand.
 
@@ -150,7 +155,9 @@ otherwise do work on a repo, follow this workflow:
    references to ephemeral planning docs (see "Write for the
    long term").
 
-9. **Merge gate.** Merging the PR to main — and any push or
+9. **Merge gate.** If the project's docs give a
+   merge-readiness command, run it before asking to merge, and
+   merge with the command it prints. Merging the PR to main — and any push or
    commit OUTSIDE a worktree — still requires my explicit
    go-ahead. Commits and branch pushes INSIDE a worktree are
    pre-approved (isolated, reversible local branch); you may

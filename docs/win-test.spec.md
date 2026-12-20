@@ -187,6 +187,11 @@ Each requirement is observable — you can check whether a given setup satisfies
   `stalled=` names projects stopped at the §X7a per-project limit, and `notrun=` the
   projects §X1d left out for want of forwarded credentials; neither is a pass.
 
+  Projects' own scripts parse the summary, so its fields are never renamed or dropped,
+  only added, and `rc` stays last: they match `suite=`, `projects=`, `passed=`,
+  `failed=`, `stalled=` and `notrun=` each followed by a space, after an optional
+  `win-test: ` prefix.
+
   The summary is also carried in the §X6 sentinel, so the orchestrator echoes it
   without reading the console log at all. It stays **absent** on paths that never reach
   a verdict (lock timeout, build throw) — nothing is reported about a run that did not
