@@ -259,9 +259,10 @@ function Stop-ByNameSince([string[]] $Names, [datetime] $Since) {
 }
 # The time limit for work that runs alone (see (b) above), from a thread job: the old rule,
 # by name and start time, if Windows will not list processes at all.
-# $ExtraNames joins the second stop on the listed path only (never the by-name fallback):
-# a project run through the repo's script adds 'pwsh', the script's own process, which is a
-# child of this runner and started since the project began.
+# $ExtraNames joins the second stop on the listed path only (never the by-name fallback), and
+# only for this runner's own tree (never an orphan): a project run through the repo's script
+# adds 'pwsh', the script's own process, a child of this runner started since the project
+# began. A pwsh that has merely lost its parent could be another run's relay.
 function Stop-StalledAlone([int] $RootPid, [datetime] $Since, [int] $GraceSec, [string[]] $ExtraNames = @()) {
   $phase1 = @('testhost*', 'vstest.console')
   $phase2 = @('dotnet', 'testhost*', 'vstest.console')
@@ -276,8 +277,9 @@ function Stop-StalledAlone([int] $RootPid, [datetime] $Since, [int] $GraceSec, [
   Stop-Listed (@($snap) + @(Select-Orphans $t $Since) + @(Select-UnderLeftovers $t $Since)) $phase1
   Start-Sleep -Seconds $GraceSec
   $t = Get-ProcessTable
-  Stop-Listed (@(Select-ProcessTree $t $RootPid $Since) + $snap + @(Select-Orphans $t $Since) +
-               @(Select-UnderLeftovers $t $Since)) (@($phase2) + @($ExtraNames))
+  $tree = @(Select-ProcessTree $t $RootPid $Since) + $snap
+  Stop-Listed ($tree + @(Select-Orphans $t $Since) + @(Select-UnderLeftovers $t $Since)) $phase2
+  if (@($ExtraNames).Count -gt 0) { Stop-Listed $tree @($ExtraNames) }
 }
 '@
 . ([scriptblock]::Create($TreeFunctions))
