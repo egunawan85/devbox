@@ -328,6 +328,12 @@ Each requirement is observable — you can check whether a given setup satisfies
 - **I4** Policy lives where it's loaded on demand: the **rule** in global CLAUDE.md
   (Windows tests → `/win-test`, never fake), the **procedure** in the command + scripts +
   this doc, the **which-suites-and-why** in each project's own CLAUDE.md.
+- **I5** The box runs **its own copy** of the runner (`~/.claude/scripts/win-test-run.ps1`,
+  linked into the repo copy at `REPO_DIR`). Nothing refreshes it on its own and nothing
+  warns when it is out of date: after any change to the runner, bring the devbox's
+  checkout up to date (`git -C ~/devbox pull --ff-only`) and run
+  `devbox -p win-test configure` from the devbox, which sends that checkout's main to
+  the box. Until then the box keeps running the old runner.
 
 ## Status
 
