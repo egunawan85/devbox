@@ -344,7 +344,32 @@ echo "operator-tools: installed $(az version --output tsv --query '"azure-cli"' 
 EOF
 }
 
-# os_configure HOST — ensure the machine identity + operator tools, clone/pull the repo
+# ---- agent CLIs beyond Claude Code ------------------------------------------
+# OpenRouter's Ori CLI (`ori`, whose native coding agent is Ori Code; it also launches
+# claude/codex/opencode through OpenRouter). A default install on every Linux box, done
+# by configure like the operator tools, so fresh and already-deployed boxes converge;
+# fast no-op once ori is present. Installed per-user (no sudo needed) with OpenRouter's
+# official installer into ~/.local/bin, which verifies the binary against the release's
+# SHA256SUMS. ORI_TELEMETRY=0 turns off the installer's own install-ping. The installer
+# also adds ~/.local/bin to PATH in ~/.bashrc/~/.profile (an `# >>> ori >>>` block) and,
+# with the box's passwordless sudo, symlinks /usr/local/bin/ori. `ori login` stays
+# manual/interactive, like `az login`. Upgrades are `ori update`, not configure.
+ensure_ori() {
+  local host=$1
+  ssh_box "$host" 'bash -s' <<'EOF'
+set -eu
+if command -v ori >/dev/null 2>&1 || [ -x "$HOME/.local/bin/ori" ]; then
+  echo "agent-clis: ori already installed -- nothing to do"; exit 0
+fi
+echo "agent-clis: installing ori (OpenRouter installer)"
+curl -fsSL --proto '=https' --retry 3 https://openrouter.ai/labs/ori/install.sh \
+  | ORI_INSTALL_DIR="$HOME/.local/bin" ORI_TELEMETRY=0 bash
+[ -x "$HOME/.local/bin/ori" ] || { echo "agent-clis: ori install FAILED (no ~/.local/bin/ori)" >&2; exit 1; }
+echo "agent-clis: installed $(ORI_NO_UPDATE_CHECK=1 "$HOME/.local/bin/ori" --version 2>/dev/null || echo ori)"
+EOF
+}
+
+# os_configure HOST — ensure the machine identity + operator tools + agent CLIs, clone/pull the repo
 # over the forwarded agent, install the config, and verify the toolchain + guard. The
 # host-key pin happens in common before this call.
 os_configure() {
@@ -352,6 +377,8 @@ os_configure() {
   ensure_machine_identity "$host"
   log "ensuring operator tools on $host (azure-cli)"
   ensure_operator_tools "$host"
+  log "ensuring agent CLIs on $host (ori)"
+  ensure_ori "$host"
   ssh -A -p "$SSH_PORT" -o StrictHostKeyChecking=yes -o ConnectTimeout=15 \
       "$DEVBOX_USER@$host" "bash -s" <<EOF
 set -euo pipefail
@@ -378,6 +405,7 @@ check "gh"      "gh --version"
 check "node"    "node --version"
 check "claude"  "claude --version"
 check "az"      "command -v az"
+check "ori"     "command -v ori || [ -x \"\$HOME/.local/bin/ori\" ]"
 check "agent-sock line in ~/.bashrc" "grep -qF 'deploy/shell/agent-sock.sh' \"\$HOME/.bashrc\""
 guard=$(printf '{"tool_input":{"command":"git push"}}' | node "$HOME/.claude/hooks/git-write-guard.js")
 case "$guard" in *'"permissionDecision":"ask"'*) echo "  ok    git-write-guard fires" ;; *) echo "  FAIL  git-write-guard"; bad=$((bad+1)) ;; esac

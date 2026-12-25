@@ -193,6 +193,9 @@ re-derived from the private half). Spec: `docs/devbox.spec.md` A6.
   set), `up` writes **`~/.config/devbox/<profile>/runner.env`** — the box identity +
   tunables the `/win-test` runner reads; it's regenerated on every `up`, so a re-created
   appliance's fresh IP lands there automatically.
+- **Ori comes too:** `configure` installs OpenRouter's **Ori** CLI (`ori` / Ori Code) into
+  `~/.local/bin` on each Linux box if it isn't already there. Run `ori login` once on the
+  box yourself; upgrade with `ori update`.
 - **Revoke:** remove the pubkey from the target box's `authorized_keys` (or re-provision
   the target after dropping it from `SSH_PUBKEY_FILES`). **Rotate:** delete
   `~/.ssh/id_ed25519{,.pub}` on the box, re-run `devbox configure` (generates a fresh

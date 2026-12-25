@@ -148,6 +148,11 @@ Each requirement is observable — you can check whether a given box satisfies i
   holds only az's own revocable token cache after the operator logs in, consistent with
   [E6]. For appliance profiles, `up` also writes the runner contract
   (`~/.config/devbox/<profile>/runner.env` — see win-test.spec I2) on the operator box.
+- **T5a** **Agent CLIs beyond Claude Code (Linux).** Every Linux box carries OpenRouter's
+  **Ori** CLI (`ori`, incl. Ori Code), installed idempotently by `configure` with
+  OpenRouter's official per-user installer into `~/.local/bin` (SHA256-verified,
+  installer telemetry off) — skipped when `ori` is already present. **`ori login` stays
+  interactive**; upgrades are `ori update`, not `configure`.
 - **T6** **Test prerequisites (Linux).** A Linux box can run any project's Docker-backed
   integration tests and Playwright / headless-Chromium tests **without a per-project sudo
   step**: Docker Engine (Ubuntu `docker.io`, enabled at boot) and its BuildKit client
