@@ -33,6 +33,9 @@ log()  { printf '\033[1;34m==>\033[0m %s\n' "$*" >&2; }
 warn() { printf '\033[1;33mwarn:\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"; }
+sha256_stdin() { # hex digest of stdin, on Linux (sha256sum) and macOS (shasum)
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -d' ' -f1; else shasum -a 256 | cut -d' ' -f1; fi
+}
 
 load_conf() {
   [ -f "$CONF" ] || die "no config at $CONF for profile '$DEVBOX_PROFILE' (copy deploy/targets/default.conf.example to deploy/targets/$DEVBOX_PROFILE.conf and edit)"
@@ -62,6 +65,18 @@ load_conf() {
   case "$SSH_PORT" in ''|*[!0-9]*) die "SSH_PORT must be numeric, got '$SSH_PORT'";; esac
   [ "$SSH_PORT" -ge 1 ] && [ "$SSH_PORT" -le 65535 ] || die "SSH_PORT out of range"
   case "$DEVBOX_USER" in ''|*[!a-zA-Z0-9_-]*) die "DEVBOX_USER has invalid chars: '$DEVBOX_USER'";; esac
+  # Admin user (spec A7): a second login that holds sudo and is reached only with a
+  # hardware security key. Opt-in per profile: on when ADMIN_PUBKEY_FILES names its keys
+  # (`devbox setup` enrols them and writes both lines).
+  : "${ADMIN_USER:=ghost}" "${ADMIN_PUBKEY_FILES:=}"
+  # ADMIN_KEY_PIN=1 also demands the security key's own PIN on every login (so a found or
+  # borrowed key is not enough); 0, the default, asks for the touch alone. Keys are made
+  # for one or the other, so changing it means enrolling them again.
+  : "${ADMIN_KEY_PIN:=0}"
+  case "$ADMIN_KEY_PIN" in 0|1) ;; *) die "ADMIN_KEY_PIN must be 0 or 1, got '$ADMIN_KEY_PIN'";; esac
+  case "$ADMIN_USER" in ''|*[!a-z0-9_-]*|[!a-z_]*) die "ADMIN_USER has invalid chars: '$ADMIN_USER' (lowercase letters/digits/_-, starting with a letter)";; esac
+  [ "$ADMIN_USER" != "$DEVBOX_USER" ] && [ "$ADMIN_USER" != root ] \
+    || die "ADMIN_USER must be a user of its own — not '$DEVBOX_USER' (the login user) and not root"
   # Vault defaults (used by `up` and `vault …`).
   : "${VAULT_MOUNT:=secret}"
   # All sensitive per-deployment state lives OUTSIDE the repo, in a per-PROFILE home under
@@ -270,7 +285,7 @@ cmd_up() {
     prov_provision              # sets PROVISIONED_IP; auto-recreates on a bad VM; dies on failure
     ip="$PROVISIONED_IP"
   fi
-  cmd_configure --host "$ip"
+  cmd_configure --host "$ip" --admin   # both parts: the login user's, then the root-owned one
   emit_runner_env "$ip"       # appliance profiles: write runner.env for the runner (no-op otherwise)
   if [ "$CREDENTIAL_FREE" = 1 ]; then
     log "profile '$DEVBOX_PROFILE' is credential-free — no vault, no secrets loaded"
@@ -291,10 +306,11 @@ cmd_up() {
 
 cmd_configure() {
   load_conf
-  local host=""
+  local host="" with_admin=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --host) host=$2; shift 2 ;;
+      --admin) with_admin=1; shift ;;
       --os)   [ "$2" = "$OS" ] || die "configure --os '$2' conflicts with profile '$DEVBOX_PROFILE' (OS=$OS) — use -p PROFILE to pick the target"; shift 2 ;;
       *) die "configure: unknown arg $1" ;;
     esac
@@ -314,6 +330,17 @@ cmd_configure() {
   log "configuring $DEVBOX_USER@$host (clone/pull repo + install config)"
   os_configure "$host"                # OS-specific: clone/pull + install + verify
   os_install_session_secrets "$host"  # opt-in: only if a local secrets.map exists
+  # The root-owned part (system packages, the admin user, root-owned helpers) is a
+  # separate step — `configure --admin`, or `admin configure` on its own — because once
+  # the login user has no sudo it needs a touch of the admin's security key. Without it,
+  # say so when the box is behind, and only then.
+  if declare -F os_admin_configure >/dev/null; then
+    if [ "$with_admin" = 1 ]; then
+      os_admin_configure "$host"
+    elif os_admin_stale "$host"; then
+      warn "the root-owned part of this box is out of date — apply it with: $(basename "$0") admin configure"
+    fi
+  fi
   log "done — connect with: $(basename "$0") ssh"
 }
 
@@ -326,6 +353,151 @@ cmd_ssh() {
   # A credential-free box never sees the operator's agent, interactive sessions included.
   local fwd=-A; [ "$CREDENTIAL_FREE" = 1 ] && fwd=-a
   exec ssh "$fwd" -p "$SSH_PORT" -o StrictHostKeyChecking=yes "$DEVBOX_USER@$ip"
+}
+
+# ---- admin user (hardware-key login + sudo; spec A7) -------------------------
+# The login user's sessions (AI sessions included) must not be able to become the admin.
+# So the admin's keys are FIDO2 security keys: the private half never leaves the device,
+# and every login needs a touch of the device (and its PIN, with ADMIN_KEY_PIN=1). Nothing a session on the box can
+# reach — the forwarded agent included — can answer that.
+
+admin_enabled() { [ "$OS" = linux ] && [ "$CREDENTIAL_FREE" != 1 ] && [ -n "$ADMIN_PUBKEY_FILES" ]; }
+
+# sk_tool ssh|ssh-keygen — path of an OpenSSH client program that can talk to a FIDO2
+# security key, or nothing. macOS's own build knows the key types but ships without the
+# code that reaches the device; Homebrew's openssh has it. Elsewhere the system build is
+# taken to be complete. DEVBOX_SK_BIN names a directory to use instead.
+sk_tool() {
+  local d
+  if [ -n "${DEVBOX_SK_BIN:-}" ]; then
+    [ -x "$DEVBOX_SK_BIN/$1" ] && printf '%s' "$DEVBOX_SK_BIN/$1"
+    return 0
+  fi
+  for d in /opt/homebrew/opt/openssh/bin /usr/local/opt/openssh/bin; do
+    [ -x "$d/$1" ] && { printf '%s' "$d/$1"; return 0; }
+  done
+  [ "$(uname -s)" = Darwin ] || command -v "$1" 2>/dev/null || true
+}
+
+# admin_key_line FILE — the one public key in FILE, checked: a security-key type, and
+# nothing in it but what a public key line holds. Dies otherwise.
+admin_key_line() {
+  local f=$1 line
+  [ -f "$f" ] || die "admin key $f is missing (ADMIN_PUBKEY_FILES in $CONF) — run '$(basename "$0") setup'"
+  [ "$(grep -c . "$f")" = 1 ] || die "admin key $f must hold exactly one public key"
+  line=$(grep . "$f")
+  case "${line%% *}" in
+    sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com) ;;
+    *) die "admin key $f is not a hardware security key (type '${line%% *}') — the admin user accepts only sk-ssh-ed25519 / sk-ecdsa keys" ;;
+  esac
+  case "$line" in *[!A-Za-z0-9+/=@:._\ -]*) die "admin key $f has unexpected characters" ;; esac
+  printf '%s' "$line"
+}
+
+# The admin's authorized_keys content, one line per key. `restrict,pty` turns off every
+# forwarding and leaves a terminal; with ADMIN_KEY_PIN=1, `verify-required` demands the
+# key's PIN as well as the touch.
+admin_keys_lines() {
+  local f line
+  for f in $ADMIN_PUBKEY_FILES; do
+    line=$(admin_key_line "$f") || exit 1
+    if [ "$ADMIN_KEY_PIN" = 1 ]; then
+      printf 'restrict,pty,verify-required %s\n' "$line"
+    else
+      printf 'restrict,pty %s\n' "$line"
+    fi
+  done
+}
+
+# admin_ssh_with "<key files>" HOST [CMD...] — ssh to the box as the admin, offering only
+# those keys: no agent (-a, IdentityAgent=none), so neither is the operator's agent
+# handed to the box nor can an agent key stand in for the security key.
+admin_ssh_with() {
+  local pubs=$1 host=$2 bin f ids=""; shift 2
+  bin=$(sk_tool ssh)
+  [ -n "$bin" ] || die "no ssh on this machine can use a security key — run '$(basename "$0") setup' (on macOS: brew install openssh)"
+  for f in $pubs; do [ -f "${f%.pub}" ] && ids="$ids -i ${f%.pub}"; done
+  [ -n "$ids" ] || die "no admin key files found ($pubs) — run '$(basename "$0") setup'"
+  # shellcheck disable=SC2086
+  "$bin" -a -p "$SSH_PORT" -o IdentitiesOnly=yes -o IdentityAgent=none \
+      -o StrictHostKeyChecking=yes -o ConnectTimeout=15 $ids "$ADMIN_USER@$host" "$@"
+}
+admin_ssh() { admin_ssh_with "$ADMIN_PUBKEY_FILES" "$@"; }
+
+# box_root HOST — run the script on stdin as root on the box. While the login user still
+# has passwordless sudo it goes that way (no touch needed, and the only way in before the
+# admin exists); once it does not, it goes in as the admin. The script travels over the
+# SSH connection and is never a file on the box.
+box_root() {
+  local host=$1
+  if ssh_box "$host" 'sudo -n true' </dev/null >/dev/null 2>&1; then
+    ssh_box "$host" 'sudo bash -s'
+  else
+    log "root on $host goes through '$ADMIN_USER' — have a security key plugged in, and touch it when it blinks"
+    admin_ssh "$host" 'sudo bash -s'
+  fi
+}
+
+# `devbox admin configure` — the root-owned part of configure, on its own (see
+#   os/linux.sh, admin_root_script). Needs no admin user to exist: it is how one is made.
+# `devbox admin ssh`   — a shell on the box as the admin (touch the security key).
+# `devbox admin check` — prove each enrolled key logs in and reaches root, one key at a
+#   time, and record each proof on the box (root-owned, /etc/devbox/proofs/). The final
+#   lock-out of the login user reads those records. `--console-ok` records that you have
+#   opened the provider's web console and reached a root shell there — the way back in if
+#   every key is lost; only you can know that, so it asks you to say so.
+cmd_admin() {
+  load_conf
+  local sub=${1:-}; shift || true
+  case "$sub" in
+    configure)
+      [ "$CREDENTIAL_FREE" != 1 ] && declare -F os_admin_configure >/dev/null \
+        || die "profile '$DEVBOX_PROFILE' ($OS$([ "$CREDENTIAL_FREE" = 1 ] && echo ", credential-free")) has no root-owned part to configure" ;;
+    ssh|check)
+      admin_enabled || die "profile '$DEVBOX_PROFILE' has no admin user — run '$(basename "$0") setup' (it needs OS=linux, not credential-free, and ADMIN_PUBKEY_FILES)" ;;
+    *) die "usage: $(basename "$0") admin configure | ssh | check [--console-ok]" ;;
+  esac
+  local ip; ip=$(prov_ip 2>/dev/null || true)
+  [ -n "$ip" ] || { prov_ready; ip=$(prov_ip); }
+  [ -n "$ip" ] || die "no box named '$DROPLET_NAME'"
+  ssh_box "$ip" 'exit 0' </dev/null   # pin the host key first, as every other path does
+  case "$sub" in
+    configure) os_admin_configure "$ip"; log "done — prove the admin's keys with: $(basename "$0") admin check" ;;
+    ssh) admin_ssh "$ip" "$@" ;;
+    check)
+      local f fp tag bad=0 n=0 answer=""
+      if [ "${1:-}" = --console-ok ]; then
+        [ -t 0 ] || die "admin check --console-ok must be run on a terminal"
+        printf 'Have you opened the provider web console for %s and reached a root shell there, today? Type yes: ' "$DROPLET_NAME" >&2
+        read -r answer || true
+        [ "$answer" = yes ] || die "not recorded"
+        admin_ssh "$ip" 'sudo sh -c "install -d -m 0755 /etc/devbox /etc/devbox/proofs && date -u +%Y-%m-%dT%H:%M:%SZ > /etc/devbox/proofs/console"' </dev/null \
+          || die "could not record it — is a security key plugged in?"
+        echo "  ok    console recovery recorded on the box"
+        return 0
+      fi
+      echo "admin check: '$ADMIN_USER' on $ip — one key at a time"
+      for f in $ADMIN_PUBKEY_FILES; do
+        n=$((n + 1))
+        admin_key_line "$f" >/dev/null
+        fp=$(ssh-keygen -lf "$f" | awk '{ print $2 }')
+        tag=$(printf '%s' "$fp" | tr -c 'A-Za-z0-9' '_')
+        if [ -t 0 ]; then
+          printf '        plug in the security key for %s (and only that one), then press Enter ' "$f" >&2
+          read -r answer || true
+        fi
+        # Only this key is offered, so the login proves this key and no other.
+        if admin_ssh_with "$f" "$ip" "sudo -n true && sudo sh -c 'install -d -m 0755 /etc/devbox /etc/devbox/proofs && date -u +%Y-%m-%dT%H:%M:%SZ > /etc/devbox/proofs/admin-key-$tag'" </dev/null; then
+          echo "  ok    $f logs in as $ADMIN_USER and reaches root ($fp) — recorded"
+        else
+          echo "  FAIL  $f did not log in as $ADMIN_USER (is that key plugged in, and did you touch it? has 'configure' installed it?)"
+          bad=$((bad + 1))
+        fi
+      done
+      [ "$n" -ge 2 ] || echo "  warn  one admin key and no backup — if it is lost, the provider's console is the only way in (add one: $(basename "$0") setup --add-admin-key)"
+      [ "$bad" -eq 0 ] && echo "admin check: every key works" || { echo "admin check: $bad key(s) failed"; exit 1; }
+      ;;
+  esac
 }
 
 # ---- vault (prod-mode OpenBao on the box, gated by SSH) --------------------
@@ -769,7 +941,7 @@ cmd_toolchain() {
   log "toolchain install complete"
 }
 
-usage() { sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; }
 
 main() {
   # Global flags before the subcommand: -p/--profile selects the target (default 'linux').
@@ -785,6 +957,7 @@ main() {
   local sub=${1:-help}; shift || true
   case "$sub" in
     setup)     cmd_setup "$@" ;;
+    admin)     cmd_admin "$@" ;;
     up)        cmd_up "$@" ;;
     configure) cmd_configure "$@" ;;
     ssh)       cmd_ssh "$@" ;;

@@ -21,6 +21,17 @@ SSH_PORT=2222
 # paths. These authorize login AND are the keys you forward for outbound git.
 SSH_PUBKEY_FILES="$HOME/.ssh/id_ed25519.pub"
 
+# --- Admin user (optional; `devbox setup` enrols the keys and writes these lines) ---
+# A second user on the box that holds sudo and is reached only with a hardware security
+# key (a touch on every login). One key is enough; a second is a backup. Only security-key
+# public keys (sk-ssh-ed25519 / sk-ecdsa) are accepted. See deploy/README.md "Admin user".
+#ADMIN_USER=ghost
+#ADMIN_PUBKEY_FILES="$HOME/.ssh/id_ghost_yk1.pub"   # add id_ghost_yk2.pub for a backup key
+# 1 = also demand the key's own FIDO2 PIN on every login, so a found or borrowed key is
+# not enough. Set it BEFORE `devbox setup` makes the keys; changing it later means
+# enrolling them again.
+#ADMIN_KEY_PIN=0
+
 # --- Config source (cloned on the box during `configure`, via your forwarded key) ---
 REPO_URL=git@github.com:egunawan85/devbox.git
 REPO_BRANCH=main

@@ -68,6 +68,13 @@ What it covers (`-p <profile>` sets up another profile's config the same way):
    machine: the `<project>.env` files, `secrets.map`, and — for a box that already
    exists — its `vault-keys.json`.
 
+7. **The admin user's security keys** (Linux workspace profiles) — makes one key file
+   per security key and adds `ADMIN_USER` / `ADMIN_PUBKEY_FILES` to the config. Needs a
+   terminal and you: see [Admin user](#admin-user-ghost).
+8. **The box, only when asked** — when this run changed something the box has to learn
+   and a box exists, setup asks whether to run `devbox configure` now. `--yes` does not
+   answer that; `devbox setup --configure` does. It never creates a box.
+
 Regression suite: `tests/setup.test.sh` (a scratch home and stand-in tools; touches
 nothing of yours).
 
@@ -85,7 +92,9 @@ rebooted vault, re-load secrets). The rest are for granular control / day-to-day
 ```sh
 devbox ssh        # connect (agent-forwarded)
 devbox status     # show the droplet
-devbox configure  # re-install config only (existing box)
+devbox configure  # re-install config only (existing box): the login user's part — repo, Claude config, shell setup
+devbox configure --admin  # ...and the root-owned part too
+devbox admin configure    # the root-owned part alone (system packages, the admin user)
 devbox render     # print the rendered cloud-init — no API calls (safe to inspect)
 devbox doctor     # check operator prereqs (machine identity, provider CLI/auth) — read-only
 devbox toolchain  # re-converge the test prerequisites (Docker + Playwright libs + AppArmor grant); `up` runs it too
@@ -186,6 +195,93 @@ matter, and several terminal windows work together.
 `devbox configure` adds the line to `~/.bashrc`. To do it by hand on the box:
 `sh ~/devbox/deploy/shell/install-agent-sock.sh`, then open a new shell. Tests:
 `tests/agent-sock.test.sh`.
+
+## Admin user (`ghost`)
+
+A second user on a Linux workspace box. It holds sudo and can be reached **only with a
+hardware security key**: every login needs a touch of the key, so nothing running
+on the box as `eddyg` — an AI session, or anything using your forwarded agent — can log
+in as it. It is where root-owned things will be installed from once `eddyg` no longer
+has sudo.
+
+**Until `eddyg`'s passwordless sudo and docker group are removed, this is not yet a
+barrier:** `eddyg` is still root-equivalent and could change any of the files below.
+The admin user is the first piece; the lock-out is a later, separate step.
+
+One key is enough; a second is a backup you can enrol at the same time or later
+(`devbox setup --add-admin-key`). With one key and no backup, a lost or broken key
+leaves the provider's web console as the only way in — so test that console (step 4).
+
+One-time, with your YubiKey at hand (a YubiKey 5 with firmware 5.2.3 or later; older
+ones need `DEVBOX_SK_TYPE=ecdsa-sk`):
+
+1. `devbox setup` — on macOS it first offers `brew install openssh`: Apple's own ssh
+   knows the key types but cannot talk to the device (the system ssh is left in place and
+   is still what everything else uses). Then it makes `~/.ssh/id_ghost_yk1` — touch the key when it blinks — asks whether
+   you have a second key to enrol now (`id_ghost_yk2`; plug in **only** the key being
+   enrolled), and writes the config lines.
+2. Say yes when it offers to apply this to the box (or run `devbox admin configure`).
+3. `devbox admin check` — logs in with each key in turn, confirms it reaches root, and
+   records that on the box.
+4. Open the DigitalOcean web console for the droplet, confirm you reach a root shell,
+   then `devbox admin check --console-ok`. That console is the way back in if both keys
+   are lost.
+
+```sh
+devbox admin ssh      # a shell as ghost (touch the key)
+devbox admin check    # prove each key; record it on the box
+```
+
+**Back up the key files** (`~/.ssh/id_ghost_yk1` and its `.pub`; `id_ghost_yk2` too if
+you enrolled a second). A key file is useless without its device, and a device is useless
+without its file: lose the laptop without a backup and the YubiKey cannot log in — the console is then the way
+back, to enrol again.
+
+**Touch only, by default.** Whoever holds your YubiKey *and* its key file can
+log in as `ghost`. To also demand the key's own PIN, set a FIDO2 PIN on each key
+(Yubico Authenticator → Passkeys → Set PIN) and put `ADMIN_KEY_PIN=1` in the config
+**before** `devbox setup` makes the keys. The keys are then made "resident", so
+`cd ~/.ssh && ssh-keygen -K` with the device plugged in recreates a lost key file.
+Switching later means removing the key files and the `ADMIN_PUBKEY_FILES` line, then
+running `devbox setup` and `devbox configure` again.
+
+### Two parts of configure
+
+| You are changing | Command | You need |
+|---|---|---|
+| Repo, Claude config, shell setup — things in `eddyg`'s home | `devbox configure` | nothing |
+| System packages (Azure CLI), `ghost`'s keys and login rules, root-owned files | `devbox admin configure` | today nothing; a touch of the YubiKey once `eddyg` has no sudo |
+| Both | `devbox configure --admin` (what `devbox up` and `devbox setup --configure` run) | as above |
+
+The root-owned part is one script, sent over the SSH connection and run as root — never
+a file on the box. While `eddyg` still has passwordless sudo it goes in that way (which
+is also how `ghost` is created the first time); once it does not, it goes in as `ghost`.
+It ends by recording its own fingerprint in `/etc/devbox/admin-configure.sha256`. Plain
+`devbox configure` compares that with what it would send now and tells you to run
+`devbox admin configure` only when the box is behind — so you are not asked for the key
+for nothing. (`devbox toolchain` — Docker and the test libraries — still uses `eddyg`'s
+sudo; it moves into the root-owned part before the lock-out.)
+
+What `admin configure` puts on the box for `ghost`, all root-owned, and nothing of
+`eddyg`'s is touched:
+
+| Path | What |
+|---|---|
+| user `ghost` | Locked password: no password login, no `su` into it. |
+| `/etc/sudoers.d/90-devbox-admin` | Passwordless sudo, checked by `visudo` before it is installed. |
+| `/etc/ssh/authorized_keys.d/ghost` | Its keys, where neither `ghost` nor `eddyg` can add one. |
+| `/etc/ssh/sshd_config.d/99-devbox-admin.conf` | For `ghost` alone: keys only from that file, security-key types only, a touch (and the PIN, if `ADMIN_KEY_PIN=1`), no forwarding. |
+| `/etc/devbox/proofs/` | What `admin check` records. |
+
+A bad sshd config can lock everyone out, so the sshd file is applied carefully: written,
+checked with `sshd -t`, then `eddyg`'s effective settings are compared with what they
+were and `ghost`'s with what was asked. Any miss puts the previous file back and fails
+without reloading. sshd is reloaded, not restarted, so open sessions stay up. Keep your
+current `eddyg` session open while you run it the first time.
+
+To undo: `sudo rm /etc/ssh/sshd_config.d/99-devbox-admin.conf /etc/sudoers.d/90-devbox-admin
+/etc/ssh/authorized_keys.d/ghost && sudo systemctl reload ssh && sudo userdel -r ghost`,
+and remove the two `ADMIN_` lines from the config.
 
 ## Machine identity — box-to-box SSH (unattended runs)
 

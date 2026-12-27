@@ -6,8 +6,13 @@
 #
 # Usage:
 #   devbox [-p PROFILE] setup [--check|--yes]  one-time setup of THIS machine (PATH, config, tools, login, key, secrets folder); safe to re-run, never touches a box
+#   devbox [-p PROFILE] setup --add-admin-key  enrol a second security key as the admin user's backup
+#   devbox [-p PROFILE] setup --configure      ...and then apply it to the box that exists (`configure`); without it, setup asks
+#   devbox [-p PROFILE] admin ssh         connect as the admin user (hardware security key: touch it)
+#   devbox [-p PROFILE] admin check [--console-ok]  prove each admin key logs in and reaches root; record it on the box
 #   devbox [-p PROFILE] up                ALL-IN-ONE: provision + configure + vault + load + toolchain
-#   devbox [-p PROFILE] configure [--host H]   (re)install config on an existing box
+#   devbox [-p PROFILE] configure [--host H] [--admin]  (re)install config on an existing box, as the login user; --admin adds the root-owned part
+#   devbox [-p PROFILE] admin configure   the root-owned part alone: system packages, the admin user, root-owned helpers
 #   devbox [-p PROFILE] ssh               connect (agent-forwarded) to the box
 #   devbox [-p PROFILE] status            show the box
 #   devbox [-p PROFILE] render            print the rendered first-boot config (no API calls)

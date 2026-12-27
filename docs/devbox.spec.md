@@ -88,6 +88,17 @@ Each requirement is observable — you can check whether a given box satisfies i
   clients; the win-test appliance is credential-free by design) — extend an OS module's
   `configure` if that OS ever becomes an SSH client.
 
+- **A7** _Optional, Linux workspace boxes._ **Admin user.** A second user (`ghost`)
+  holds sudo and is reachable **only with a hardware security key** (FIDO2: a touch of
+  the key on every login; with `ADMIN_KEY_PIN=1`, the key's PIN as well). Its authorized keys live in a root-owned file outside
+  any home directory, only security-key types are accepted, its password is locked, and
+  nothing is forwarded to it. One key is enough; a second may be enrolled as a backup. The provider's web
+  console is the recovery path. No session running as `eddyg` — nor the operator's
+  forwarded agent — can authenticate as it. Installing it changes nothing of `eddyg`'s.
+  It is the precondition for later removing `eddyg`'s root-equivalence (sudo, docker
+  group); **until that is done it is not a barrier**, because `eddyg` can still become
+  root.
+
 ## C — Claude configuration
 
 - **C1** `CLAUDE.md`, `settings.json`, and `hooks/` are installed into `eddyg`'s

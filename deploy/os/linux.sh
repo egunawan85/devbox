@@ -317,6 +317,113 @@ chmod 600 "$key"; chmod 644 "$key.pub"   # assert perms even if the files pre-ex
 EOF
 }
 
+# ---- admin user (hardware-key login + sudo; spec A7) --------------------------
+# admin_box_script — print the script that, run as root on the box (as one piece of
+# admin_root_script, below), makes the admin user
+# exist exactly as configured. Idempotent: every file is rewritten only when it differs,
+# and sshd is reloaded only when its config changed. It touches nothing of the login
+# user's: no key, no sudo rule, no group.
+#
+# What it leaves on the box, all root-owned:
+#   - the user, with a locked password (no password login, no `su` into it);
+#   - /etc/sudoers.d/90-devbox-admin              passwordless sudo, checked by visudo first;
+#   - /etc/ssh/authorized_keys.d/<admin>          its keys, where neither it nor the login
+#                                                 user can add one;
+#   - /etc/ssh/sshd_config.d/99-devbox-admin.conf a Match block for that user alone:
+#     keys only from the file above, security-key types only, a touch on every login
+#     (and the key's PIN, with ADMIN_KEY_PIN=1),
+#     no forwarding of any kind.
+# The sshd change is the risky part — a bad sshd config can lock everyone out — so it is
+# applied in this order: write, `sshd -t`, confirm the login user's effective settings
+# are byte-for-byte what they were, confirm the admin's are what was asked; any miss
+# restores the previous file and fails. sshd is reloaded, never restarted, so open
+# sessions stay up.
+admin_box_script() {
+  local keys; keys=$(admin_keys_lines) || die "admin keys invalid (see above)"
+  [ -n "$keys" ] || die "no admin keys (ADMIN_PUBKEY_FILES in $CONF)"
+  # Both names are validated by load_conf, and every key line by admin_key_line (each
+  # starts with "restrict,"), so none can end the heredoc or break out of the quotes.
+  printf "ADMIN='%s'\nLOGIN='%s'\n" "$ADMIN_USER" "$DEVBOX_USER"
+  if [ "$ADMIN_KEY_PIN" = 1 ]; then echo "KEYRULE=verify-required"; else echo "KEYRULE=touch-required"; fi
+  printf "KEYS=\$(cat <<'DEVBOX_ADMIN_KEYS'\n%s\nDEVBOX_ADMIN_KEYS\n)\n" "$keys"
+  cat <<'EOF'
+set -eu
+[ "$(id -u)" = 0 ] || { echo "admin: this must run as root" >&2; exit 1; }
+umask 022
+put() { # $1 = path, $2 = mode, stdin = wanted content; true when the file was (re)written
+  local t; t=$(mktemp); cat > "$t"
+  if cmp -s "$t" "$1"; then rm -f "$t"; return 1; fi
+  install -o root -g root -m "$2" "$t" "$1"; rm -f "$t"; return 0
+}
+
+if ! id "$ADMIN" >/dev/null 2>&1; then
+  useradd --create-home --shell /bin/bash "$ADMIN"
+  echo "admin: created user $ADMIN"
+fi
+passwd -l "$ADMIN" >/dev/null      # no password: the security key is the only way in
+
+t=$(mktemp); printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$ADMIN" > "$t"
+visudo -cf "$t" >/dev/null || { rm -f "$t"; echo "admin: sudo rule failed visudo's check" >&2; exit 1; }
+if put /etc/sudoers.d/90-devbox-admin 0440 < "$t"; then echo "admin: installed the sudo rule"; fi
+rm -f "$t"
+
+install -d -o root -g root -m 0755 /etc/ssh/authorized_keys.d
+if printf '%s\n' "$KEYS" | put "/etc/ssh/authorized_keys.d/$ADMIN" 0644; then
+  echo "admin: installed $(printf '%s\n' "$KEYS" | grep -c .) key(s)"
+fi
+
+conf=/etc/ssh/sshd_config.d/99-devbox-admin.conf
+want="# Managed by devbox configure -- the admin user's login rules. Do not edit.
+Match User $ADMIN
+    AuthorizedKeysFile /etc/ssh/authorized_keys.d/%u
+    PubkeyAuthentication yes
+    PubkeyAcceptedAlgorithms sk-ssh-ed25519@openssh.com,sk-ecdsa-sha2-nistp256@openssh.com
+    PubkeyAuthOptions $KEYRULE
+    AuthenticationMethods publickey
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    AllowAgentForwarding no
+    AllowTcpForwarding no
+    X11Forwarding no"
+if [ "$(cat "$conf" 2>/dev/null || true)" != "$want" ]; then
+  mkdir -p /run/sshd                       # sshd -t/-T want it, even when no sshd is running
+  effective() { sshd -T -C "user=$1,host=localhost,addr=127.0.0.1" 2>/dev/null | sort; }
+  before=$(effective "$LOGIN")
+  [ -n "$before" ] || { echo "admin: could not read sshd's current settings -- nothing changed" >&2; exit 1; }
+  old=$(mktemp); had=0
+  if [ -f "$conf" ]; then cp -p "$conf" "$old"; had=1; fi
+  undo() {
+    if [ "$had" = 1 ]; then install -o root -g root -m 0644 "$old" "$conf"; else rm -f "$conf"; fi
+    rm -f "$old"
+    echo "admin: $1 -- sshd config put back as it was, sshd not reloaded" >&2
+    exit 1
+  }
+  printf '%s\n' "$want" | put "$conf" 0644 || true
+  sshd -t 2>/dev/null || undo "sshd rejected the new config"
+  [ "$(effective "$LOGIN")" = "$before" ] || undo "the new config would change $LOGIN's own login settings"
+  now=$(effective "$ADMIN")
+  printf '%s\n' "$now" | grep -qx "authorizedkeysfile /etc/ssh/authorized_keys.d/%u" || undo "the key file rule did not take effect for $ADMIN"
+  printf '%s\n' "$now" | grep -qx "pubkeyauthoptions $KEYRULE"                       || undo "the $KEYRULE rule did not take effect for $ADMIN"
+  printf '%s\n' "$now" | grep -qx "allowagentforwarding no"                          || undo "the no-forwarding rule did not take effect for $ADMIN"
+  rm -f "$old"
+  if systemctl is-active --quiet ssh; then systemctl reload ssh; fi   # reload: open sessions stay up
+  echo "admin: sshd rules for $ADMIN installed"
+fi
+
+bad=0
+check() { if eval "$2" >/dev/null 2>&1; then echo "  ok    $1"; else echo "  FAIL  $1"; bad=$((bad+1)); fi; }
+owned_by_root() { [ "$(stat -c '%U:%G' "$1")" = root:root ]; }
+check "admin user $ADMIN exists"            'id "$ADMIN"'
+check "its password is locked"              '[ "$(passwd -S "$ADMIN" | cut -d" " -f2)" = L ]'
+check "sudo rule valid and root-owned"      'visudo -cf /etc/sudoers.d/90-devbox-admin && owned_by_root /etc/sudoers.d/90-devbox-admin'
+check "key file root-owned, not writable by others" 'owned_by_root "/etc/ssh/authorized_keys.d/$ADMIN" && [ "$(stat -c %a "/etc/ssh/authorized_keys.d/$ADMIN")" = 644 ]'
+check "sshd config valid"                   'sshd -t'
+check "sshd reads $ADMIN keys only from the root-owned file" 'sshd -T -C "user=$ADMIN,host=localhost,addr=127.0.0.1" | grep -qx "authorizedkeysfile /etc/ssh/authorized_keys.d/%u"'
+check "sshd demands $KEYRULE for $ADMIN" 'sshd -T -C "user=$ADMIN,host=localhost,addr=127.0.0.1" | grep -qx "pubkeyauthoptions $KEYRULE"'
+[ "$bad" -eq 0 ] || { echo "admin: $bad check(s) FAILED" >&2; exit 1; }
+EOF
+}
+
 # ---- operator tools (the box operates OTHER deployments) ---------------------
 # The Linux box is the operator for the win-test appliance: both the /win-test runner
 # (`az vm start` per run) and `devbox -p win-test up` run ON the box and need the Azure
@@ -325,9 +432,8 @@ EOF
 # identity, so one implementation converges fresh AND already-deployed boxes; fast no-op
 # once az is on PATH. `az login` stays manual/interactive (spec E6 spirit) — az's token
 # cache appears only after the operator logs in, and is revocable in Azure AD.
-ensure_operator_tools() {
-  local host=$1
-  ssh_box "$host" 'bash -s' <<'EOF'
+operator_tools_script() {
+  cat <<'EOF'
 set -eu
 command -v az >/dev/null 2>&1 && { echo "operator-tools: azure-cli already installed -- nothing to do"; exit 0; }
 echo "operator-tools: installing azure-cli (Microsoft apt repo)"
@@ -342,6 +448,49 @@ sudo apt-get install -y -qq azure-cli
 command -v az >/dev/null 2>&1 || { echo "operator-tools: azure-cli install FAILED (az not on PATH)" >&2; exit 1; }
 echo "operator-tools: installed $(az version --output tsv --query '"azure-cli"' 2>/dev/null || echo azure-cli)"
 EOF
+}
+
+# ---- the root-owned part of configure (`devbox admin configure`) -------------
+# configure has two parts. The ordinary part (os_configure) runs as the login user and
+# only touches that user's home: anything it installs, a session on the box could have
+# changed anyway. The root part is everything that user must not be able to change —
+# system packages, the admin user's keys and login rules, and (as they are added) the
+# root-owned helpers and their lists. It is one script, built here and run as root over
+# the SSH connection (box_root): through the login user's sudo while that still exists,
+# through the admin user and a touch of its security key once it does not.
+#
+# The script ends by recording its own fingerprint in /etc/devbox/admin-configure.sha256
+# (root-owned, world-readable). The ordinary part compares that with what it would send
+# now, so it can say "the root part is out of date" without needing root or a touch.
+admin_root_body() {
+  echo 'set -eu'
+  echo '('; operator_tools_script; echo ')'
+  if admin_enabled; then echo '('; admin_box_script; echo ')'; fi
+}
+admin_root_script() { # -> stdout: the body, then the lines that record its fingerprint
+  local body hash
+  body=$(admin_root_body) || die "could not build the root part of configure (see above)"
+  hash=$(printf '%s\n' "$body" | sha256_stdin)
+  printf '%s\n' "$body"
+  printf 'install -d -o root -g root -m 0755 /etc/devbox\n'
+  printf "echo '%s' > /etc/devbox/admin-configure.sha256\n" "$hash"
+  printf 'chown root:root /etc/devbox/admin-configure.sha256; chmod 0644 /etc/devbox/admin-configure.sha256\n'
+  printf 'echo "admin configure: done -- recorded as %s"\n' "$(printf '%s' "$hash" | cut -c1-12)"
+}
+admin_configure() {
+  local host=$1 script
+  script=$(admin_root_script) || exit 1
+  log "configuring the root-owned part on $host (system packages$(admin_enabled && printf ", admin user '%s'" "$ADMIN_USER"))"
+  printf '%s\n' "$script" | box_root "$host" \
+    || die "the root-owned part failed on $host (see above) — the login user's own setup is untouched"
+}
+# True when the box's recorded fingerprint is not what admin_configure would send now.
+admin_stale() {
+  local host=$1 body want have
+  body=$(admin_root_body 2>/dev/null) || return 0
+  want=$(printf '%s\n' "$body" | sha256_stdin)
+  have=$(ssh_box "$host" 'cat /etc/devbox/admin-configure.sha256 2>/dev/null' </dev/null 2>/dev/null || true)
+  [ "$want" != "$have" ]
 }
 
 # ---- agent CLIs beyond Claude Code ------------------------------------------
@@ -375,8 +524,6 @@ EOF
 os_configure() {
   local host=$1
   ensure_machine_identity "$host"
-  log "ensuring operator tools on $host (azure-cli)"
-  ensure_operator_tools "$host"
   log "ensuring agent CLIs on $host (ori)"
   ensure_ori "$host"
   ssh -A -p "$SSH_PORT" -o StrictHostKeyChecking=yes -o ConnectTimeout=15 \
@@ -777,6 +924,8 @@ os_render_firstboot()        { render_cloud_init; }
 os_vault_start()             { vault_start "$1"; }
 os_autoseal_arm()            { autoseal_arm "$1"; }
 os_install_session_secrets() { install_session_secrets "$1"; }
+os_admin_configure()         { admin_configure "$1"; }
+os_admin_stale()             { admin_stale "$1"; }
 # Linux's project toolchain layer = the general-purpose test prerequisites (Docker +
 # Playwright Chromium libs + AppArmor grant), plus the work area on an appliance. Fast
 # no-op once converged, so `up` runs it every time, and `toolchain` re-runs it on its own.

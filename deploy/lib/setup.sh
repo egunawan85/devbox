@@ -13,10 +13,19 @@
 #   devbox setup            ask before each change (needs a terminal to ask on)
 #   devbox setup --yes      make every change without asking
 #   devbox setup --check    change nothing, ask nothing: report what a run would do
+#   devbox setup --add-admin-key  enrol a second security key as the admin's backup
+#   devbox setup --configure  when the laptop is ready and the box exists, also run
+#                           `devbox configure --admin` against it without asking
+#
+# The box is the one thing setup reaches beyond this machine, and only at the very end:
+# when this run changed something the box has to learn (the admin user's keys), it asks
+# whether to apply it now. --yes does not answer that question; --configure does.
 #
 # Exit status: 0 when nothing is left to do, 1 when a "todo" remains.
 
-SETUP_CHECK=0; SETUP_YES=0
+SETUP_CHECK=0; SETUP_YES=0; SETUP_CONFIGURE=0; SETUP_ADD_KEY=0
+SETUP_BOX_DONE=0      # set when this run configured the box
+SETUP_BOX_STALE=0     # set when this run changed something `configure` must carry to the box
 SETUP_N_OK=0; SETUP_N_DONE=0; SETUP_N_TODO=0; SETUP_N_WARN=0
 
 setup_line() { printf '  %-5s %s\n' "$1" "$2"; }
@@ -285,16 +294,197 @@ setup_step_secrets() {
   fi
 }
 
+# ---- 7. the admin user's security keys ---------------------------------------------
+# A Linux workspace box gets a second user that holds sudo and is reached only with a
+# FIDO2 security key (spec A7). The keys are made here, one per device: one is enough,
+# a second is the backup (asked for at the time, or added later with --add-admin-key).
+# Each login then needs a touch of the device — so
+# enrolling needs a terminal and a person, and is never done under --check.
+#
+# By default the touch is all a login asks (ADMIN_KEY_PIN=0): the key file made here plus
+# the device are the credential, so the key files are worth a backup — without them a
+# device cannot log in, and a lost laptop means enrolling again through the console.
+# With ADMIN_KEY_PIN=1 the device's PIN is asked as well, and the keys are made
+# "resident": the device keeps what is needed to recreate its key file (`ssh-keygen -K`).
+setup_admin_enroll() { # $1 = key file (private half), $2 = admin name, $3 = which (1|2), $4 = PIN (0|1)
+  local key=$1 admin=$2 n=$3 pin=$4 keygen type opts="" what="touch it when it blinks"
+  if [ -f "$key" ] && [ -f "$key.pub" ]; then
+    setup_ok "admin key $n already made ($key.pub)"
+    return 0
+  fi
+  if [ -e "$key" ] || [ -e "$key.pub" ]; then
+    setup_todo "admin key $n is half there ($key / $key.pub) — move the leftover aside, or restore both from your backup"
+    return 1
+  fi
+  keygen=$(sk_tool ssh-keygen)
+  if [ -z "$keygen" ]; then
+    if ! command -v brew >/dev/null 2>&1; then
+      setup_todo "this machine's ssh cannot use a security key — install an OpenSSH built with FIDO support, then re-run"
+      return 1
+    elif setup_may "install an ssh that can use a security key (brew install openssh; the system ssh is left in place)"; then
+      brew install openssh >&2 || true
+      keygen=$(sk_tool ssh-keygen)
+    fi
+    [ -n "$keygen" ] || { setup_todo "this machine's ssh cannot use a security key — run: brew install openssh"; return 1; }
+  fi
+  if [ "$SETUP_CHECK" = 1 ] || [ ! -t 0 ]; then
+    setup_todo "admin key $n is not made yet — run '$(basename "$0") setup' on a terminal with the security key at hand"
+    return 1
+  fi
+  if [ "$pin" = 1 ]; then opts="-O resident -O verify-required"; what="type its PIN and touch it"; fi
+  setup_may "make admin key $n now — plug in security key $n ONLY (unplug the other); you will $what" \
+    || { setup_todo "admin key $n is not made yet"; return 1; }
+  type=${DEVBOX_SK_TYPE:-ed25519-sk}
+  # No passphrase on the key file: it is useless without the device and a touch.
+  # shellcheck disable=SC2086
+  if "$keygen" -t "$type" $opts -O "application=ssh:devbox-$admin" \
+       -C "$admin-yk$n" -N '' -f "$key" >&2 && [ -f "$key.pub" ]; then
+    setup_done "made admin key $n ($key.pub)"
+  else
+    if [ "$pin" = 1 ]; then
+      setup_todo "admin key $n was not made — ADMIN_KEY_PIN=1 needs a FIDO2 PIN set on the device first; an older device may need: DEVBOX_SK_TYPE=ecdsa-sk $(basename "$0") setup"
+    else
+      setup_todo "admin key $n was not made — was the device plugged in and touched? an older device may need: DEVBOX_SK_TYPE=ecdsa-sk $(basename "$0") setup"
+    fi
+    return 1
+  fi
+}
+
+setup_step_admin() {
+  local os admin files f n=0 k1 k2 rel1 rel2 ready=1 pin
+  os=$(setup_conf_val "$SETUP_CONF" OS); : "${os:=linux}"
+  [ "$os" = linux ] || return 0
+  [ "$(setup_conf_val "$SETUP_CONF" CREDENTIAL_FREE)" = 1 ] && return 0
+  admin=$(setup_conf_val "$SETUP_CONF" ADMIN_USER); : "${admin:=ghost}"
+  files=$(setup_conf_val "$SETUP_CONF" ADMIN_PUBKEY_FILES)
+  if [ -n "$files" ]; then
+    for f in $files; do
+      n=$((n + 1))
+      if [ -f "$f" ] && [ -f "${f%.pub}" ]; then
+        setup_ok "admin key $f"
+      else
+        setup_todo "admin key $f (or its private half) is missing — restore both files from your backup (with ADMIN_KEY_PIN=1: plug in the key, then cd ~/.ssh && ssh-keygen -K)"
+      fi
+    done
+    if [ "$n" -lt 2 ]; then
+      if [ "$SETUP_ADD_KEY" = 1 ]; then
+        setup_admin_add_backup "$admin" "$files"
+      else
+        setup_warn "one admin key and no backup: if that security key is lost or breaks, the provider's console is the only way in — add a second any time with: $(basename "$0") setup --add-admin-key"
+      fi
+    fi
+    if [ -n "$(sk_tool ssh)" ]; then
+      setup_ok "an ssh that can use a security key is installed"
+    else
+      setup_todo "this machine's ssh cannot use a security key — run: brew install openssh"
+    fi
+    return 0
+  fi
+  if [ "$SETUP_CONF" != "$CONF" ]; then
+    setup_todo "the admin user's security keys are not set up — create the config first"
+    return 0
+  fi
+  case "$admin" in ''|*[!a-z0-9_-]*) setup_todo "ADMIN_USER in $CONF is not a valid user name"; return 0 ;; esac
+  k1="$HOME/.ssh/id_${admin}_yk1"; k2="$HOME/.ssh/id_${admin}_yk2"
+  pin=$(setup_conf_val "$SETUP_CONF" ADMIN_KEY_PIN); [ "$pin" = 1 ] || pin=0
+  setup_admin_enroll "$k1" "$admin" 1 "$pin" || return 0
+  # A second key is a backup, and optional: one device at a time, and only when the
+  # operator says they have one (a key file already made counts as a yes). --yes does
+  # not answer for a device that may not exist.
+  local have2=0 list
+  if [ -f "$k2" ] && [ -f "$k2.pub" ]; then
+    have2=1
+  elif [ "$SETUP_ADD_KEY" = 1 ] || { [ "$SETUP_YES" = 0 ] && [ -t 0 ] && setup_may "do you have a second security key to enrol as a backup now"; }; then
+    have2=1
+  fi
+  if [ "$have2" = 1 ]; then
+    setup_admin_enroll "$k2" "$admin" 2 "$pin" || return 0
+    if [ "$(cut -d' ' -f2 "$k1.pub")" = "$(cut -d' ' -f2 "$k2.pub")" ]; then
+      setup_todo "both admin key files hold the same key — remove $k2 and $k2.pub, then enrol the second device"
+      return 0
+    fi
+  fi
+  rel1="\$HOME/${k1#"$HOME"/}.pub"; rel2="\$HOME/${k2#"$HOME"/}.pub"
+  list=$rel1; [ "$have2" = 0 ] || list="$rel1 $rel2"
+  if setup_may "add the admin user '$admin' and its key(s) to $CONF"; then
+    {
+      printf '\n# --- Admin user (hardware security key login + sudo; added by devbox setup) ---\n'
+      grep -q '^ADMIN_USER=' "$CONF" || printf 'ADMIN_USER=%s\n' "$admin"
+      printf 'ADMIN_PUBKEY_FILES="%s"\n' "$list"
+    } >> "$CONF"
+    setup_done "added the admin user '$admin' to $CONF"
+    [ "$pin" = 1 ] || setup_note "back up the key file(s) $k1$([ "$have2" = 0 ] || printf ', %s' "$k2") and their .pub — each is useless without its device, and a device is useless without its file"
+    [ "$have2" = 1 ] || setup_warn "one admin key and no backup: if that security key is lost or breaks, the provider's console is the only way in — add a second any time with: $(basename "$0") setup --add-admin-key"
+    SETUP_BOX_STALE=1
+  else
+    setup_todo "the admin key is made but not in the config — setup would add ADMIN_USER and ADMIN_PUBKEY_FILES to $CONF"
+  fi
+}
+
+# setup_admin_add_backup ADMIN "<configured key files>" — `setup --add-admin-key`: enrol a
+# second security key next to the one already configured, and name it in the config.
+setup_admin_add_backup() {
+  local admin=$1 first=$2 k2 pin rel2
+  k2="$HOME/.ssh/id_${admin}_yk2"
+  pin=$(setup_conf_val "$SETUP_CONF" ADMIN_KEY_PIN); [ "$pin" = 1 ] || pin=0
+  setup_admin_enroll "$k2" "$admin" 2 "$pin" || return 0
+  if [ "$(cut -d' ' -f2 "$first" 2>/dev/null)" = "$(cut -d' ' -f2 "$k2.pub")" ]; then
+    setup_todo "the new key file holds the same key as the first — remove $k2 and $k2.pub, then enrol the other device"
+    return 0
+  fi
+  if setup_may "add the backup key to ADMIN_PUBKEY_FILES in $CONF"; then
+    rel2="\$HOME/${k2#"$HOME"/}.pub"
+    # The line is rewritten in a copy that then replaces the config in one step.
+    ADD="$rel2" awk '/^ADMIN_PUBKEY_FILES=/ { sub(/"[[:space:]]*$/, " " ENVIRON["ADD"] "\""); } { print }' "$CONF" > "$CONF.setup.$$" \
+      && grep -q "id_${admin}_yk2.pub" "$CONF.setup.$$" && mv "$CONF.setup.$$" "$CONF" \
+      || { rm -f "$CONF.setup.$$"; setup_todo "could not add the key to $CONF — append its path to ADMIN_PUBKEY_FILES by hand: $rel2"; return 0; }
+    setup_done "added the backup admin key to $CONF"
+    SETUP_BOX_STALE=1
+  else
+    setup_todo "the backup key is made but not in the config — setup would add it to ADMIN_PUBKEY_FILES in $CONF"
+  fi
+}
+
+# ---- 8. the box (only when asked) ---------------------------------------------------
+# Everything above is this machine. This is the hand-over to `devbox configure`, which
+# is what changes a box. It runs only when nothing is left to do here, a box exists, and
+# either --configure was given or this run changed something the box must learn and the
+# operator says yes on a terminal. It never creates a box.
+setup_step_box() {
+  [ "$SETUP_CHECK" = 0 ] && [ "$SETUP_N_TODO" -eq 0 ] || return 0
+  [ "$SETUP_CONFIGURE" = 1 ] || [ "$SETUP_BOX_STALE" = 1 ] || return 0
+  local exists
+  exists=$( ( load_conf; prov_exists ) 2>/dev/null || true )
+  if [ -z "$exists" ]; then
+    setup_note "no box yet — '$(basename "$0") up' creates one, already set up this way"
+    return 0
+  fi
+  if [ "$SETUP_CONFIGURE" = 1 ] || { [ "$SETUP_YES" = 0 ] && setup_may "apply this to the box now ($(basename "$0") configure --admin)"; }; then
+    if ( cmd_configure --admin ); then
+      setup_done "configured the box"
+      SETUP_BOX_DONE=1
+    else
+      setup_todo "configuring the box failed (see above) — fix it, then run: $(basename "$0") configure --admin"
+    fi
+  else
+    setup_note "the box does not know about this yet — apply it with: $(basename "$0") admin configure"
+  fi
+}
+
 cmd_setup() {
   while [ $# -gt 0 ]; do
     case "$1" in
       --check) SETUP_CHECK=1 ;;
       --yes|-y) SETUP_YES=1 ;;
-      *) die "setup: unknown arg $1 (usage: $(basename "$0") [-p PROFILE] setup [--check | --yes])" ;;
+      --configure) SETUP_CONFIGURE=1 ;;
+      --add-admin-key) SETUP_ADD_KEY=1 ;;
+      *) die "setup: unknown arg $1 (usage: $(basename "$0") [-p PROFILE] setup [--check | --yes] [--configure] [--add-admin-key])" ;;
     esac
     shift
   done
   [ "$SETUP_CHECK" = 1 ] && [ "$SETUP_YES" = 1 ] && die "setup: --check and --yes do not go together"
+  [ "$SETUP_CHECK" = 1 ] && [ "$SETUP_CONFIGURE" = 1 ] && die "setup: --check and --configure do not go together"
+  [ "$SETUP_CHECK" = 1 ] && [ "$SETUP_ADD_KEY" = 1 ] && die "setup: --check and --add-admin-key do not go together"
   if [ "$SETUP_CHECK" = 1 ]; then
     echo "setup: profile '$DEVBOX_PROFILE' — checking only, nothing will be changed"
   else
@@ -307,6 +497,8 @@ cmd_setup() {
     setup_step_login
     setup_step_agent
     setup_step_secrets
+    setup_step_admin
+    setup_step_box
   fi
   if [ "$SETUP_N_TODO" -gt 0 ]; then
     echo "setup: $SETUP_N_TODO thing(s) left to do (the 'todo' lines above) — then run '$(basename "$0") setup' again"
@@ -314,5 +506,11 @@ cmd_setup() {
   fi
   local changed="nothing changed"; [ "$SETUP_N_DONE" -eq 0 ] || changed="$SETUP_N_DONE change(s) made"
   [ "$SETUP_N_WARN" -eq 0 ] || changed="$changed, $SETUP_N_WARN warning(s)"
-  echo "setup: this machine is ready ($changed) — next: $(basename "$0") up"
+  # Name the profile in the next command when it is not the default one.
+  local cli; cli=$(basename "$0"); [ "$DEVBOX_PROFILE" = default ] || cli="$cli -p $DEVBOX_PROFILE"
+  if [ "$SETUP_BOX_DONE" = 1 ]; then
+    echo "setup: this machine and the box are ready ($changed) — next, prove the admin key: $cli admin check"
+  else
+    echo "setup: this machine is ready ($changed) — next: $cli up"
+  fi
 }
