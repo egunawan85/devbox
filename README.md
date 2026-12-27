@@ -32,7 +32,8 @@ a run is happening:
 
 ## Deploy
 
-Both paths are built. **Linux/DigitalOcean**: `deploy/devbox up` provisions a box,
+A fresh machine is one command from ready: `deploy/devbox setup` (safe to re-run; it
+never touches a box). Both paths are built. **Linux/DigitalOcean**: `deploy/devbox up` provisions a box,
 installs this config for user `eddyg`, locks it to no-public-inbound, wires SSH agent
 forwarding, and brings up the OpenBao vault — plus a config-only path (`configure
 --host …`) for boxes that already exist. **Windows/Azure**: a `-p <profile>` target

@@ -9,8 +9,8 @@ state file** (DigitalOcean itself is the source of truth). Contract:
 
 | File | What |
 |---|---|
-| `devbox` | Operator CLI: `up` / `configure` / `ssh` / `status` / `render` / `down`. |
-| `install.sh` | Symlinks `devbox` onto your `PATH` (one-time, so you can run bare `devbox`). |
+| `devbox` | Operator CLI: `setup` / `up` / `configure` / `ssh` / `status` / `render` / `down`. |
+| `install.sh` | Symlinks `devbox` onto your `PATH` (one-time, so you can run bare `devbox`). `devbox setup` runs it. |
 | `cloud-init.yaml` | First-boot template: creates the user, hardens SSH, installs the toolchain. |
 | `cloud-init.appliance.yaml` | First-boot template for a credential-free Linux appliance (`CREDENTIAL_FREE=1`): SSH hardening, git, rsync, Node + corepack — no Claude Code, gh or vault. |
 | `shell/agent-sock.sh` | Sourced by the box's `~/.bashrc`: one lasting path for the forwarded SSH agent (see "The forwarded agent, across reconnects"). |
@@ -29,22 +29,47 @@ state file** (DigitalOcean itself is the source of truth). Contract:
 
 ## One-time setup
 
-1. `doctl auth init` (or `export DIGITALOCEAN_ACCESS_TOKEN=...`).
-2. `cp deploy/targets/default.conf.example deploy/targets/default.conf` and edit — set
-   `SSH_PUBKEY_FILES` to your laptop **and** desktop public keys.
-3. Make sure your private key is loaded in your SSH agent (`ssh-add -l`) — the box
-   reuses it via agent forwarding for git; nothing is stored on the box.
-4. One-time: put the CLI on your `PATH` so you can run it as bare `devbox` from
-   anywhere. From the project root:
+One command, from a fresh clone:
 
-   ```sh
-   deploy/install.sh
-   ```
+```sh
+git clone git@github.com:egunawan85/devbox.git && devbox/deploy/devbox setup
+```
 
-   It symlinks `deploy/devbox` into a writable PATH dir (prefers `~/.local/bin`).
-   Safe to re-run; `deploy/install.sh --uninstall` removes it. (The CLI resolves the
-   symlink, so it still reads `deploy/targets/default.conf` and `deploy/cloud-init.yaml` from
-   the repo.)
+`devbox setup` walks the steps below in order. For each it first looks at what is
+already there: a step that is done is reported `ok` and left alone, a missing one is
+done after you answer `y` (`done`), and one it cannot do for you is a `todo` with the
+command to run. Run it again as often as you like — a second run reports `ok`
+throughout and changes nothing. It never creates or contacts a box (that is `devbox up`),
+never replaces a file that exists, and never reads a secret or key file: only whether
+it is there, and its mode.
+
+```sh
+devbox setup            # ask before each change
+devbox setup --yes      # make every change without asking
+devbox setup --check    # change nothing, ask nothing: report what a run would do
+```
+
+What it covers (`-p <profile>` sets up another profile's config the same way):
+
+1. **The CLI on your `PATH`** — `deploy/install.sh` symlinks `deploy/devbox` into a
+   writable PATH dir (prefers `~/.local/bin`; `deploy/install.sh --uninstall` removes
+   it). The CLI resolves the symlink, so it still reads `deploy/targets/` from the repo.
+   A `devbox` on PATH from another checkout is reported and left alone.
+2. **The config** — `deploy/targets/default.conf`, copied from its example when missing,
+   with `SSH_PUBKEY_FILES` set to your public key (it asks which, when `~/.ssh` has
+   several). Review it before `devbox up`; add your desktop's key there too.
+3. **Tools** — `ssh`, `ssh-keygen`, `jq`, and the provider CLI (`doctl`, or `az` for an
+   Azure profile). A missing one is installed with `brew` after you agree.
+4. **Provider login** — `doctl auth init` (or `az login`), started only on a terminal.
+5. **Your key in the SSH agent** — the box reuses it via agent forwarding for git;
+   nothing is stored on the box.
+6. **The secrets home** — `~/.config/devbox/<profile>/` and its `secrets/` folder,
+   created owner-only when missing. What goes in them is yours to restore on a new
+   machine: the `<project>.env` files, `secrets.map`, and — for a box that already
+   exists — its `vault-keys.json`.
+
+Regression suite: `tests/setup.test.sh` (a scratch home and stand-in tools; touches
+nothing of yours).
 
 ## Usage
 

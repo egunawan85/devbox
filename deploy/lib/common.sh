@@ -769,7 +769,7 @@ cmd_toolchain() {
   log "toolchain install complete"
 }
 
-usage() { sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; }
 
 main() {
   # Global flags before the subcommand: -p/--profile selects the target (default 'linux').
@@ -784,6 +784,7 @@ main() {
   resolve_conf
   local sub=${1:-help}; shift || true
   case "$sub" in
+    setup)     cmd_setup "$@" ;;
     up)        cmd_up "$@" ;;
     configure) cmd_configure "$@" ;;
     ssh)       cmd_ssh "$@" ;;
