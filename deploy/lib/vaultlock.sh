@@ -236,13 +236,19 @@ grep -qxF -- "$arg" "$ALLOW" 2>/dev/null || { echo "devbox-secrets-get: '$arg' i
 [ -s "$TOK" ] || { echo "devbox-secrets-get: no app token -- run: devbox vault unseal" >&2; exit 1; }
 BAO_ADDR="unix://$SOCK" BAO_TOKEN="$(cat "$TOK")" exec bao kv get -mount=secret -format=json "$arg"
 GETTER
-if printf '%s\n' "$ALLOW" | put /etc/devbox/secrets.allow 0644; then
-  echo "vault: the login user's linked files may ask for $(printf '%s\n' "$ALLOW" | grep -c . || true) project(s)"
+if [ -f /etc/devbox/locked-out ]; then
+  # After the final lock-out the linked files are gone for good: no list, no rule.
+  rm -f /etc/devbox/secrets.allow /etc/sudoers.d/91-devbox-secrets-get
+  echo "vault: this box is locked out -- the linked-file getter stays off"
+else
+  if printf '%s\n' "$ALLOW" | put /etc/devbox/secrets.allow 0644; then
+    echo "vault: the login user's linked files may ask for $(printf '%s\n' "$ALLOW" | grep -c . || true) project(s)"
+  fi
+  t=$(mktemp); printf '%s ALL=(root) NOPASSWD: /usr/local/sbin/devbox-secrets-get\n' "$LOGIN" > "$t"
+  visudo -cf "$t" >/dev/null || { rm -f "$t"; echo "vault: sudo rule failed visudo's check" >&2; exit 1; }
+  if put /etc/sudoers.d/91-devbox-secrets-get 0440 < "$t"; then echo "vault: installed the getter's sudo rule"; fi
+  rm -f "$t"
 fi
-t=$(mktemp); printf '%s ALL=(root) NOPASSWD: /usr/local/sbin/devbox-secrets-get\n' "$LOGIN" > "$t"
-visudo -cf "$t" >/dev/null || { rm -f "$t"; echo "vault: sudo rule failed visudo's check" >&2; exit 1; }
-if put /etc/sudoers.d/91-devbox-secrets-get 0440 < "$t"; then echo "vault: installed the getter's sudo rule"; fi
-rm -f "$t"
 
 # -- sshd: the vault key logs in as $OP and runs the forced command, nothing else --
 install -d -o root -g root -m 0755 /etc/ssh/authorized_keys.d
@@ -291,7 +297,7 @@ check "users $BAO and $OP exist, passwords locked" '[ "$(passwd -S "$BAO" | cut 
 check "OpenBao data and audit folders closed to others" '[ "$(stat -c %U:%a /var/lib/devbox-bao/data)" = "$BAO:700" ] && [ "$(stat -c %U:%a /var/log/devbox-bao)" = "$BAO:700" ]'
 check "token folder closed to others"       '[ "$(stat -c %U:%a /var/lib/devbox-vaultop)" = "$OP:700" ]'
 check "helper scripts root-owned"           'owned_by_root /usr/local/sbin/devbox-vault-admin && owned_by_root /usr/local/sbin/devbox-secrets-get'
-check "sudo rule valid and root-owned"      'visudo -cf /etc/sudoers.d/91-devbox-secrets-get && owned_by_root /etc/sudoers.d/91-devbox-secrets-get'
+check "sudo rule valid and root-owned"      '[ -f /etc/devbox/locked-out ] || { visudo -cf /etc/sudoers.d/91-devbox-secrets-get && owned_by_root /etc/sudoers.d/91-devbox-secrets-get; }'
 check "sshd config valid"                   'sshd -t'
 check "sshd forces the one command for $OP" 'sshd -T -C "user=$OP,host=localhost,addr=127.0.0.1" | grep -qx "forcecommand /usr/local/sbin/devbox-vault-admin"'
 [ "$bad" -eq 0 ] || { echo "vault: $bad check(s) FAILED" >&2; exit 1; }
@@ -359,7 +365,10 @@ vault_unseal_key() {
   printf '%s' "$k"
 }
 
-vault_unsealed_locked() { ssh_box "$1" 'sudo -n /usr/local/sbin/devbox-secrets-get --unsealed' </dev/null 2>/dev/null; }
+# Through devbox-vault when it is installed (it outlives the final lock-out), else the getter.
+vault_unsealed_locked() {
+  ssh_box "$1" 'if [ -x /usr/local/sbin/devbox-vault ]; then sudo -n /usr/local/sbin/devbox-vault status | grep -qx "vault: open"; else sudo -n /usr/local/sbin/devbox-secrets-get --unsealed; fi' </dev/null 2>/dev/null
+}
 
 vault_status_locked() {
   local host=$1

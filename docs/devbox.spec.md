@@ -139,6 +139,17 @@ Each requirement is observable — you can check whether a given box satisfies i
   credential — a service principal whose custom role allows get, list and set of
   secrets only, with an expiry date both sides warn about 30 days ahead. No allowance
   is needed. Runs and sets are logged.
+- **A13** _Operator-started._ **Final lock-out.** `devbox admin lockout`, run as the
+  admin user, removes the login user's root-equivalent groups and its unrestricted sudo
+  rule (keeping the rules for `devbox-vault` and `secrets-push`), removes the linked
+  secret files and their getter, moves old vault copies to a root-only folder, turns off
+  agent forwarding for the login user, and ends its sessions. It refuses until the admin
+  keys and console recovery are proven, the vault is locked, root runs no file the login
+  user can edit, the box reaches its repository without a forwarded agent (or forwarding
+  is explicitly kept), and the operator confirms that deployments and tests no longer
+  need the login user's sudo or docker. It then verifies the lock-out as the login user
+  and undoes itself if any check fails; `--undo` restores everything later; `--check`
+  verifies alone. Until this step has run, A7–A12 are not a barrier.
 
 ## C — Claude configuration
 

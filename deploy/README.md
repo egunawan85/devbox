@@ -359,6 +359,84 @@ Nothing is deleted by the move. Remove these yourself, once you are satisfied:
 | Unseal key and root token | `vault-keys.json` on the laptop | after it is in your password manager |
 | Provider snapshots | the provider's account | after a rekey; they hold the vault data and tokens |
 
+The final lock-out moves the first two rows into a root-only folder on the box
+(`/var/backups/devbox-lockout/<time>/old-vault`). They are still not deleted; that stays
+your call.
+
+## The final lock-out — started by you
+
+Everything above puts the pieces out of the login user's reach on paper. While that user
+has passwordless sudo or the docker group, it is root and can read all of it. This step
+takes those away.
+
+```sh
+devbox admin lockout --check     # run the checks only; changes nothing
+devbox admin lockout --deploys-confirmed --tests-without-docker    # do it
+devbox admin lockout --undo      # the way back
+```
+
+All three go in as the admin user (a touch of the security key), never through the
+login user's own sudo.
+
+**What it changes**
+
+- removes the login user from `sudo`, `docker`, `lxd`, `adm` and `disk`, and removes its
+  "sudo anything" rule. The rules for `devbox-vault` and `secrets-push` stay;
+- removes the linked secret files and the getter that fed them. From here on a value
+  reaches a command only through `devbox-vault run`;
+- moves the old vault copies (data, tokens) out of the login user's home into a root-only
+  folder;
+- turns off SSH agent forwarding for the login user, unless `--keep-agent-forwarding`;
+- ends every session the login user has running, because a running process keeps the
+  groups it started with. AI sessions, tmux and editors on the box are closed.
+
+**It refuses, changing nothing, until all of these hold**
+
+| Condition | How it is met |
+|---|---|
+| Every admin key is proven | `devbox admin check` |
+| Console recovery is proven | `devbox admin check --console-ok` |
+| The vault is locked and `devbox-vault` installed | `devbox configure --admin`, `devbox vault migrate` |
+| Root runs no file the login user can edit | it scans root's PATH, system units, cron and sudo rules, and lists what it finds |
+| Every project deploys through the locked deploy command | you say so: `--deploys-confirmed`. **That command is not built yet.** |
+| Tests run without the docker group | you say so: `--tests-without-docker`. Rootless Docker is the usual answer; **not set up yet.** |
+| The box reaches its repository without your forwarded agent | give the box's own key read access to the repository (a deploy key), or `--keep-agent-forwarding` |
+
+**Afterwards it checks that the login user is really locked out** — as that user: no
+sudo beyond the two helpers, no docker, no reading of the token, the data, the audit
+log, the Azure login or the backups, no way to the vault's socket, no writing to any
+helper, rule, list or log — and that the admin still has sudo and `devbox-vault` still
+works. If any check fails it undoes everything itself.
+
+**The way back.** `devbox admin lockout --undo` restores the groups, the sudo rule, the
+getter and the old vault copies from the record it kept. With the security key lost, do
+the same from the provider's console as root: `usermod -aG sudo,docker <user>` and copy
+the files back from `/var/backups/devbox-lockout/<time>/sudoers.d/` to `/etc/sudoers.d/`.
+
+**What still needs the login user's sudo or docker today** — and so stops working after
+the lock-out until it is moved:
+
+| Command | Uses | After the lock-out |
+|---|---|---|
+| `devbox configure` (ordinary part) | nothing root | works |
+| `devbox configure --admin`, `admin configure` | root | goes in as the admin (a touch) |
+| `devbox vault unseal / load / refresh / status / allow` | the vault admin key | works |
+| `devbox push`, `secrets-push`, `devbox-vault` | their own sudo rules | work |
+| `devbox toolchain` (Docker, Playwright libraries, AppArmor profile) | the login user's sudo | **fails** — run before the lock-out; not yet moved to the root part |
+| Appliance layout and idle monitor (`lin-test` profiles) | the login user's sudo | not affected: those boxes are not locked out |
+| Tests that start containers | the docker group | **fail** until rootless Docker is set up |
+| Deployments run from the box | the login user's sudo, docker, linked secret files | **fail** until the locked deploy command exists |
+| `devbox ssh`, the repo pull in configure | agent forwarding | work without forwarding once the box has its own read access to the repository |
+
+**Not covered, and worth knowing**
+
+- The check is a list of known doors, not a proof that there are no others.
+- A command run under an allowance can still leak the value it was given.
+- The box's old vault tokens are moved away, not revoked, and the vault has not been
+  rekeyed. A provider snapshot taken before a rekey still holds usable data.
+- The root token used to mint the box's token still lives in `vault-keys.json` on the
+  laptop.
+
 ## `devbox-vault` — working with secrets without reading them
 
 Comes with the locked vault (`configure --admin` installs it). On the box, the login

@@ -83,7 +83,10 @@ install_session_secrets() {
   [ -f "$SECRETS_MAP" ] || { log "no secrets.map at $SECRETS_MAP — skipping session-secrets setup"; return 0; }
   local clean; clean=$(validate_secrets_map "$SECRETS_MAP") || die "invalid $SECRETS_MAP (see above)"
   [ -n "$clean" ] || { log "secrets.map has no mappings — skipping session-secrets setup"; return 0; }
-  ssh_box "$host" 'true'
+  if ssh_box "$host" 'test -f /etc/devbox/locked-out' </dev/null 2>/dev/null; then
+    log "this box is locked out — no linked secret files (use: devbox-vault run <entry> -- <command>)"
+    return 0
+  fi
   log "installing session-secrets (login-time vault -> .env/file materialization) on $host"
   # 1) static hook script + systemd user unit + enable (idempotent).
   ssh_box "$host" 'bash -s' <<'EOF'
@@ -481,6 +484,7 @@ admin_root_body() {
   if vaultlock_enabled; then echo '('; vaultlock_box_script; echo ')'; fi
   if vaulthelper_enabled; then echo '('; vaulthelper_box_script; echo ')'; fi
   if secretspush_enabled; then echo '('; secretspush_box_script; echo ')'; fi
+  if lockout_enabled; then echo '('; lockout_hygiene_script; echo ')'; fi
 }
 admin_root_script() { # -> stdout: the body, then the lines that record its fingerprint
   local body hash
@@ -516,7 +520,8 @@ admin_stale() {
 # official installer into ~/.local/bin, which verifies the binary against the release's
 # SHA256SUMS. ORI_TELEMETRY=0 turns off the installer's own install-ping. The installer
 # also adds ~/.local/bin to PATH in ~/.bashrc/~/.profile (an `# >>> ori >>>` block) and,
-# with the box's passwordless sudo, symlinks /usr/local/bin/ori. `ori login` stays
+# with the box's passwordless sudo, symlinks /usr/local/bin/ori (the root part of
+# configure removes that link again: see lockout_hygiene_script). `ori login` stays
 # manual/interactive, like `az login`. Upgrades are `ori update`, not configure.
 ensure_ori() {
   local host=$1

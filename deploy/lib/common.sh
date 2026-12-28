@@ -576,9 +576,9 @@ cmd_admin() {
     configure)
       [ "$CREDENTIAL_FREE" != 1 ] && declare -F os_admin_configure >/dev/null \
         || die "profile '$DEVBOX_PROFILE' ($OS$([ "$CREDENTIAL_FREE" = 1 ] && echo ", credential-free")) has no root-owned part to configure" ;;
-    ssh|check)
+    ssh|check|lockout)
       admin_enabled || die "profile '$DEVBOX_PROFILE' has no admin user — run '$(basename "$0") setup' (it needs OS=linux, not credential-free, and ADMIN_PUBKEY_FILES)" ;;
-    *) die "usage: $(basename "$0") admin configure | ssh | check [--console-ok]" ;;
+    *) die "usage: $(basename "$0") admin configure | ssh | check [--console-ok] | lockout [--check | --undo]" ;;
   esac
   local ip; ip=$(prov_ip 2>/dev/null || true)
   [ -n "$ip" ] || { prov_ready; ip=$(prov_ip); }
@@ -587,6 +587,7 @@ cmd_admin() {
   case "$sub" in
     configure) os_admin_configure "$ip"; log "done — prove the admin's keys with: $(basename "$0") admin check" ;;
     ssh) admin_ssh "$ip" "$@" ;;
+    lockout) lockout_cmd "$ip" "$@" ;;
     check)
       local f fp tag bad=0 n=0 answer=""
       if [ "${1:-}" = --console-ok ]; then
@@ -1088,7 +1089,7 @@ cmd_toolchain() {
   log "toolchain install complete"
 }
 
-usage() { sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'; }
 
 main() {
   # Global flags before the subcommand: -p/--profile selects the target (default 'linux').
