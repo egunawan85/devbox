@@ -442,45 +442,57 @@ setup_step_admin() {
 # for Touch ID on each use and cannot be copied or forwarded. Secretive is a GUI app and
 # making a key needs a finger, so setup cannot do that part: it says what to do, then
 # picks the key up by its name on the next run and records it in the conf.
-# ---- Secretive: the app that holds the Touch ID keys (macOS) -------------------------
-# The two Touch ID keys (vault admin, login) live in the Mac's Secure Enclave and are made
-# in the Secretive app; it has no command line, so making a key is a few clicks only the
-# operator can do. This step installs and opens the app, says exactly what to click, and
-# waits — the two steps after it then pick the keys up. It needs a terminal, and does
-# nothing once both keys are recorded.
-setup_step_secretive() {
-  [ "$(uname -s)" = Darwin ] || return 0
-  [ "$(setup_conf_val "$SETUP_CONF" OS)" = windows ] && return 0
-  [ "$(setup_conf_val "$SETUP_CONF" CREDENTIAL_FREE)" = 1 ] && return 0
-  [ -z "$(setup_conf_val "$SETUP_CONF" TOUCHID_AGENT_SOCK)" ] || return 0   # another agent is configured
-  local need="" have sock i
-  [ -n "$(setup_conf_val "$SETUP_CONF" VAULT_ADMIN_PUBKEY_FILE)" ] || need="$SETUP_VAULT_KEY_NAME"
-  [ -n "$(setup_conf_val "$SETUP_CONF" LOGIN_PUBKEY_FILE)" ] || need="$need $SETUP_LOGIN_KEY_NAME"
-  [ -n "$need" ] || return 0
-  [ "$SETUP_CHECK" = 0 ] && [ -t 0 ] || return 0
-  sock="$HOME/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh"
-  if [ ! -S "$sock" ]; then
-    if [ ! -d /Applications/Secretive.app ] && [ ! -d "$HOME/Applications/Secretive.app" ]; then
-      command -v brew >/dev/null 2>&1 || { setup_note "Touch ID keys need the Secretive app — install Homebrew, or get Secretive from its releases page, then run setup again"; return 0; }
-      setup_may "install Secretive, the app that holds the Touch ID keys (brew install --cask secretive)" || return 0
-      brew install --cask secretive >&2 || { setup_todo "Secretive did not install — run: brew install --cask secretive"; return 0; }
-      setup_done "installed Secretive"
-    fi
-    open -a Secretive >/dev/null 2>&1 || true
-    for i in 1 2 3 4 5 6 7 8 9 10; do [ -S "$sock" ] && break; sleep 2; done
-    [ -S "$sock" ] || { setup_note "Secretive is open but its key agent is not running yet — follow its first-run prompts, then run setup again"; return 0; }
+# ---- Touch ID keys, made by macOS itself -------------------------------------------
+# macOS can make a key inside the Secure Enclave that needs Touch ID for every use and
+# cannot be copied off the machine (`sc_auth create-ctk-identity`), and its ssh can use
+# such a key through /usr/lib/ssh-keychain.dylib. So setup makes the two keys itself —
+# the vault admin key and the login key — with no extra app and nothing to click beyond
+# the fingerprint prompt macOS shows.
+#
+# What lands in ~/.ssh is a "handle" file and its .pub. The handle is not the key: it
+# only names the key inside the Secure Enclave, and is useless on another machine.
+SETUP_TOUCH_PROVIDER=/usr/lib/ssh-keychain.dylib
+setup_touch_native() {   # true when this Mac can make and use such keys
+  [ "$(uname -s)" = Darwin ] && [ -f "$SETUP_TOUCH_PROVIDER" ] && [ -x /usr/bin/ssh-keygen ] \
+    && command -v sc_auth >/dev/null 2>&1 && sc_auth 2>&1 | grep -q 'create-ctk-identity'
+}
+setup_touch_fp() {       # $1 = label -> the key's SHA256 fingerprint, or nothing
+  sc_auth list-ctk-identities -t ssh 2>/dev/null | awk -v l="$1" 'NR > 1 && $4 == l { print $2; exit }'
+}
+# setup_touch_key LABEL HANDLE — make the key if there is none of that name, and write
+# its handle to HANDLE and HANDLE.pub. ssh-keygen can only export all such keys at once,
+# under one file name, so export repeatedly, keeping a different one each time, until the
+# fingerprint is the one wanted.
+setup_touch_key() {
+  local label=$1 handle=$2 fp n k d i got
+  fp=$(setup_touch_fp "$label")
+  if [ -z "$fp" ]; then
+    echo "        making the Touch ID key '$label' — macOS will ask for your fingerprint or password" >&2
+    sc_auth create-ctk-identity -l "$label" -k p-256-ne -t bio >&2 || return 1
+    fp=$(setup_touch_fp "$label")
+    [ -n "$fp" ] || return 1
   fi
-  have=$(SSH_AUTH_SOCK="$sock" ssh-add -L 2>/dev/null | awk '{ sub(/@.*/, "", $3); print $3 }' || true)
-  for i in $need; do printf '%s\n' "$have" | grep -qx "$i" || need="$need !$i"; done
-  case "$need" in *'!'*) ;; *) return 0 ;; esac
-  open -a Secretive >/dev/null 2>&1 || true
-  {
-    echo "        In the Secretive window, for each name below: click +, type the name exactly,"
-    echo "        turn on 'Require Authentication', and click Create."
-    for i in $need; do case "$i" in '!'*) echo "            ${i#!}" ;; esac; done
-    printf '        Press Enter when done (or Enter now to skip) '
-  } >&2
-  read -r i || true
+  n=$(sc_auth list-ctk-identities 2>/dev/null | awk 'NR > 1' | grep -c . || true)
+  k=0
+  while [ "$k" -le "$n" ]; do
+    d=$(mktemp -d)
+    # First line: the (empty) PIN prompt. Then k times "overwrite", then "keep".
+    ( cd "$d" && { echo; i=0; while [ "$i" -lt "$k" ]; do echo y; i=$((i + 1)); done
+                   i=0; while [ "$i" -lt 40 ]; do echo n; i=$((i + 1)); done; } \
+        | /usr/bin/ssh-keygen -w "$SETUP_TOUCH_PROVIDER" -K -N "" >/dev/null 2>&1 ) || true
+    got=""
+    [ -f "$d/id_ecdsa_sk_rk.pub" ] && got=$(ssh-keygen -lf "$d/id_ecdsa_sk_rk.pub" 2>/dev/null | awk '{ print $2 }')
+    if [ "$got" = "$fp" ]; then
+      ( umask 077; mkdir -p "$(dirname "$handle")" )
+      install -m 0600 "$d/id_ecdsa_sk_rk" "$handle"
+      awk -v c="$label" '{ print $1, $2, c }' "$d/id_ecdsa_sk_rk.pub" > "$handle.pub"
+      rm -rf "$d"
+      return 0
+    fi
+    rm -rf "$d"
+    k=$((k + 1))
+  done
+  return 1
 }
 
 SETUP_VAULT_KEY_NAME=devbox-touch-vault
@@ -495,7 +507,10 @@ setup_step_vaultkey() {
     if [ ! -f "$have" ]; then
       setup_todo "vault admin key $have is missing (VAULT_ADMIN_PUBKEY_FILE in $SETUP_CONF)"
     elif [ -f "${have%.pub}" ] && [ "${have%.pub}" != "$have" ]; then
-      setup_ok "vault admin key $have (a plain key file — no Touch ID)"
+      case "$(awk '{ print $1; exit }' "$have")" in
+        sk-*) setup_ok "vault admin key $have (Touch ID, built into macOS)" ;;
+        *)    setup_ok "vault admin key $have (a plain key file — no Touch ID)" ;;
+      esac
     elif [ -S "$sock" ]; then
       setup_ok "vault admin key $have (Touch ID, held by Secretive)"
     else
@@ -504,8 +519,27 @@ setup_step_vaultkey() {
     return 0
   fi
   [ "$(uname -s)" = Darwin ] || return 0
+  if [ -z "$(setup_conf_val "$SETUP_CONF" TOUCHID_AGENT_SOCK)" ] && setup_touch_native; then
+    # The usual way: a key made by macOS itself. It takes a person (the fingerprint).
+    pub="$HOME/.ssh/devbox_touch_vault.pub"; rel="\$HOME/.ssh/devbox_touch_vault.pub"
+    if [ ! -t 0 ] || ! setup_may "make a Touch ID key for this profile's vault commands (unseal, load, allow)"; then
+      setup_note "optional, for a locked vault: no Touch ID key for the vault commands yet — run setup on a terminal and it makes one"
+      return 0
+    fi
+    if setup_touch_key "$SETUP_VAULT_KEY_NAME" "${pub%.pub}"; then
+      {
+        printf '\n# --- Vault admin key (Touch ID; used once the vault is locked; added by devbox setup) ---\n'
+        printf 'VAULT_ADMIN_PUBKEY_FILE="%s"\n' "$rel"
+      } >> "$CONF"
+      setup_done "made the Touch ID key '$SETUP_VAULT_KEY_NAME' and recorded it as this profile's vault admin key"
+      SETUP_BOX_STALE=1
+    else
+      setup_todo "could not make the Touch ID key '$SETUP_VAULT_KEY_NAME' (see above) — run setup again"
+    fi
+    return 0
+  fi
   if [ ! -S "$sock" ]; then
-    setup_note "optional, for a locked vault: run setup on a terminal — it installs Secretive and walks you through making the Touch ID key '$SETUP_VAULT_KEY_NAME'"
+    setup_note "optional, for a locked vault: this machine cannot make Touch ID keys by itself — use Secretive, with a key named '$SETUP_VAULT_KEY_NAME'"
     return 0
   fi
   line=$(SSH_AUTH_SOCK="$sock" ssh-add -L 2>/dev/null | awk -v n="$SETUP_VAULT_KEY_NAME" '$3 == n || index($3, n "@") == 1 { print; exit }') || true
@@ -543,7 +577,10 @@ setup_step_loginkey() {
     if [ ! -f "$have" ]; then
       setup_todo "login key $have is missing (LOGIN_PUBKEY_FILE in $SETUP_CONF)"
     elif [ -f "${have%.pub}" ] && [ "${have%.pub}" != "$have" ]; then
-      setup_ok "login key $have (a plain key file — no Touch ID)"
+      case "$(awk '{ print $1; exit }' "$have")" in
+        sk-*) setup_ok "login key $have (Touch ID, built into macOS)" ;;
+        *)    setup_ok "login key $have (a plain key file — no Touch ID)" ;;
+      esac
     elif [ -S "$sock" ]; then
       setup_ok "login key $have (Touch ID, held by Secretive)"
     else
@@ -552,22 +589,35 @@ setup_step_loginkey() {
     return 0
   fi
   [ "$(uname -s)" = Darwin ] || [ -n "$(setup_conf_val "$SETUP_CONF" TOUCHID_AGENT_SOCK)" ] || return 0
-  if [ ! -S "$sock" ]; then
-    setup_note "optional, Touch ID to log in to the box: run setup on a terminal — it walks you through making the Touch ID key '$SETUP_LOGIN_KEY_NAME'"
-    return 0
+  local native=0
+  if [ -z "$(setup_conf_val "$SETUP_CONF" TOUCHID_AGENT_SOCK)" ] && setup_touch_native; then native=1; fi
+  if [ "$native" = 1 ]; then
+    pub="$HOME/.ssh/devbox_touch_login.pub"; rel="\$HOME/.ssh/devbox_touch_login.pub"
+    if [ ! -t 0 ] || ! setup_may "log in to this profile's box with a Touch ID key (one touch per burst of commands)"; then
+      setup_note "optional, Touch ID to log in to the box: no key yet — run setup on a terminal and it makes one"
+      return 0
+    fi
+    setup_touch_key "$SETUP_LOGIN_KEY_NAME" "${pub%.pub}" \
+      || { setup_todo "could not make the Touch ID key '$SETUP_LOGIN_KEY_NAME' (see above) — run setup again"; return 0; }
+    echo "        proving a login with the new key — macOS will ask for your fingerprint" >&2
+  else
+    if [ ! -S "$sock" ]; then
+      setup_note "optional, Touch ID to log in to the box: this machine cannot make Touch ID keys by itself — use Secretive, with a key named '$SETUP_LOGIN_KEY_NAME'"
+      return 0
+    fi
+    line=$(SSH_AUTH_SOCK="$sock" ssh-add -L 2>/dev/null | awk -v n="$SETUP_LOGIN_KEY_NAME" '$3 == n || index($3, n "@") == 1 { print; exit }') || true
+    if [ -z "$line" ]; then
+      setup_note "optional, Touch ID to log in to the box: Secretive has no key named '$SETUP_LOGIN_KEY_NAME' — create one with 'Require Authentication', then run setup again"
+      return 0
+    fi
+    pub="$HOME/.ssh/devbox_login.pub"; rel="\$HOME/.ssh/devbox_login.pub"
+    if ! setup_may "log in to this profile's box with the Touch ID key '$SETUP_LOGIN_KEY_NAME'"; then
+      setup_todo "Touch ID key '$SETUP_LOGIN_KEY_NAME' is ready but not used by this profile — setup would add it to the box and to $SETUP_CONF"
+      return 0
+    fi
+    ( umask 077; mkdir -p "$HOME/.ssh" )
+    [ -f "$pub" ] || printf '%s\n' "$line" > "$pub"
   fi
-  line=$(SSH_AUTH_SOCK="$sock" ssh-add -L 2>/dev/null | awk -v n="$SETUP_LOGIN_KEY_NAME" '$3 == n || index($3, n "@") == 1 { print; exit }') || true
-  if [ -z "$line" ]; then
-    setup_note "optional, Touch ID to log in to the box: Secretive has no key named '$SETUP_LOGIN_KEY_NAME' — create one with 'Require Authentication', then run setup again"
-    return 0
-  fi
-  pub="$HOME/.ssh/devbox_login.pub"; rel="\$HOME/.ssh/devbox_login.pub"
-  if ! setup_may "log in to this profile's box with the Touch ID key '$SETUP_LOGIN_KEY_NAME'"; then
-    setup_todo "Touch ID key '$SETUP_LOGIN_KEY_NAME' is ready but not used by this profile — setup would add it to the box and to $SETUP_CONF"
-    return 0
-  fi
-  ( umask 077; mkdir -p "$HOME/.ssh" )
-  [ -f "$pub" ] || printf '%s\n' "$line" > "$pub"
   res=$( ( load_conf; LOGIN_PUBKEY_FILE=""; login_enroll "$pub" ) ) || res=fail
   case "$res" in
     ok)    setup_note "added the key to the box and logged in with it" ;;
@@ -618,6 +668,7 @@ setup_step_box() {
     setup_note "no box yet — '$(basename "$0") up' creates one, already set up this way"
     return 0
   fi
+  SETUP_BOX_EXISTS=1
   if [ "$SETUP_CONFIGURE" = 1 ] || { [ "$SETUP_YES" = 0 ] && setup_may "apply this to the box now ($(basename "$0") configure --admin)"; }; then
     if ( cmd_configure --admin ); then
       setup_done "configured the box"
@@ -657,7 +708,6 @@ cmd_setup() {
     setup_step_agent
     setup_step_secrets
     setup_step_admin
-    setup_step_secretive
     setup_step_vaultkey
     setup_step_loginkey
     setup_step_box
@@ -673,6 +723,7 @@ cmd_setup() {
   if [ "$SETUP_BOX_DONE" = 1 ]; then
     echo "setup: this machine and the box are ready ($changed) — next, prove the admin key: $cli admin check"
   else
-    echo "setup: this machine is ready ($changed) — next: $cli up"
+    if [ "${SETUP_BOX_EXISTS:-0}" = 1 ]; then echo "setup: this machine is ready ($changed) — the box does not know yet; apply it with: $cli configure --admin"
+    else echo "setup: this machine is ready ($changed)"; fi
   fi
 }

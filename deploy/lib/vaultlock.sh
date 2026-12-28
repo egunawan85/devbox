@@ -353,6 +353,10 @@ vault_admin() {
   set -- -a -T -p "$SSH_PORT" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 "$@"
   if [ -f "${pub%.pub}" ] && [ "${pub%.pub}" != "$pub" ]; then
     set -- -i "${pub%.pub}" -o IdentityAgent=none "$@"
+    # An sk- key from `devbox setup` is a handle to a Secure Enclave key (Touch ID).
+    case "$(awk '{ print $1; exit }' "$pub")" in
+      sk-*) [ ! -f "$TOUCHID_SK_PROVIDER" ] || set -- -o "SecurityKeyProvider=$TOUCHID_SK_PROVIDER" "$@" ;;
+    esac
   else
     [ -S "$TOUCHID_AGENT_SOCK" ] || die "the Touch ID key agent is not running ($TOUCHID_AGENT_SOCK) — open Secretive, or run: $(basename "$0") setup"
     set -- -i "$pub" -o "IdentityAgent=$TOUCHID_AGENT_SOCK" "$@"

@@ -312,15 +312,13 @@ writes the files itself. The final lock-out removes the getter with the linked f
 ### The vault admin key
 
 `unseal`, `load` and `refresh` use a key of their own, never the forwarded agent. On a Mac
-it is a Secure Enclave key held by [Secretive](https://github.com/maxgoedjen/secretive),
-which asks for Touch ID on each use and cannot be copied.
+it is a key made inside the Secure Enclave by macOS itself: it asks for Touch ID on each
+use and cannot be copied off the machine.
 
-1. `devbox setup`, on a terminal. It installs and opens Secretive and tells you what to
-   click to make a key named `devbox-touch-vault` with **Require Authentication** (Secretive
-   has no command line, so that part is yours). Skip Secretive's own ssh setup
-   instructions.
-2. Setup then finds the key by its name and records it in the conf
-   (`VAULT_ADMIN_PUBKEY_FILE`).
+1. `devbox setup`, on a terminal. It makes the key (`sc_auth create-ctk-identity`; macOS
+   asks for your fingerprint once) and writes a handle to it at
+   `~/.ssh/devbox_touch_vault`. The handle is not the key and is useless elsewhere.
+2. Setup records it in the conf (`VAULT_ADMIN_PUBKEY_FILE`).
 3. `devbox configure --admin` installs the root-owned files on the box. This is safe to run
    at any time: it starts nothing and moves nothing.
 
@@ -615,12 +613,15 @@ with "run: devbox secrets open" while it is closed.
 
 ## Touch ID to log in to the box (macOS)
 
+(A Mac that cannot make such keys by itself can use the Secretive app instead: create
+keys named `devbox-touch-vault` and `devbox-touch-login` there and set
+`TOUCHID_AGENT_SOCK` in the conf.)
+
 Optional. The CLI logs in as the login user with a key held by the Mac's Secure Enclave,
 so each login needs your finger and the key cannot be copied off the laptop.
 
-1. `devbox setup`, on a terminal. It installs and opens the Secretive app and tells you
-   what to click to make a key named **`devbox-touch-login`** (Secretive has no command line,
-   so making the key is the one part only you can do).
+1. `devbox setup`, on a terminal. It makes the key inside the Secure Enclave (macOS asks
+   for your fingerprint once); no extra app is needed.
 2. Setup then adds the key to the box over today's login, logs in once with the
    new key alone to prove it, and only then writes `LOGIN_PUBKEY_FILE` to the profile.
 

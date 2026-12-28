@@ -85,6 +85,8 @@ load_conf() {
   # Touch ID agent at TOUCHID_AGENT_SOCK (Secretive). Empty = this profile does not use it.
   : "${VAULT_ADMIN_PUBKEY_FILE:=}"
   : "${TOUCHID_AGENT_SOCK:=$HOME/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh}"
+  # macOS's own provider for Touch ID keys made with `sc_auth` (what `devbox setup` makes).
+  : "${TOUCHID_SK_PROVIDER:=/usr/lib/ssh-keychain.dylib}"
   # Touch ID login (spec A10). LOGIN_PUBKEY_FILE is the public half of the key this CLI
   # logs in to the box with as DEVBOX_USER — on a Mac a Secure Enclave key served by the
   # same Touch ID agent. One login is then shared by every command for LOGIN_REUSE seconds
@@ -161,8 +163,13 @@ login_id_opts() {   # the identity half: which key, and from where
   local pub=$LOGIN_PUBKEY_FILE
   [ -f "$pub" ] || die "login key $pub is missing (LOGIN_PUBKEY_FILE in $CONF) — run '$(basename "$0") setup'"
   if [ -f "${pub%.pub}" ] && [ "${pub%.pub}" != "$pub" ]; then
-    # A plain key file: no Touch ID. (Not IdentityAgent=none: ssh then drops forwarding too.)
+    # A key file beside the public half. (Not IdentityAgent=none: ssh then drops forwarding
+    # too.) An sk- key made by `devbox setup` is a handle to a Secure Enclave key: macOS's
+    # own provider signs with it, after a touch. Anything else is a plain key, no Touch ID.
     LOGIN_OPTS=(-i "${pub%.pub}" -o IdentitiesOnly=yes)
+    case "$(awk '{ print $1; exit }' "$pub")" in
+      sk-*) [ ! -f "$TOUCHID_SK_PROVIDER" ] || LOGIN_OPTS=("${LOGIN_OPTS[@]}" -o "SecurityKeyProvider=$TOUCHID_SK_PROVIDER") ;;
+    esac
   else
     [ -S "$TOUCHID_AGENT_SOCK" ] || die "the Touch ID key agent is not running ($TOUCHID_AGENT_SOCK) — open Secretive, or run: $(basename "$0") setup"
     LOGIN_OPTS=(-i "$pub" -o "IdentityAgent=$TOUCHID_AGENT_SOCK" -o IdentitiesOnly=yes)

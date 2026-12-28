@@ -112,7 +112,7 @@ Each requirement is observable — you can check whether a given box satisfies i
   Nothing is deleted: the plain folder is kept beside it until the operator removes it.
 - **A10** _Optional, macOS operator machines._ **Touch ID login.** With
   `LOGIN_PUBKEY_FILE` set, the CLI logs in as the login user with a Secure Enclave key
-  (Secretive). One background connection carries every command and closes `LOGIN_REUSE`
+  (made by macOS itself; Secretive as a fallback). One background connection carries every command and closes `LOGIN_REUSE`
   seconds (default 120) after the last one ends: one touch per burst. Sessions that
   forward the operator's agent use a connection of their own, so the forwarded agent
   never outlives its session; the Touch ID agent itself is never forwarded. `devbox
