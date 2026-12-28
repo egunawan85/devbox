@@ -670,12 +670,19 @@ setup_admin_add_backup() {
 # operator says yes on a terminal. It never creates a box.
 setup_step_box() {
   [ "$SETUP_CHECK" = 0 ] && [ "$SETUP_N_TODO" -eq 0 ] || return 0
-  [ "$SETUP_CONFIGURE" = 1 ] || [ "$SETUP_BOX_STALE" = 1 ] || return 0
   local exists
   exists=$( ( load_conf; prov_exists ) 2>/dev/null || true )
   if [ -z "$exists" ]; then
+    [ "$SETUP_CONFIGURE" = 1 ] || [ "$SETUP_BOX_STALE" = 1 ] || return 0
     setup_note "no box yet — '$(basename "$0") up' creates one, already set up this way"
     return 0
+  fi
+  # Nothing changed in this run? An earlier run may still have left the box behind (one
+  # that stopped at a 'todo', say): ask the box, which needs no root.
+  if [ "$SETUP_CONFIGURE" != 1 ] && [ "$SETUP_BOX_STALE" != 1 ]; then
+    ( load_conf; declare -F os_admin_stale >/dev/null || exit 1
+      ip=$(prov_ip 2>/dev/null) && [ -n "$ip" ] && os_admin_stale "$ip" ) >/dev/null 2>&1 || return 0
+    setup_note "the box's root-owned part is behind this machine's setup"
   fi
   SETUP_BOX_EXISTS=1
   if [ "$SETUP_CONFIGURE" = 1 ] || { [ "$SETUP_YES" = 0 ] && setup_may "apply this to the box now ($(basename "$0") configure --admin)"; }; then
