@@ -442,6 +442,47 @@ setup_step_admin() {
 # for Touch ID on each use and cannot be copied or forwarded. Secretive is a GUI app and
 # making a key needs a finger, so setup cannot do that part: it says what to do, then
 # picks the key up by its name on the next run and records it in the conf.
+# ---- Secretive: the app that holds the Touch ID keys (macOS) -------------------------
+# The two Touch ID keys (vault admin, login) live in the Mac's Secure Enclave and are made
+# in the Secretive app; it has no command line, so making a key is a few clicks only the
+# operator can do. This step installs and opens the app, says exactly what to click, and
+# waits — the two steps after it then pick the keys up. It needs a terminal, and does
+# nothing once both keys are recorded.
+setup_step_secretive() {
+  [ "$(uname -s)" = Darwin ] || return 0
+  [ "$(setup_conf_val "$SETUP_CONF" OS)" = windows ] && return 0
+  [ "$(setup_conf_val "$SETUP_CONF" CREDENTIAL_FREE)" = 1 ] && return 0
+  [ -z "$(setup_conf_val "$SETUP_CONF" TOUCHID_AGENT_SOCK)" ] || return 0   # another agent is configured
+  local need="" have sock i
+  [ -n "$(setup_conf_val "$SETUP_CONF" VAULT_ADMIN_PUBKEY_FILE)" ] || need="$SETUP_VAULT_KEY_NAME"
+  [ -n "$(setup_conf_val "$SETUP_CONF" LOGIN_PUBKEY_FILE)" ] || need="$need $SETUP_LOGIN_KEY_NAME"
+  [ -n "$need" ] || return 0
+  [ "$SETUP_CHECK" = 0 ] && [ -t 0 ] || return 0
+  sock="$HOME/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh"
+  if [ ! -S "$sock" ]; then
+    if [ ! -d /Applications/Secretive.app ] && [ ! -d "$HOME/Applications/Secretive.app" ]; then
+      command -v brew >/dev/null 2>&1 || { setup_note "Touch ID keys need the Secretive app — install Homebrew, or get Secretive from its releases page, then run setup again"; return 0; }
+      setup_may "install Secretive, the app that holds the Touch ID keys (brew install --cask secretive)" || return 0
+      brew install --cask secretive >&2 || { setup_todo "Secretive did not install — run: brew install --cask secretive"; return 0; }
+      setup_done "installed Secretive"
+    fi
+    open -a Secretive >/dev/null 2>&1 || true
+    for i in 1 2 3 4 5 6 7 8 9 10; do [ -S "$sock" ] && break; sleep 2; done
+    [ -S "$sock" ] || { setup_note "Secretive is open but its key agent is not running yet — follow its first-run prompts, then run setup again"; return 0; }
+  fi
+  have=$(SSH_AUTH_SOCK="$sock" ssh-add -L 2>/dev/null | awk '{ sub(/@.*/, "", $3); print $3 }' || true)
+  for i in $need; do printf '%s\n' "$have" | grep -qx "$i" || need="$need !$i"; done
+  case "$need" in *'!'*) ;; *) return 0 ;; esac
+  open -a Secretive >/dev/null 2>&1 || true
+  {
+    echo "        In the Secretive window, for each name below: click +, type the name exactly,"
+    echo "        turn on 'Require Authentication', and click Create."
+    for i in $need; do case "$i" in '!'*) echo "            ${i#!}" ;; esac; done
+    printf '        Press Enter when done (or Enter now to skip) '
+  } >&2
+  read -r i || true
+}
+
 SETUP_VAULT_KEY_NAME=devbox-admin
 setup_step_vaultkey() {
   [ "$(setup_conf_val "$SETUP_CONF" OS)" = windows ] && return 0
@@ -464,7 +505,7 @@ setup_step_vaultkey() {
   fi
   [ "$(uname -s)" = Darwin ] || return 0
   if [ ! -S "$sock" ]; then
-    setup_note "optional, for a locked vault: install Secretive (brew install --cask secretive), open it, and create a key named '$SETUP_VAULT_KEY_NAME' with 'Require Authentication' — then run setup again"
+    setup_note "optional, for a locked vault: run setup on a terminal — it installs Secretive and walks you through making the Touch ID key '$SETUP_VAULT_KEY_NAME'"
     return 0
   fi
   line=$(SSH_AUTH_SOCK="$sock" ssh-add -L 2>/dev/null | awk -v n="$SETUP_VAULT_KEY_NAME" '$3 == n || index($3, n "@") == 1 { print; exit }') || true
@@ -512,7 +553,7 @@ setup_step_loginkey() {
   fi
   [ "$(uname -s)" = Darwin ] || [ -n "$(setup_conf_val "$SETUP_CONF" TOUCHID_AGENT_SOCK)" ] || return 0
   if [ ! -S "$sock" ]; then
-    setup_note "optional, Touch ID to log in to the box: in Secretive, create a key named '$SETUP_LOGIN_KEY_NAME' with 'Require Authentication' — then run setup again"
+    setup_note "optional, Touch ID to log in to the box: run setup on a terminal — it walks you through making the Touch ID key '$SETUP_LOGIN_KEY_NAME'"
     return 0
   fi
   line=$(SSH_AUTH_SOCK="$sock" ssh-add -L 2>/dev/null | awk -v n="$SETUP_LOGIN_KEY_NAME" '$3 == n || index($3, n "@") == 1 { print; exit }') || true
@@ -616,6 +657,7 @@ cmd_setup() {
     setup_step_agent
     setup_step_secrets
     setup_step_admin
+    setup_step_secretive
     setup_step_vaultkey
     setup_step_loginkey
     setup_step_box

@@ -315,9 +315,11 @@ writes the files itself. The final lock-out removes the getter with the linked f
 it is a Secure Enclave key held by [Secretive](https://github.com/maxgoedjen/secretive),
 which asks for Touch ID on each use and cannot be copied.
 
-1. `brew install --cask secretive`, open it, and create a key named `devbox-admin` with
-   **Require Authentication**. Skip Secretive's own ssh setup instructions.
-2. `devbox setup` finds the key by its name and records it in the conf
+1. `devbox setup`, on a terminal. It installs and opens Secretive and tells you what to
+   click to make a key named `devbox-admin` with **Require Authentication** (Secretive
+   has no command line, so that part is yours). Skip Secretive's own ssh setup
+   instructions.
+2. Setup then finds the key by its name and records it in the conf
    (`VAULT_ADMIN_PUBKEY_FILE`).
 3. `devbox configure --admin` installs the root-owned files on the box. This is safe to run
    at any time: it starts nothing and moves nothing.
@@ -616,8 +618,10 @@ with "run: devbox secrets open" while it is closed.
 Optional. The CLI logs in as the login user with a key held by the Mac's Secure Enclave,
 so each login needs your finger and the key cannot be copied off the laptop.
 
-1. In Secretive, create a key named **`devbox-login`** with "Require Authentication".
-2. `devbox setup`. It adds the key to the box over today's login, logs in once with the
+1. `devbox setup`, on a terminal. It installs and opens the Secretive app and tells you
+   what to click to make a key named **`devbox-login`** (Secretive has no command line,
+   so making the key is the one part only you can do).
+2. Setup then adds the key to the box over today's login, logs in once with the
    new key alone to prove it, and only then writes `LOGIN_PUBKEY_FILE` to the profile.
 
 **One touch covers a burst of commands.** The first command opens one login and the
