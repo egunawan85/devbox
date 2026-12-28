@@ -11,6 +11,7 @@
 #   devbox [-p PROFILE] admin ssh         connect as the admin user (hardware security key: touch it)
 #   devbox [-p PROFILE] admin check [--console-ok]  prove each admin key logs in and reaches root; record it on the box
 #   devbox [-p PROFILE] up                ALL-IN-ONE: provision + configure + vault + load + toolchain
+#   devbox [-p PROFILE] admin login-lock [--undo]  only the Touch ID key logs in as the login user: its key list becomes a root-owned file
 #   devbox [-p PROFILE] admin lockout [--check | --undo]  the final step: take away the login user's sudo, docker and linked secret files (refuses until its conditions hold)
 #   devbox [-p PROFILE] configure [--host H] [--admin]  (re)install config on an existing box, as the login user; --admin adds the root-owned part
 #   devbox [-p PROFILE] admin configure   the root-owned part alone: system packages, the admin user, root-owned helpers
@@ -25,6 +26,7 @@
 #   devbox [-p PROFILE] vault load <proj> push the project's local .env (under ~/.config/devbox/<profile>/secrets/) into the vault; a group prefix (e.g. qrypto-omni) pushes every qrypto-omni.* project
 #   devbox [-p PROFILE] vault refresh [proj]  load <proj> (exact or group prefix; all if omitted) + re-materialize live
 #   devbox [-p PROFILE] vault status      initialized / sealed?
+#   devbox [-p PROFILE] vault seal        close a locked vault now (it also seals itself AUTOSEAL_TTL after each unseal)
 #   devbox [-p PROFILE] vault migrate [--undo]  move the vault to its own locked user (backup first, every entry checked); --undo goes back
 #   devbox [-p PROFILE] vault allow <entry> [key...] [time]  let the box's commands use an entry (or keys) for 15m by default, 8h at most; Touch ID
 #   devbox [-p PROFILE] vault revoke [entry] | allowed | log [lines]  close what is allowed; show it; show the action log
@@ -57,5 +59,6 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd)
 . "$SCRIPT_DIR/lib/vaulthelper.sh" # devbox-vault on the box; vault allow/revoke/allowed/log
 . "$SCRIPT_DIR/lib/secretspush.sh" # secrets-push on the box; devbox push
 . "$SCRIPT_DIR/lib/lockout.sh"   # admin lockout: the final step, started by the operator
+. "$SCRIPT_DIR/lib/loginlock.sh" # admin login-lock: only the Touch ID key logs in as the login user
 
 main "$@"

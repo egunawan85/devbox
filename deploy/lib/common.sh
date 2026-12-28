@@ -586,9 +586,9 @@ cmd_admin() {
     configure)
       [ "$CREDENTIAL_FREE" != 1 ] && declare -F os_admin_configure >/dev/null \
         || die "profile '$DEVBOX_PROFILE' ($OS$([ "$CREDENTIAL_FREE" = 1 ] && echo ", credential-free")) has no root-owned part to configure" ;;
-    ssh|check|lockout)
+    ssh|check|lockout|login-lock)
       admin_enabled || die "profile '$DEVBOX_PROFILE' has no admin user — run '$(basename "$0") setup' (it needs OS=linux, not credential-free, and ADMIN_PUBKEY_FILES)" ;;
-    *) die "usage: $(basename "$0") admin configure | ssh | check [--console-ok] | lockout [--check | --undo]" ;;
+    *) die "usage: $(basename "$0") admin configure | ssh | check [--console-ok] | login-lock [--undo] | lockout [--check | --undo]" ;;
   esac
   local ip; ip=$(prov_ip 2>/dev/null || true)
   [ -n "$ip" ] || { prov_ready; ip=$(prov_ip); }
@@ -598,6 +598,7 @@ cmd_admin() {
     configure) os_admin_configure "$ip"; log "done — prove the admin's keys with: $(basename "$0") admin check" ;;
     ssh) admin_ssh "$ip" "$@" ;;
     lockout) lockout_cmd "$ip" "$@" ;;
+    login-lock) loginlock_cmd "$ip" "$@" ;;
     check)
       local f fp tag bad=0 n=0 answer=""
       if [ "${1:-}" = --console-ok ]; then
@@ -1061,7 +1062,7 @@ cmd_vault() {
   [ "$CREDENTIAL_FREE" = 1 ] && die "profile '$DEVBOX_PROFILE' is credential-free — it has no vault, by design"
   local action=${1:-}; shift || true
   case "$action" in
-    status|allow|revoke|allowed|log) ;;
+    status|allow|revoke|allowed|log|seal) ;;
     *) secrets_need_open ;;   # everything else reads the keys file or the secret files
   esac
   case "$action" in
@@ -1072,11 +1073,12 @@ cmd_vault() {
     refresh) vault_refresh "$@" ;;
     status)  vault_status ;;
     migrate) vault_migrate "$@" ;;
+    seal)    local sh; sh=$(vaulthelper_host) || exit 1; vault_seal_locked "$sh" ;;
     allow)   vault_allow "$@" ;;
     revoke)  vault_revoke "$@" ;;
     allowed) vault_allowed ;;
     log)     vault_log "$@" ;;
-    *) die "usage: $(basename "$0") vault up | init | unseal | load <project> | refresh [project] | status | migrate [--undo] | allow <entry> [key...] [time] | revoke [entry] | allowed | log [lines]" ;;
+    *) die "usage: $(basename "$0") vault up | init | unseal | load <project> | refresh [project] | status | seal | migrate [--undo] | allow <entry> [key...] [time] | revoke [entry] | allowed | log [lines]" ;;
   esac
 }
 
@@ -1099,7 +1101,7 @@ cmd_toolchain() {
   log "toolchain install complete"
 }
 
-usage() { sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; }
 
 main() {
   # Global flags before the subcommand: -p/--profile selects the target (default 'linux').

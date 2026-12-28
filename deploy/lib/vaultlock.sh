@@ -63,7 +63,7 @@ vaultlock_box_script() {
   allow=$(vaultlock_allow_list) || die "invalid $SECRETS_MAP (see above)"
   # Names are validated by load_conf / validate_secrets_map and the key by vaultop_key_line,
   # so none of these can end a heredoc or break out of the quotes.
-  printf "LOGIN='%s'\nOP='%s'\n" "$DEVBOX_USER" "$VAULTOP_USER"
+  printf "LOGIN='%s'\nOP='%s'\nTTL='%s'\n" "$DEVBOX_USER" "$VAULTOP_USER" "${AUTOSEAL_TTL:-}"
   printf "OPKEY=\$(cat <<'DEVBOX_VAULTOP_KEY'\n%s\nDEVBOX_VAULTOP_KEY\n)\n" "$key"
   printf "ALLOW=\$(cat <<'DEVBOX_ALLOW'\n%s\nDEVBOX_ALLOW\n)\n" "$allow"
   cat <<'EOF'
@@ -172,7 +172,34 @@ RandomizedDelaySec=15min
 [Install]
 WantedBy=timers.target
 UNIT
+# Sealing = restarting OpenBao: it always comes up sealed, and it takes no vault token.
+# The laptop's vault key may do that (`devbox vault seal`), and with AUTOSEAL_TTL set a
+# timer does it that long after each unseal.
+put /etc/systemd/system/devbox-openbao-seal.service 0644 <<'UNIT' && changed=1
+[Unit]
+Description=devbox OpenBao: seal (restart; it comes up sealed)
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl restart devbox-openbao.service
+UNIT
+if [ -n "$TTL" ]; then
+  put /etc/systemd/system/devbox-openbao-seal.timer 0644 <<UNIT && changed=1
+[Unit]
+Description=devbox OpenBao: seal $TTL after the last unseal
+[Timer]
+OnActiveSec=$TTL
+AccuracySec=1s
+UNIT
+elif [ -e /etc/systemd/system/devbox-openbao-seal.timer ]; then
+  systemctl stop devbox-openbao-seal.timer 2>/dev/null || true
+  rm -f /etc/systemd/system/devbox-openbao-seal.timer; changed=1
+fi
 [ "$changed" = 0 ] || { systemctl daemon-reload; echo "vault: installed OpenBao's config and units"; }
+t=$(mktemp)
+printf '%s ALL=(root) NOPASSWD: /usr/bin/systemctl start devbox-openbao-seal.service, /usr/bin/systemctl restart devbox-openbao-seal.timer\n' "$OP" > "$t"
+visudo -cf "$t" >/dev/null || { rm -f "$t"; echo "vault: the seal rule failed visudo's check" >&2; exit 1; }
+if put /etc/sudoers.d/94-devbox-vault-seal 0440 < "$t"; then echo "vault: installed the seal rule"; fi
+rm -f "$t"
 if [ "$was_up" = 1 ]; then
   systemctl start devbox-openbao.service
   echo "vault: OpenBao was restarted for the rename and is SEALED -- run: devbox vault unseal"
@@ -204,6 +231,17 @@ case "$cmd" in
     unset key
     state
     if app_ok; then echo "app token: valid"; else echo "app token: missing or dead"; fi
+    # With an auto-seal time set, (re)start its countdown from now.
+    if [ -f /etc/systemd/system/devbox-openbao-seal.timer ]; then
+      if sudo -n /usr/bin/systemctl restart devbox-openbao-seal.timer; then
+        echo "auto-seal: in $(sed -n 's/^OnActiveSec=//p' /etc/systemd/system/devbox-openbao-seal.timer)"
+      else echo "auto-seal: could not start the timer" >&2; fi
+    fi
+    ;;
+  seal)
+    sudo -n /usr/bin/systemctl start devbox-openbao-seal.service || { echo "seal: could not restart OpenBao" >&2; exit 1; }
+    for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S "$SOCK" ] && api http://bao/v1/sys/seal-status >/dev/null 2>&1 && break; sleep 1; done
+    state
     ;;
   mint)   # stdin: a root token, used once here and never stored
     if app_ok; then cat >/dev/null; echo "app token: valid -- renewed"; exit 0; fi
@@ -229,7 +267,7 @@ case "$cmd" in
   allow)   exec /usr/local/sbin/devbox-vault op-allow "$@" ;;
   revoke)  exec /usr/local/sbin/devbox-vault op-revoke "$@" ;;
   allowed) exec /usr/local/sbin/devbox-vault op-status ;;
-  *) echo "devbox-vault-admin: status | unseal | mint | renew | load <mount> <project> | allow <entry> <seconds> [key...] | revoke [entry] | allowed" >&2; exit 2 ;;
+  *) echo "devbox-vault-admin: status | unseal | seal | mint | renew | load <mount> <project> | allow <entry> <seconds> [key...] | revoke [entry] | allowed" >&2; exit 2 ;;
 esac
 HELPER
 
@@ -249,7 +287,19 @@ if [ "$arg" = --unsealed ]; then
   curl -fsS --max-time 3 --unix-socket "$SOCK" http://bao/v1/sys/seal-status 2>/dev/null | jq -e '.sealed==false' >/dev/null
   exit
 fi
-case "$arg" in ''|-*|*[!a-zA-Z0-9._-]*) echo "usage: devbox-secrets-get <project> | --unsealed" >&2; exit 2 ;; esac
+if [ "$arg" = --all ]; then
+  # Every listed project in one call, one line each: {"project":..., "json": <what a
+  # single call prints>}. The token goes to curl on stdin, never on a command line.
+  [ -s "$TOK" ] || { echo "devbox-secrets-get: no app token -- run: devbox vault unseal" >&2; exit 1; }
+  tok=$(cat "$TOK")
+  while IFS= read -r p; do
+    case "$p" in ''|-*|*[!a-zA-Z0-9._-]*) continue ;; esac
+    j=$(printf 'header = "X-Vault-Token: %s"\n' "$tok" | curl -fsS --max-time 10 --unix-socket "$SOCK" -K - "http://bao/v1/secret/data/$p" 2>/dev/null) || continue
+    printf '%s' "$j" | jq -c --arg p "$p" '{project: $p, json: .}'
+  done < "$ALLOW"
+  exit 0
+fi
+case "$arg" in ''|-*|*[!a-zA-Z0-9._-]*) echo "usage: devbox-secrets-get <project> | --all | --unsealed" >&2; exit 2 ;; esac
 grep -qxF -- "$arg" "$ALLOW" 2>/dev/null || { echo "devbox-secrets-get: '$arg' is not in the box's list (secrets.map) -- run: devbox configure --admin" >&2; exit 3; }
 [ -s "$TOK" ] || { echo "devbox-secrets-get: no app token -- run: devbox vault unseal" >&2; exit 1; }
 BAO_ADDR="unix://$SOCK" BAO_TOKEN="$(cat "$TOK")" exec bao kv get -mount=secret -format=json "$arg"
@@ -316,6 +366,7 @@ check "OpenBao data and audit folders closed to others" '[ "$(stat -c %U:%a /var
 check "token folder closed to others"       '[ "$(stat -c %U:%a /var/lib/devbox-vaultop)" = "$OP:700" ]'
 check "helper scripts root-owned"           'owned_by_root /usr/local/sbin/devbox-vault-admin && owned_by_root /usr/local/sbin/devbox-secrets-get'
 check "sudo rule valid and root-owned"      '[ -f /etc/devbox/locked-out ] || { visudo -cf /etc/sudoers.d/91-devbox-secrets-get && owned_by_root /etc/sudoers.d/91-devbox-secrets-get; }'
+check "seal rule valid and root-owned"      'visudo -cf /etc/sudoers.d/94-devbox-vault-seal && owned_by_root /etc/sudoers.d/94-devbox-vault-seal'
 check "sshd config valid"                   'sshd -t'
 check "sshd forces the one command for $OP" 'sshd -T -C "user=$OP,host=localhost,addr=127.0.0.1" | grep -qx "forcecommand /usr/local/sbin/devbox-vault-admin"'
 [ "$bad" -eq 0 ] || { echo "vault: $bad check(s) FAILED" >&2; exit 1; }
@@ -413,8 +464,21 @@ vault_unseal_locked() {
         || die "could not mint the box's vault token (see above)"
       ;;
   esac
-  [ -z "${AUTOSEAL_TTL:-}" ] || warn "AUTOSEAL_TTL is not applied on a locked vault yet — it stays unsealed until the box restarts"
+  case "$out" in
+    *"auto-seal: in "*) log "auto-seal armed — the vault seals itself $(printf '%s\n' "$out" | sed -n 's/^auto-seal: in //p') from now" ;;
+    *) [ -z "${AUTOSEAL_TTL:-}" ] || warn "AUTOSEAL_TTL is set but the box has no seal timer — run: $(basename "$0") configure --admin" ;;
+  esac
   session_rematerialize "$host"
+}
+
+# devbox vault seal — close the vault now. It stays closed until the next unseal; linked
+# files already made stay until logout, and commands already running keep their values.
+vault_seal_locked() {
+  local host=$1 out
+  vault_admin_begin "$host"
+  out=$(vault_admin "$host" seal </dev/null) || die "seal failed on $host (see above)"
+  printf '%s\n' "$out" | grep -q '"sealed":true' || die "the vault did not report sealed: $out"
+  log "vault sealed."
 }
 
 # Re-materialize the login user's linked files for a live session (no-op without one).

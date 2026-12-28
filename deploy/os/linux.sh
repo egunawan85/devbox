@@ -108,10 +108,16 @@ case "${1:-}" in
       # Locked vault: this user holds no token. A root-owned getter (one sudo rule)
       # hands over the projects the laptop's secrets.map lists; the files are still
       # written here, with this user's own rights.
-      get() { sudo -n /usr/local/sbin/devbox-secrets-get "$1" 2>/dev/null </dev/null; }
       if ! sudo -n /usr/local/sbin/devbox-secrets-get --unsealed 2>/dev/null; then
         echo "devbox-secrets: vault sealed/down — unseal from your laptop, then: systemctl --user restart devbox-secrets" >&2
         exit 0
+      fi
+      # One call for everything (fast); a getter that predates --all is asked per project.
+      ALLF=$(mktemp "/dev/shm/devbox-secrets-all.XXXXXX"); chmod 600 "$ALLF"; trap 'rm -f "$ALLF"' EXIT
+      if sudo -n /usr/local/sbin/devbox-secrets-get --all > "$ALLF" 2>/dev/null </dev/null && [ -s "$ALLF" ]; then
+        get() { jq -c --arg p "$1" 'select(.project == $p) | .json' "$ALLF" 2>/dev/null </dev/null | head -n 1 | grep . ; }
+      else
+        get() { sudo -n /usr/local/sbin/devbox-secrets-get "$1" 2>/dev/null </dev/null; }
       fi
     else
       [ -f "$ENVF" ] || exit 0

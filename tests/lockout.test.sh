@@ -67,6 +67,30 @@ check "old vault copies are moved, not deleted" 'has "$s" "mv \"\$HOMEDIR/\$f\" 
 s=$(render admin_root_body)
 check "configure --admin removes links from root'\''s PATH into the login user'\''s home" 'has "$s" "it pointed into"'
 
+echo "login-lock: only the Touch ID key logs in as the login user"
+echo "sk-ecdsa-sha2-nistp256@openssh.com AAAAfaketouchblob0001 devbox-touch-login" > "$H/.ssh/devbox_touch_login.pub"
+conf <<EOT
+ADMIN_PUBKEY_FILES="$H/.ssh/id_admin.pub"
+VAULT_ADMIN_PUBKEY_FILE="$H/.ssh/devbox_vault_admin.pub"
+LOGIN_PUBKEY_FILE="$H/.ssh/devbox_touch_login.pub"
+EOT
+render2() {
+  HOME="$H" DEVBOX_CONF="$CONF" DEVBOX_PROFILE=example SCRIPT_DIR="$ROOT/deploy" bash -c '
+    set -euo pipefail
+    for l in common setup secretsdir vaultlock vaulthelper secretspush lockout loginlock; do . "$SCRIPT_DIR/lib/$l.sh"; done
+    DEVBOX_PROFILE=example; CONF=$DEVBOX_CONF; load_conf; "$@"' _ "$@" 2>&1
+}
+for m in lock undo; do
+  s=$(render2 loginlock_script "$m"); rc=$?
+  check "$m: builds and is valid bash" '[ $rc -eq 0 ] && printf "%s\n" "$s" | bash -n' "$s"
+done
+s=$(render2 loginlock_script lock)
+check "the key file holds the Touch ID key and nothing else" 'has "$s" "sk-ecdsa-sha2-nistp256@openssh.com AAAAfaketouchblob0001 devbox-touch-login" && ! has "$s" "AAAAfakeloginblob0001"'
+check "sshd is told to read only the root-owned file" 'has "$s" "AuthorizedKeysFile /etc/ssh/authorized_keys.d/%u"'
+check "the admin user'\''s settings must come out unchanged" 'has "$s" "would change \$ADMIN'\''s login settings"'
+s=$(render2 loginlock_cmd 192.0.2.1 </dev/null); check "it will not run without a terminal to confirm on" 'has "$s" "must be run on a terminal"' "$s"
+s=$(render2 loginlock_cmd 192.0.2.1 --bogus); check "an unknown argument is refused" 'has "$s" "usage:"' "$s"
+
 echo "the command"
 s=$(render lockout_cmd 192.0.2.1 --bogus); check "an unknown argument is refused" 'has "$s" "usage:"' "$s"
 s=$(render lockout_cmd 192.0.2.1 </dev/null); check "it will not run without a terminal to confirm on" 'has "$s" "must be run on a terminal"' "$s"

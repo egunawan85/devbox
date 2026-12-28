@@ -139,6 +139,13 @@ Each requirement is observable — you can check whether a given box satisfies i
   credential — a service principal whose custom role allows get, list and set of
   secrets only, with an expiry date both sides warn about 30 days ahead. No allowance
   is needed. Runs and sets are logged.
+- **A14** _Optional, with A10._ **Login lock.** `devbox admin login-lock` moves the login
+  user's accepted keys to a root-owned file holding the Touch ID key alone and points
+  sshd at it, so older keys stop working and a session cannot add one. It proves a fresh
+  login afterwards and reverts on failure; `--undo` reverts later.
+- **A15** _With A8._ **Sealing a locked vault.** `devbox vault seal` restarts OpenBao (it
+  comes up sealed); with `AUTOSEAL_TTL` a root-owned timer does so that long after each
+  unseal. The vault admin login may do exactly those two things through sudo.
 - **A13** _Operator-started._ **Final lock-out.** `devbox admin lockout`, run as the
   admin user, removes the login user's root-equivalent groups and its unrestricted sudo
   rule (keeping the rules for `devbox-vault` and `secrets-push`), removes the linked

@@ -347,6 +347,21 @@ devbox vault migrate --undo     # stop the new OpenBao, start the old one; the m
 Not yet supported on a locked vault: `AUTOSEAL_TTL` (it stays unsealed until the box
 restarts) and `vault init` (a new box is initialized the old way, then migrated).
 
+### Sealing
+
+A locked vault is sealed by restarting OpenBao, which always comes up sealed.
+
+```sh
+devbox vault seal      # close it now (the vault admin key: a touch)
+devbox vault unseal    # open it again
+```
+
+With `AUTOSEAL_TTL` set in the conf (for example `5min` or `8h`), a root-owned timer
+seals it that long after each unseal. While sealed, `devbox-vault` and `secrets-push`
+answer "the vault is sealed"; linked files already made stay until logout, and a command
+already running under `devbox-vault run` keeps the values it was given. Pick a time that
+covers a working session: an allowance cannot outlive the seal.
+
 ### Old copies — what is left behind, and when it can go
 
 Nothing is deleted by the move. Remove these yourself, once you are satisfied:
@@ -646,6 +661,26 @@ What this does and does not do:
   back in.
 - Your own `ssh`, `scp` or editor connections do not go through this; only the `devbox`
   CLI does.
+
+### Making it a lock: `devbox admin login-lock`
+
+```sh
+devbox admin login-lock          # only the Touch ID key logs in as the login user
+devbox admin login-lock --undo   # back to the login user's own authorized_keys file
+```
+
+It moves the login user's list of accepted keys to a root-owned file that holds the
+Touch ID key alone, and tells sshd to read only that. The older keys stop logging in as
+the login user, and nothing running as that user can add a key. It shows which keys are
+accepted today and asks you to type the box's name first.
+
+After the change it makes a fresh login with the Touch ID key. If that fails, it takes
+the change back at once over the connection that is still open. The admin user and the
+provider's console stay as ways in.
+
+Your own `ssh`, `scp` or editor connections that use an older key stop working; use
+`devbox ssh`. A new laptop's key has to be installed as the admin: run the command again
+from the new laptop.
 
 ## Machine identity — box-to-box SSH (unattended runs)
 

@@ -58,6 +58,9 @@ VAULT_ADMIN_PUBKEY_FILE="$H/.ssh/devbox_vault_admin.pub"
 EOF
 printf 'example-web /home/example/web/.env\nexample-api.prd /home/example/api/.env\n' > "$H/.config/devbox/example/secrets.map"
 s=$(render vaultlock_box_script); rc=$?
+case "$s" in *"systemctl start devbox-openbao-seal.service, /usr/bin/systemctl restart devbox-openbao-seal.timer"*) ok "the vault key may seal, and nothing more, through sudo" ;; *) bad "the vault key may seal, and nothing more, through sudo" ;; esac
+case "$s" in *"TTL=''"*) ok "no seal time is passed when AUTOSEAL_TTL is unset" ;; *) bad "no seal time is passed when AUTOSEAL_TTL is unset" ;; esac
+case "$s" in *'if [ "$arg" = --all ]'*) ok "the getter can hand over every listed project in one call" ;; *) bad "the getter can hand over every listed project in one call" ;; esac
 check "the script is built"                        '[ $rc -eq 0 ] && [ -n "$s" ]' "$s"
 check "it is valid bash"                           'printf "%s\n" "$s" | bash -n'
 check "the helpers inside it are valid bash"       'for m in HELPER GETTER; do printf "%s\n" "$s" | sed -n "/<<.$m. /,/^$m\$/p" | sed "1d;\$d" | bash -n || exit 1; done'
