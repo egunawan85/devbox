@@ -98,6 +98,18 @@ Each requirement is observable — you can check whether a given box satisfies i
   It is the precondition for later removing `eddyg`'s root-equivalence (sudo, docker
   group); **until that is done it is not a barrier**, because `eddyg` can still become
   root.
+- **A8** _Optional, Linux workspace boxes._ **Locked vault.** `devbox vault migrate` moves
+  OpenBao to a system user of its own (`devbox-bao`): data and audit log in root-level
+  folders, a unix socket in place of the TCP port, the token outside the login user's
+  home. The operator machine's vault commands log in as `devbox-vaultop` with a
+  non-forwarded key (Touch ID on a Mac) and sshd forces one root-owned script. The move
+  backs up first, copies the data, checks every entry and linked file by fingerprint, and
+  has `--undo`. Linked files keep working through a root-owned getter limited to the
+  projects in `secrets.map`. Not a barrier while the login user has sudo or docker.
+- **A9** _Optional, macOS operator machines._ **Protected secrets folder.**
+  `devbox secrets init|open|close|status` keeps `~/.config/devbox` in an AES-256 disk
+  image opened at the same path. Commands that read it refuse to run while it is closed.
+  Nothing is deleted: the plain folder is kept beside it until the operator removes it.
 
 ## C — Claude configuration
 

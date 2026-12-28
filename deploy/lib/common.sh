@@ -79,6 +79,12 @@ load_conf() {
     || die "ADMIN_USER must be a user of its own — not '$DEVBOX_USER' (the login user) and not root"
   # Vault defaults (used by `up` and `vault …`).
   : "${VAULT_MOUNT:=secret}"
+  # The locked vault (spec A8, lib/vaultlock.sh). VAULT_ADMIN_PUBKEY_FILE is the public
+  # half of the key the laptop's vault commands use once `vault migrate` has moved OpenBao
+  # out of the login user's reach; on a Mac it is a Secure Enclave key served by the
+  # Touch ID agent at TOUCHID_AGENT_SOCK (Secretive). Empty = this profile does not use it.
+  : "${VAULT_ADMIN_PUBKEY_FILE:=}"
+  : "${TOUCHID_AGENT_SOCK:=$HOME/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh}"
   # All sensitive per-deployment state lives OUTSIDE the repo, in a per-PROFILE home under
   # ~/.config/devbox/<profile>/. Rationale: (1) plaintext secrets + unseal keys are never in the
   # repo tree, so no gitignore gap can leak them; (2) each box gets its own files, so two boxes
@@ -274,6 +280,7 @@ EOF
 # every .env under $SECRETS_DIR. Idempotent: re-running an existing box re-converges.
 cmd_up() {
   load_conf
+  secrets_need_open
   preflight_identity   # fail loud + early on missing key material, before any provider call
   prov_ready
   local ip
@@ -306,6 +313,7 @@ cmd_up() {
 
 cmd_configure() {
   load_conf
+  secrets_need_open   # configure reads secrets.map; a closed folder would look like "no map"
   local host="" with_admin=0
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -449,6 +457,7 @@ box_root() {
 cmd_admin() {
   load_conf
   local sub=${1:-}; shift || true
+  [ "$sub" != configure ] || secrets_need_open   # the root part includes the names in secrets.map
   case "$sub" in
     configure)
       [ "$CREDENTIAL_FREE" != 1 ] && declare -F os_admin_configure >/dev/null \
@@ -640,6 +649,10 @@ ensure_app_token() {
 vault_bringup() {
   local host; host=$(vault_host)
   log "bringing up the vault on $host"
+  if vault_box_locked "$host"; then
+    if vault_unsealed_locked "$host"; then log "vault already unsealed (locked vault)."; else vault_unseal_locked "$host"; fi
+    return
+  fi
   local status err inited sealed
   status=$(os_vault_start "$host")
   err=$(printf '%s' "$status" | jq -r '.error // empty' 2>/dev/null || true)
@@ -737,6 +750,7 @@ vault_init() {
   command -v jq >/dev/null 2>&1 || die "jq not found on this machine"
   local host; host=$(vault_host)
   ssh_box "$host" 'exit 0'   # pin host key; 'exit 0' is a no-op in both bash and PowerShell
+  if vault_box_locked "$host"; then die "this box's vault is locked and already initialized — use: $(basename "$0") vault unseal"; fi
   log "initializing + unsealing vault on $host (1 key share, single unseal key)"
   local out
   out=$(ssh_box "$host" 'bash -s' <<'EOF'
@@ -782,6 +796,7 @@ vault_unseal() {
   command -v jq >/dev/null 2>&1 || die "jq not found on this machine"
   local host; host=$(vault_host)
   ssh_box "$host" 'exit 0'   # pin host key; 'exit 0' is a no-op in both bash and PowerShell
+  if vault_box_locked "$host"; then vault_unseal_locked "$host"; return; fi
   # The server must be up to accept an unseal. With the systemd unit it auto-starts
   # (sealed) on boot; if it's somehow down, point at `vault up` instead of a raw curl error.
   ssh_box "$host" 'curl -fsS --max-time 5 http://127.0.0.1:8200/v1/sys/seal-status >/dev/null 2>&1' \
@@ -852,6 +867,14 @@ vault_load() {
   esac
   [ "$OS" = windows ] && { printf '%s' "$json" | win_vault_load "$proj" "$VAULT_MOUNT" "$host"; return; }   # PowerShell-native (os/windows.sh)
   ssh_box "$host" 'exit 0'   # pin host key; 'exit 0' is a no-op in both bash and PowerShell
+  if vault_box_locked "$host"; then
+    # Locked vault: the values go in through the vault admin key, not the login user.
+    vault_unsealed_locked "$host" || die "vault is sealed — run: $(basename "$0") vault unseal"
+    log "loading $f -> vault $VAULT_MOUNT/$proj on $host (locked vault)"
+    vault_admin_begin "$host"
+    printf '%s' "$json" | vault_admin "$host" load "$VAULT_MOUNT" "$proj" >/dev/null || die "load of $proj failed (see above)"
+    return
+  fi
   # Friendly pre-check: a sealed vault would otherwise give a raw 503 (L1).
   local sealed
   sealed=$(ssh_box "$host" 'curl -fsS http://127.0.0.1:8200/v1/sys/seal-status 2>/dev/null' 2>/dev/null \
@@ -902,6 +925,7 @@ vault_status() {
   [ "$OS" = windows ] && { win_vault_status; return; }   # PowerShell-native path (os/windows.sh)
   local host; host=$(vault_host)
   ssh_box "$host" 'exit 0'   # pin host key; 'exit 0' is a no-op in both bash and PowerShell
+  if vault_box_locked "$host"; then vault_status_locked "$host"; return; fi
   ssh_box "$host" 'export BAO_ADDR="http://127.0.0.1:8200"
     s=$(curl -fsS "$BAO_ADDR/v1/sys/seal-status" 2>/dev/null) || { echo "OpenBao: not running — run: devbox vault up"; exit 0; }
     echo "OpenBao: running (localhost-only); initialized=$(printf "%s" "$s" | jq -r .initialized) sealed=$(printf "%s" "$s" | jq -r .sealed)"'
@@ -911,6 +935,7 @@ cmd_vault() {
   load_conf   # sets VAULT_MOUNT / SECRETS_DIR / VAULT_KEYS_FILE defaults
   [ "$CREDENTIAL_FREE" = 1 ] && die "profile '$DEVBOX_PROFILE' is credential-free — it has no vault, by design"
   local action=${1:-}; shift || true
+  [ "$action" = status ] || secrets_need_open   # everything else reads the keys file or the secret files
   case "$action" in
     up)      vault_up ;;
     init)    vault_init ;;
@@ -918,7 +943,8 @@ cmd_vault() {
     load)    vault_load "$@" ;;
     refresh) vault_refresh "$@" ;;
     status)  vault_status ;;
-    *) die "usage: $(basename "$0") vault up | init | unseal | load <project> | refresh [project] | status" ;;
+    migrate) vault_migrate "$@" ;;
+    *) die "usage: $(basename "$0") vault up | init | unseal | load <project> | refresh [project] | status | migrate [--undo]" ;;
   esac
 }
 
@@ -941,7 +967,7 @@ cmd_toolchain() {
   log "toolchain install complete"
 }
 
-usage() { sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; }
 
 main() {
   # Global flags before the subcommand: -p/--profile selects the target (default 'linux').
@@ -957,6 +983,7 @@ main() {
   local sub=${1:-help}; shift || true
   case "$sub" in
     setup)     cmd_setup "$@" ;;
+    secrets)   cmd_secrets "$@" ;;
     admin)     cmd_admin "$@" ;;
     up)        cmd_up "$@" ;;
     configure) cmd_configure "$@" ;;

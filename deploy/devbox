@@ -24,6 +24,8 @@
 #   devbox [-p PROFILE] vault load <proj> push the project's local .env (under ~/.config/devbox/<profile>/secrets/) into the vault; a group prefix (e.g. qrypto-omni) pushes every qrypto-omni.* project
 #   devbox [-p PROFILE] vault refresh [proj]  load <proj> (exact or group prefix; all if omitted) + re-materialize live
 #   devbox [-p PROFILE] vault status      initialized / sealed?
+#   devbox [-p PROFILE] vault migrate [--undo]  move the vault to its own locked user (backup first, every entry checked); --undo goes back
+#   devbox secrets init | open | close | status   the password-protected folder that holds the master copies (macOS)
 #   devbox [-p PROFILE] down [--yes]      destroy the box + firewall
 #
 # Config: deploy/devbox.conf (default 'linux' profile) or deploy/targets/<profile>.conf.
@@ -45,5 +47,7 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd)
 # and OS-specific code lives under providers/ and os/, sourced by main() per profile.
 . "$SCRIPT_DIR/lib/common.sh"
 . "$SCRIPT_DIR/lib/setup.sh"     # `devbox setup` — one-time setup of the operator machine
+. "$SCRIPT_DIR/lib/secretsdir.sh" # `devbox secrets` — the password-protected folder for the master copies
+. "$SCRIPT_DIR/lib/vaultlock.sh" # the locked vault: OpenBao out of the login user's reach
 
 main "$@"

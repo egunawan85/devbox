@@ -32,6 +32,12 @@ SSH_PUBKEY_FILES="$HOME/.ssh/id_ed25519.pub"
 # enrolling them again.
 #ADMIN_KEY_PIN=0
 
+# --- Locked vault (optional; see "The locked vault" in deploy/README.md) ---
+# The public half of the key the laptop's vault commands use once `devbox vault migrate`
+# has moved OpenBao out of the login user's reach. `devbox setup` records it when it finds
+# a Secretive (Touch ID) key named devbox-admin.
+#VAULT_ADMIN_PUBKEY_FILE="$HOME/.ssh/devbox_vault_admin.pub"
+
 # --- Config source (cloned on the box during `configure`, via your forwarded key) ---
 REPO_URL=git@github.com:egunawan85/devbox.git
 REPO_BRANCH=main

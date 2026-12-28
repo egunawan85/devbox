@@ -283,6 +283,110 @@ To undo: `sudo rm /etc/ssh/sshd_config.d/99-devbox-admin.conf /etc/sudoers.d/90-
 /etc/ssh/authorized_keys.d/ghost && sudo systemctl reload ssh && sudo userdel -r ghost`,
 and remove the two `ADMIN_` lines from the config.
 
+## The locked vault — OpenBao out of the login user's reach
+
+By default OpenBao runs as the login user, with its data and a read/write token in that
+user's home. Anything running as that user, an AI session included, has every secret.
+`devbox vault migrate` moves it out of reach.
+
+> **Not a barrier yet.** While the login user has passwordless sudo or is in the docker
+> group, it can become root and reach everything below. This step puts the pieces where
+> they belong; the final lock-out, which the operator starts, is what makes them hold.
+
+What changes on the box:
+
+| | Before | After |
+|---|---|---|
+| OpenBao runs as | the login user | `devbox-bao` (no login, no sudo) |
+| Data | `~/.config/devbox/openbao-data` | `/var/lib/devbox-bao/data` (0700) |
+| How it is reached | TCP port 8200 on localhost | a unix socket in `/run/devbox-bao`, closed to the login user |
+| Token | in the login user's home | `/var/lib/devbox-vaultop/app-token` (0600), renewed daily by a timer |
+| Audit log | none | `/var/log/devbox-bao/audit.log` (0600, hashed values) |
+| Laptop commands go through | the login user | `devbox-vaultop`, a login that sshd forces to run one root-owned script |
+
+What stays the same: the linked files from `secrets.map` are in the same places with the
+same content. The login user's session script asks a root-owned getter
+(`/usr/local/sbin/devbox-secrets-get`, one sudo rule) for the projects the map lists and
+writes the files itself. The final lock-out removes the getter with the linked files.
+
+### The vault admin key
+
+`unseal`, `load` and `refresh` use a key of their own, never the forwarded agent. On a Mac
+it is a Secure Enclave key held by [Secretive](https://github.com/maxgoedjen/secretive),
+which asks for Touch ID on each use and cannot be copied.
+
+1. `brew install --cask secretive`, open it, and create a key named `devbox-admin` with
+   **Require Authentication**. Skip Secretive's own ssh setup instructions.
+2. `devbox setup` finds the key by its name and records it in the conf
+   (`VAULT_ADMIN_PUBKEY_FILE`).
+3. `devbox configure --admin` installs the root-owned files on the box. This is safe to run
+   at any time: it starts nothing and moves nothing.
+
+All vault calls in one `devbox` run share one connection, so loading many files asks for
+one touch.
+
+### The move
+
+```
+devbox vault unseal          # the old vault must be open, so every entry can be fingerprinted
+devbox vault migrate
+```
+
+In order: fingerprint every entry and linked file (sha256, kept root-only; no value leaves
+the box), stop the old OpenBao, write a backup to `/var/backups/devbox-bao`, **copy** the
+data, start the new OpenBao, unseal it, mint a new token, then compare every entry and
+linked file with the fingerprints and confirm the login user cannot reach the data, the
+token or the socket.
+
+The old data is copied, never moved, so the way back is one command:
+
+```
+devbox vault migrate --undo     # stop the new OpenBao, start the old one; the moved copy is set aside
+```
+
+Not yet supported on a locked vault: `AUTOSEAL_TTL` (it stays unsealed until the box
+restarts) and `vault init` (a new box is initialized the old way, then migrated).
+
+### Old copies — what is left behind, and when it can go
+
+Nothing is deleted by the move. Remove these yourself, once you are satisfied:
+
+| Copy | Where | Safe to remove when |
+|---|---|---|
+| Old OpenBao data | `~/.config/devbox/openbao-data` on the box | you no longer want `--undo` |
+| Old tokens | `~/.config/devbox/vault.env`, `~/.bao-token`, `seal-token` on the box | after revoking them; they still work against the moved data |
+| Pre-move backup and fingerprints | `/var/backups/devbox-bao` on the box | after a week of normal use |
+| Unseal key and root token | `vault-keys.json` on the laptop | after it is in your password manager |
+| Provider snapshots | the provider's account | after a rekey; they hold the vault data and tokens |
+
+## The protected secrets folder (macOS)
+
+`~/.config/devbox` holds the master copies: every profile's secret files, `secrets.map`
+and `vault-keys.json`. As plain files any program running as you can read them, and a
+lost laptop exposes them.
+
+```
+devbox secrets init      # choose a password; copies the folder into an encrypted image and checks the copy
+devbox secrets open      # ask for the password and open it
+devbox secrets close     # eject it
+devbox secrets status
+```
+
+The image is `~/.config/devbox.sparseimage` (AES-256) and it opens **at**
+`~/.config/devbox`, so open it is the same folder: edit, add, delete and search as before.
+Closed, the folder is empty and the image is one scrambled file that is safe to copy
+anywhere as a backup. Commands that read the folder (`vault …`, `configure`, `up`) stop
+with "run: devbox secrets open" while it is closed.
+
+- `init` keeps the plain folder as `~/.config/devbox.plain-<date>`. It still holds
+  everything; remove it yourself once you are happy with the protected one.
+- The password is the only way in. Keep it in your password manager and on paper. When
+  macOS offers to remember it in the keychain, say no.
+- While the folder is open, programs running as you can read it. It protects the closed
+  state: theft, backups, and malware that is not there at the right moment.
+- Opening with Touch ID is not available yet: the tool it needs does not install on
+  macOS 14.
+
 ## Machine identity — box-to-box SSH (unattended runs)
 
 A deployed devbox is sometimes the **operator** for *another* deployment: the Linux

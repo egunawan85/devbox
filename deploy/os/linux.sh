@@ -101,16 +101,29 @@ ENVF="$HOME/.config/devbox/vault.env"
 [ -f "$MAP" ] || exit 0
 case "${1:-}" in
   in)
-    [ -f "$ENVF" ] || exit 0
-    . "$ENVF"
-    if ! curl -fsS --max-time 3 "$BAO_ADDR/v1/sys/seal-status" 2>/dev/null | jq -e '.sealed==false' >/dev/null 2>&1; then
-      echo "devbox-secrets: vault sealed/down — unseal from your laptop, then: systemctl --user restart devbox-secrets" >&2
-      exit 0
+    if [ -f /etc/devbox/vault-locked ]; then
+      # Locked vault: this user holds no token. A root-owned getter (one sudo rule)
+      # hands over the projects the laptop's secrets.map lists; the files are still
+      # written here, with this user's own rights.
+      get() { sudo -n /usr/local/sbin/devbox-secrets-get "$1" 2>/dev/null </dev/null; }
+      if ! sudo -n /usr/local/sbin/devbox-secrets-get --unsealed 2>/dev/null; then
+        echo "devbox-secrets: vault sealed/down — unseal from your laptop, then: systemctl --user restart devbox-secrets" >&2
+        exit 0
+      fi
+    else
+      [ -f "$ENVF" ] || exit 0
+      . "$ENVF"
+      # </dev/null: don't let bao drain the MAP lines from the loop's stdin.
+      get() { bao kv get -mount=secret -format=json "$1" 2>/dev/null </dev/null; }
+      if ! curl -fsS --max-time 3 "$BAO_ADDR/v1/sys/seal-status" 2>/dev/null | jq -e '.sealed==false' >/dev/null 2>&1; then
+        echo "devbox-secrets: vault sealed/down — unseal from your laptop, then: systemctl --user restart devbox-secrets" >&2
+        exit 0
+      fi
+      # The token is periodic (768h): renew on every materialization so routine use keeps
+      # it alive. A dead one heals on the next laptop unseal (ensure_app_token).
+      bao token renew >/dev/null 2>&1 \
+        || echo "devbox-secrets: token renew failed (expired?) — run 'devbox vault unseal' from the laptop to re-issue it" >&2
     fi
-    # The token is periodic (768h): renew on every materialization so routine use keeps
-    # it alive. A dead one heals on the next laptop unseal (ensure_app_token).
-    bao token renew >/dev/null 2>&1 \
-      || echo "devbox-secrets: token renew failed (expired?) — run 'devbox vault unseal' from the laptop to re-issue it" >&2
     mkdir -p "$RAM"; chmod 700 "$RAM"
     while read -r proj dest rest || [ -n "$proj" ]; do   # || ... = also handle a final line with no trailing newline
       case "$proj" in ''|\#*) continue ;; esac
@@ -119,8 +132,7 @@ case "${1:-}" in
         echo "devbox-secrets: $dest exists and is not our symlink — skipping (move it aside to use the vault copy)" >&2
         continue
       fi
-      # </dev/null: don't let bao drain the MAP lines from the loop's stdin.
-      json=$(bao kv get -mount=secret -format=json "$proj" 2>/dev/null </dev/null)
+      json=$(get "$proj")
       if [ -z "$json" ]; then
         echo "devbox-secrets: could not read secret/$proj — skipping (is it loaded?)" >&2
         continue
@@ -466,6 +478,7 @@ admin_root_body() {
   echo 'set -eu'
   echo '('; operator_tools_script; echo ')'
   if admin_enabled; then echo '('; admin_box_script; echo ')'; fi
+  if vaultlock_enabled; then echo '('; vaultlock_box_script; echo ')'; fi
 }
 admin_root_script() { # -> stdout: the body, then the lines that record its fingerprint
   local body hash

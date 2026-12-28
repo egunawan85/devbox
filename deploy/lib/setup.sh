@@ -253,6 +253,19 @@ setup_step_secrets() {
   secrets=$(setup_conf_val "$SETUP_CONF" SECRETS_DIR);   : "${secrets:=$home/secrets}"
   keys=$(setup_conf_val "$SETUP_CONF" VAULT_KEYS_FILE);  : "${keys:=$home/vault-keys.json}"
   map=$(setup_conf_val "$SETUP_CONF" SECRETS_MAP);       : "${map:=$home/secrets.map}"
+  # The password-protected folder (lib/secretsdir.sh). Closed, the folder is empty by
+  # design: say so and create nothing in it (a stray file there would block opening it).
+  case "$home/" in
+    "$DEVBOX_SECRETS_ROOT"/*)
+      if secrets_protected && ! secrets_open; then
+        setup_ok "secrets folder is password-protected and closed — open it to load or edit secrets: devbox secrets open"
+        return 0
+      elif secrets_protected; then
+        setup_ok "secrets folder is password-protected (open now — close it when done: devbox secrets close)"
+      elif [ "$(uname -s)" = Darwin ]; then
+        setup_note "the secrets folder is plain files — protect it with a password: devbox secrets init"
+      fi ;;
+  esac
   for d in "$home" "$secrets"; do
     if [ -d "$d" ]; then
       if setup_private_dir "$d"; then
@@ -423,6 +436,57 @@ setup_step_admin() {
 
 # setup_admin_add_backup ADMIN "<configured key files>" — `setup --add-admin-key`: enrol a
 # second security key next to the one already configured, and name it in the config.
+# ---- the Touch ID key for the vault commands (spec A8) -----------------------------
+# Once a box's vault is locked (`devbox vault migrate`), unseal/load/refresh log in with a
+# key of their own. On a Mac that is a Secure Enclave key held by Secretive, which asks
+# for Touch ID on each use and cannot be copied or forwarded. Secretive is a GUI app and
+# making a key needs a finger, so setup cannot do that part: it says what to do, then
+# picks the key up by its name on the next run and records it in the conf.
+SETUP_VAULT_KEY_NAME=devbox-admin
+setup_step_vaultkey() {
+  [ "$(setup_conf_val "$SETUP_CONF" OS)" = windows ] && return 0
+  [ "$(setup_conf_val "$SETUP_CONF" CREDENTIAL_FREE)" = 1 ] && return 0
+  local have sock pub line rel
+  have=$(setup_conf_val "$SETUP_CONF" VAULT_ADMIN_PUBKEY_FILE)
+  sock=$(setup_conf_val "$SETUP_CONF" TOUCHID_AGENT_SOCK)
+  : "${sock:=$HOME/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh}"
+  if [ -n "$have" ]; then
+    if [ ! -f "$have" ]; then
+      setup_todo "vault admin key $have is missing (VAULT_ADMIN_PUBKEY_FILE in $SETUP_CONF)"
+    elif [ -f "${have%.pub}" ] && [ "${have%.pub}" != "$have" ]; then
+      setup_ok "vault admin key $have (a plain key file — no Touch ID)"
+    elif [ -S "$sock" ]; then
+      setup_ok "vault admin key $have (Touch ID, held by Secretive)"
+    else
+      setup_todo "vault admin key is set, but Secretive is not running — open the Secretive app"
+    fi
+    return 0
+  fi
+  [ "$(uname -s)" = Darwin ] || return 0
+  if [ ! -S "$sock" ]; then
+    setup_note "optional, for a locked vault: install Secretive (brew install --cask secretive), open it, and create a key named '$SETUP_VAULT_KEY_NAME' with 'Require Authentication' — then run setup again"
+    return 0
+  fi
+  line=$(SSH_AUTH_SOCK="$sock" ssh-add -L 2>/dev/null | awk -v n="$SETUP_VAULT_KEY_NAME" '$3 == n || index($3, n "@") == 1 { print; exit }')
+  if [ -z "$line" ]; then
+    setup_note "Secretive is running but has no key named '$SETUP_VAULT_KEY_NAME' — create one with 'Require Authentication', then run setup again"
+    return 0
+  fi
+  pub="$HOME/.ssh/devbox_vault_admin.pub"; rel="\$HOME/.ssh/devbox_vault_admin.pub"
+  if setup_may "use the Touch ID key '$SETUP_VAULT_KEY_NAME' for this profile's vault commands"; then
+    ( umask 077; mkdir -p "$HOME/.ssh" )
+    [ -f "$pub" ] || printf '%s\n' "$line" > "$pub"
+    {
+      printf '\n# --- Vault admin key (Touch ID; used once the vault is locked; added by devbox setup) ---\n'
+      printf 'VAULT_ADMIN_PUBKEY_FILE="%s"\n' "$rel"
+    } >> "$CONF"
+    setup_done "recorded the Touch ID key '$SETUP_VAULT_KEY_NAME' as this profile's vault admin key ($pub)"
+    SETUP_BOX_STALE=1
+  else
+    setup_todo "Touch ID key '$SETUP_VAULT_KEY_NAME' is ready but not recorded for this profile — setup would add it to $SETUP_CONF"
+  fi
+}
+
 setup_admin_add_backup() {
   local admin=$1 first=$2 k2 pin rel2
   k2="$HOME/.ssh/id_${admin}_yk2"
@@ -498,6 +562,7 @@ cmd_setup() {
     setup_step_agent
     setup_step_secrets
     setup_step_admin
+    setup_step_vaultkey
     setup_step_box
   fi
   if [ "$SETUP_N_TODO" -gt 0 ]; then
