@@ -297,12 +297,12 @@ What changes on the box:
 
 | | Before | After |
 |---|---|---|
-| OpenBao runs as | the login user | `devbox-bao` (no login, no sudo) |
+| OpenBao runs as | the login user | `op-bao` (no login, no sudo) |
 | Data | `~/.config/devbox/openbao-data` | `/var/lib/devbox-bao/data` (0700) |
 | How it is reached | TCP port 8200 on localhost | a unix socket in `/run/devbox-bao`, closed to the login user |
 | Token | in the login user's home | `/var/lib/devbox-vaultop/app-token` (0600), renewed daily by a timer |
 | Audit log | none | `/var/log/devbox-bao/audit.log` (0600, hashed values) |
-| Laptop commands go through | the login user | `devbox-vaultop`, a login that sshd forces to run one root-owned script |
+| Laptop commands go through | the login user | `op-vault`, a login that sshd forces to run one root-owned script |
 
 What stays the same: the linked files from `secrets.map` are in the same places with the
 same content. The login user's session script asks a root-owned getter
@@ -316,7 +316,7 @@ it is a Secure Enclave key held by [Secretive](https://github.com/maxgoedjen/sec
 which asks for Touch ID on each use and cannot be copied.
 
 1. `devbox setup`, on a terminal. It installs and opens Secretive and tells you what to
-   click to make a key named `devbox-admin` with **Require Authentication** (Secretive
+   click to make a key named `devbox-touch-vault` with **Require Authentication** (Secretive
    has no command line, so that part is yours). Skip Secretive's own ssh setup
    instructions.
 2. Setup then finds the key by its name and records it in the conf
@@ -578,7 +578,7 @@ Scope it to each listed Key Vault and nothing wider. Put the result in
 ```
 
 then `devbox push credential`. On the box it is readable only by the locked user
-`devbox-push`; `secrets-push` reads the vault as root, then gives up root and talks to
+`op-push`; `secrets-push` reads the vault as root, then gives up root and talks to
 Azure as that user. `expires` is the date the secret runs out: `devbox vault status`,
 `devbox push` and `secrets-push` itself warn from 30 days before.
 
@@ -619,7 +619,7 @@ Optional. The CLI logs in as the login user with a key held by the Mac's Secure 
 so each login needs your finger and the key cannot be copied off the laptop.
 
 1. `devbox setup`, on a terminal. It installs and opens the Secretive app and tells you
-   what to click to make a key named **`devbox-login`** (Secretive has no command line,
+   what to click to make a key named **`devbox-touch-login`** (Secretive has no command line,
    so making the key is the one part only you can do).
 2. Setup then adds the key to the box over today's login, logs in once with the
    new key alone to prove it, and only then writes `LOGIN_PUBKEY_FILE` to the profile.

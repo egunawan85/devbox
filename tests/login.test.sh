@@ -24,7 +24,7 @@ has() { case "$1" in *"$2"*) return 0 ;; *) return 1 ;; esac; }
 H="$SCRATCH/home"; CONF="$SCRATCH/example.conf"
 mkdir -p "$H/.ssh"
 echo "ssh-ed25519 AAAAfakeloginblob0001 example@laptop" > "$H/.ssh/id_ed25519.pub"
-echo "ecdsa-sha2-nistp256 AAAAfaketouchblob0001 devbox-login@secretive.example.local" > "$H/.ssh/devbox_login.pub"
+echo "ecdsa-sha2-nistp256 AAAAfaketouchblob0001 devbox-touch-login@secretive.example.local" > "$H/.ssh/devbox_login.pub"
 conf() { # stdin = extra lines
   cat > "$CONF" <<EOT
 DROPLET_NAME=example
@@ -66,7 +66,7 @@ EOT
 o=$(run 'echo "$SSH_PUBKEY_FILES"')
 check "the key joins the keys a new box accepts" 'has "$o" "$H/.ssh/id_ed25519.pub $H/.ssh/devbox_login.pub"' "$o"
 o=$(run 'login_key_line "$LOGIN_PUBKEY_FILE"')
-check "its authorized_keys line is the key and a fixed name" '[ "$o" = "ecdsa-sha2-nistp256 AAAAfaketouchblob0001 devbox-login" ]' "$o"
+check "its authorized_keys line is the key and a fixed name" '[ "$o" = "ecdsa-sha2-nistp256 AAAAfaketouchblob0001 devbox-touch-login" ]' "$o"
 o=$(run 'login_opts 192.0.2.1'); rc=$?
 check "without the Touch ID agent it stops and says so" '[ $rc -ne 0 ] && has "$o" "Touch ID key agent is not running"' "$o"
 
@@ -97,13 +97,13 @@ echo "setup finds the key by name"
 conf <<EOT
 TOUCHID_AGENT_SOCK="$SOCK"
 EOT
-ssh-keygen -q -t ecdsa -b 256 -N "" -C "devbox-login@secretive.example.local" -f "$SCRATCH/k"
+ssh-keygen -q -t ecdsa -b 256 -N "" -C "devbox-touch-login@secretive.example.local" -f "$SCRATCH/k"
 SSH_AUTH_SOCK="$SOCK" ssh-add -q "$SCRATCH/k" 2>/dev/null
 o=$(HOME="$H" DEVBOX_CONF="$CONF" "$CLI" -p example setup --check 2>&1)
-check "--check reports it ready and changes nothing" 'has "$o" "Touch ID key '\''devbox-login'\'' is ready" && ! grep -q LOGIN_PUBKEY_FILE "$CONF"' "$o"
+check "--check reports it ready and changes nothing" 'has "$o" "Touch ID key '\''devbox-touch-login'\'' is ready" && ! grep -q LOGIN_PUBKEY_FILE "$CONF"' "$o"
 SSH_AUTH_SOCK="$SOCK" ssh-add -q -D 2>/dev/null
 o=$(HOME="$H" DEVBOX_CONF="$CONF" "$CLI" -p example setup --check 2>&1)
-check "no key of that name: a note, not a todo" 'has "$o" "has no key named '\''devbox-login'\''"' "$o"
+check "no key of that name: a note, not a todo" 'has "$o" "has no key named '\''devbox-touch-login'\''"' "$o"
 
 echo
 echo "login: $pass passed, $fail failed"

@@ -97,12 +97,15 @@ secrets_cmd_init() {
   printf '%s\0' "$pass" | hdiutil attach "$DEVBOX_SECRETS_IMAGE" -mountpoint "$tmp" -nobrowse -owners on -stdinpass >/dev/null \
     || { rmdir "$tmp"; die "could not open the new image — it is left at $DEVBOX_SECRETS_IMAGE; remove it and start again"; }
   log "copying $DEVBOX_SECRETS_ROOT into it"
-  if ! cp -Rp "$DEVBOX_SECRETS_ROOT/." "$tmp/" || ! diff -r "$DEVBOX_SECRETS_ROOT" "$tmp" >/dev/null 2>&1; then
+  # macOS may put its own housekeeping folders on a new volume at any moment; they are
+  # not part of the copy, so the comparison leaves them out.
+  if ! cp -Rp "$DEVBOX_SECRETS_ROOT/." "$tmp/" \
+     || ! diff -r -x .fseventsd -x .Spotlight-V100 -x .Trashes -x .TemporaryItems "$DEVBOX_SECRETS_ROOT" "$tmp" >/dev/null 2>&1; then
     hdiutil detach "$tmp" >/dev/null 2>&1 || true; rmdir "$tmp" 2>/dev/null || true
     rm -f "$DEVBOX_SECRETS_IMAGE"
     die "the copy does not match the original — nothing was switched, and the new image was removed"
   fi
-  local n; n=$(find "$tmp" -type f | wc -l | tr -d ' ')
+  local n; n=$(find "$DEVBOX_SECRETS_ROOT" -type f | wc -l | tr -d ' ')
   hdiutil detach "$tmp" >/dev/null || die "could not eject the new image from $tmp — nothing was switched"
   rmdir "$tmp"
   mv "$DEVBOX_SECRETS_ROOT" "$aside"

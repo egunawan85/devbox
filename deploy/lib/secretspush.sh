@@ -22,12 +22,12 @@
 #
 # The Azure login is a service principal with a custom role that can get, list and set
 # secrets and nothing else (see deploy/README.md). Its secret is kept on the box readable
-# only by the locked user devbox-push, carries an expiry date, and both sides warn before
+# only by the locked user op-push, carries an expiry date, and both sides warn before
 # it runs out. `devbox push credential` delivers it.
 #
 # NOT A BARRIER YET while the login user has sudo or docker. See vaultlock.sh.
 
-PUSH_USER=devbox-push
+PUSH_USER=op-push
 
 push_list_file() { printf '%s' "${PUSH_LIST:-$DEVBOX_HOME/push.list}"; }
 push_cred_file() { printf '%s' "${PUSH_CREDENTIAL:-$DEVBOX_HOME/push-credential.json}"; }
@@ -77,6 +77,10 @@ put() { # $1 = path, $2 = mode, stdin = wanted content; true when the file was (
   install -o root -g root -m "$2" "$t" "$1"; rm -f "$t"; return 0
 }
 [ -f /etc/devbox/vault-helper.json ] || { echo "secrets-push: the vault helper comes first" >&2; exit 1; }
+if id devbox-push >/dev/null 2>&1 && ! id "$PUSH" >/dev/null 2>&1; then   # the user's earlier name
+  usermod -l "$PUSH" devbox-push; ! getent group devbox-push >/dev/null || groupmod -n "$PUSH" devbox-push
+  echo "secrets-push: renamed user devbox-push to $PUSH"
+fi
 if ! id "$PUSH" >/dev/null 2>&1; then
   useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$PUSH"
   echo "secrets-push: created user $PUSH (talks to Azure; no login)"
@@ -133,7 +137,7 @@ push_cred_warn() {
   fi
 }
 
-# devbox push credential — deliver the Azure login to the box, readable only by devbox-push.
+# devbox push credential — deliver the Azure login to the box, readable only by op-push.
 # It travels over the SSH connection inside the root script; never a command line.
 push_credential() {
   local f host cred n; f=$(push_cred_file)

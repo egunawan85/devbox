@@ -25,7 +25,7 @@ check() { if eval "$2"; then ok "$1"; else bad "$1" "${3:-}"; fi; }
 H="$SCRATCH/home"; CONF="$SCRATCH/example.conf"
 mkdir -p "$H/.ssh" "$H/.config/devbox/example"
 echo "ssh-ed25519 AAAAfakeloginblob0001 example@laptop" > "$H/.ssh/id_ed25519.pub"
-echo "ecdsa-sha2-nistp256 AAAAfakevaultblob0001 devbox-admin@secretive.example.local" > "$H/.ssh/devbox_vault_admin.pub"
+echo "ecdsa-sha2-nistp256 AAAAfakevaultblob0001 devbox-touch-vault@secretive.example.local" > "$H/.ssh/devbox_vault_admin.pub"
 conf() { # stdin = extra lines
   cat > "$CONF" <<EOF
 DROPLET_NAME=example
@@ -85,7 +85,7 @@ check "a file with two keys"                       '[ $rc -ne 0 ] && printf "%s"
 echo 'ssh-ed25519 AAAA$(id) x' > "$H/.ssh/devbox_vault_admin.pub"
 s=$(render vaultlock_box_script); rc=$?
 check "a key with shell characters in it"          '[ $rc -ne 0 ] && printf "%s" "$s" | grep -q "not a public key"' "$s"
-echo "ecdsa-sha2-nistp256 AAAAfakevaultblob0001 devbox-admin@secretive.example.local" > "$H/.ssh/devbox_vault_admin.pub"
+echo "ecdsa-sha2-nistp256 AAAAfakevaultblob0001 devbox-touch-vault@secretive.example.local" > "$H/.ssh/devbox_vault_admin.pub"
 
 echo "a profile without a vault admin key"
 conf </dev/null

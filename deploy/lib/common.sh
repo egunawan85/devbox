@@ -147,7 +147,7 @@ login_key_line() {
     *) die "login key $f is not a public key of a type this accepts" ;;
   esac
   case "${line#* }" in ''|*[!A-Za-z0-9+/=]*) die "login key $f does not look like a public key" ;; esac
-  printf '%s devbox-login\n' "$line"
+  printf '%s devbox-touch-login\n' "$line"
 }
 
 # login_opts HOST — fill LOGIN_OPTS with the ssh options for a login as DEVBOX_USER, and

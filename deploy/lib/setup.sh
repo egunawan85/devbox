@@ -483,7 +483,7 @@ setup_step_secretive() {
   read -r i || true
 }
 
-SETUP_VAULT_KEY_NAME=devbox-admin
+SETUP_VAULT_KEY_NAME=devbox-touch-vault
 setup_step_vaultkey() {
   [ "$(setup_conf_val "$SETUP_CONF" OS)" = windows ] && return 0
   [ "$(setup_conf_val "$SETUP_CONF" CREDENTIAL_FREE)" = 1 ] && return 0
@@ -533,7 +533,7 @@ setup_step_vaultkey() {
 # per burst of commands. Setup looks for a Secretive key named SETUP_LOGIN_KEY_NAME. When
 # the box already exists it adds the key there over today's login and proves a login with
 # it BEFORE the profile is switched over; the keys that worked before keep working.
-SETUP_LOGIN_KEY_NAME=devbox-login
+SETUP_LOGIN_KEY_NAME=devbox-touch-login
 setup_step_loginkey() {
   local have sock pub line rel res
   have=$(setup_conf_val "$SETUP_CONF" LOGIN_PUBKEY_FILE)

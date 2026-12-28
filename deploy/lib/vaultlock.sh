@@ -6,13 +6,13 @@
 # running as that user -- an AI session included -- has all of it.
 #
 # After `devbox vault migrate`:
-#   - OpenBao runs as `devbox-bao`, a system user with no login and no sudo. Its data is in
+#   - OpenBao runs as `op-bao`, a system user with no login and no sudo. Its data is in
 #     /var/lib/devbox-bao (0700), its audit log in /var/log/devbox-bao (0700).
-#   - It listens on a unix socket in /run/devbox-bao (0750, group devbox-bao). There is no
+#   - It listens on a unix socket in /run/devbox-bao (0750, group op-bao). There is no
 #     TCP port, so the login user cannot even ask it a question.
 #   - The one token lives in /var/lib/devbox-vaultop (0700), renewed daily by a timer.
 #   - The laptop's vault commands (unseal, load, refresh) no longer go through the login
-#     user. They log in as `devbox-vaultop` with a key of their own -- on a Mac, a Secure
+#     user. They log in as `op-vault` with a key of their own -- on a Mac, a Secure
 #     Enclave key that wants Touch ID -- and sshd forces that login to run one root-owned
 #     script, /usr/local/sbin/devbox-vault-admin, whatever the client asks for.
 #   - The login user's linked secret files keep working: its session-secrets script asks
@@ -31,7 +31,7 @@
 #                          `--undo`. The old data is copied, never moved, so the way back
 #                          is to stop the new service and start the old one.
 
-VAULTOP_USER=devbox-vaultop
+VAULTOP_USER=op-vault
 
 vaultlock_enabled() { [ "$OS" = linux ] && [ "$CREDENTIAL_FREE" != 1 ] && [ -n "${VAULT_ADMIN_PUBKEY_FILE:-}" ]; }
 
@@ -70,13 +70,27 @@ vaultlock_box_script() {
 set -eu
 [ "$(id -u)" = 0 ] || { echo "vault: this must run as root" >&2; exit 1; }
 umask 022
-BAO=devbox-bao
+BAO=op-bao
 put() { # $1 = path, $2 = mode, stdin = wanted content; true when the file was (re)written
   local t; t=$(mktemp); cat > "$t"
   if cmp -s "$t" "$1"; then rm -f "$t"; return 1; fi
   install -o root -g root -m "$2" "$t" "$1"; rm -f "$t"; return 0
 }
 baobin=$(command -v bao) || { echo "vault: bao is not installed on this box" >&2; exit 1; }
+
+# -- boxes set up before these users were renamed: keep the ids and files, change the name
+was_up=0
+renamed() { # $1 = old name, $2 = new name
+  id "$1" >/dev/null 2>&1 && ! id "$2" >/dev/null 2>&1 || return 0
+  if systemctl is-active --quiet devbox-openbao.service; then was_up=1; systemctl stop devbox-openbao.service; fi
+  pkill -u "$1" 2>/dev/null || true
+  usermod -l "$2" "$1"
+  ! getent group "$1" >/dev/null || groupmod -n "$2" "$1"
+  rm -f "/etc/ssh/authorized_keys.d/$1"
+  echo "vault: renamed user $1 to $2"
+}
+renamed devbox-bao "$BAO"
+renamed devbox-vaultop "$OP"
 
 # -- the two locked users ------------------------------------------------------
 if ! id "$BAO" >/dev/null 2>&1; then
@@ -159,12 +173,16 @@ RandomizedDelaySec=15min
 WantedBy=timers.target
 UNIT
 [ "$changed" = 0 ] || { systemctl daemon-reload; echo "vault: installed OpenBao's config and units"; }
+if [ "$was_up" = 1 ]; then
+  systemctl start devbox-openbao.service
+  echo "vault: OpenBao was restarted for the rename and is SEALED -- run: devbox vault unseal"
+fi
 
 # -- the forced command: everything the laptop's vault key can do ----------------
 put /usr/local/sbin/devbox-vault-admin 0755 <<'HELPER' && echo "vault: installed devbox-vault-admin"
 #!/bin/bash
 # Managed by devbox configure. Do not edit.
-# The one command the laptop's vault key may run (sshd ForceCommand, as devbox-vaultop).
+# The one command the laptop's vault key may run (sshd ForceCommand, as op-vault).
 # Secrets arrive on stdin and are never put on a command line, in a file, or in a log.
 set -euo pipefail
 umask 077
@@ -472,17 +490,17 @@ move)
   chmod 600 "$BK/pre-move-$ts.tar"
   echo "migrate: backup written to $BK/pre-move-$ts.tar (root-only)"
   cp -a "$OLD/openbao-data/." /var/lib/devbox-bao/data/
-  chown -R devbox-bao:devbox-bao /var/lib/devbox-bao/data
+  chown -R op-bao:op-bao /var/lib/devbox-bao/data
   chmod -R go-rwx /var/lib/devbox-bao/data
   systemctl disable devbox-vault.service >/dev/null 2>&1 || true
   systemctl enable --now devbox-openbao.service >/dev/null 2>&1 || true
   if ! wait_new; then
     echo "migrate: the new OpenBao did not start (journalctl -u devbox-openbao) -- going back" >&2
-    rm -rf /var/lib/devbox-bao/data; install -d -o devbox-bao -g devbox-bao -m 0700 /var/lib/devbox-bao/data
+    rm -rf /var/lib/devbox-bao/data; install -d -o op-bao -g op-bao -m 0700 /var/lib/devbox-bao/data
     back_to_old; exit 1
   fi
   date -u +%Y-%m-%dT%H:%M:%SZ > "$MARK"; chmod 644 "$MARK"
-  echo "migrate: OpenBao now runs as devbox-bao on its socket (sealed); the old copy is untouched at $OLD/openbao-data"
+  echo "migrate: OpenBao now runs as op-bao on its socket (sealed); the old copy is untouched at $OLD/openbao-data"
   ;;
 verify)
   [ -f "$MARK" ] || { echo "migrate: this box's vault is not locked" >&2; exit 1; }
@@ -531,7 +549,7 @@ undo)
   if [ -n "$(ls -A /var/lib/devbox-bao/data 2>/dev/null)" ]; then
     aside="$BK/undone-$(date -u +%Y%m%dT%H%M%SZ)"
     mv /var/lib/devbox-bao/data "$aside"; chown -R root:root "$aside"; chmod 700 "$aside"
-    install -d -o devbox-bao -g devbox-bao -m 0700 /var/lib/devbox-bao/data
+    install -d -o op-bao -g op-bao -m 0700 /var/lib/devbox-bao/data
     rm -f /var/lib/devbox-vaultop/app-token      # it belongs to the copy just set aside
     echo "migrate: the moved copy was set aside at $aside -- anything loaded since the move is only there"
   fi

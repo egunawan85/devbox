@@ -22,7 +22,7 @@ has() { case "$1" in *"$2"*) return 0 ;; *) return 1 ;; esac; }
 H="$SCRATCH/home"; CONF="$SCRATCH/example.conf"
 mkdir -p "$H/.ssh" "$H/.config/devbox/example"
 echo "ssh-ed25519 AAAAfakeloginblob0001 example@laptop" > "$H/.ssh/id_ed25519.pub"
-echo "ecdsa-sha2-nistp256 AAAAfakevaultblob0001 devbox-admin@secretive.example.local" > "$H/.ssh/devbox_vault_admin.pub"
+echo "ecdsa-sha2-nistp256 AAAAfakevaultblob0001 devbox-touch-vault@secretive.example.local" > "$H/.ssh/devbox_vault_admin.pub"
 echo "sk-ssh-ed25519@openssh.com AAAAfakeadminblob0001 example-admin" > "$H/.ssh/id_admin.pub"
 conf() {
   cat > "$CONF" <<EOT

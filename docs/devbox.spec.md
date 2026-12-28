@@ -99,9 +99,9 @@ Each requirement is observable — you can check whether a given box satisfies i
   group); **until that is done it is not a barrier**, because `eddyg` can still become
   root.
 - **A8** _Optional, Linux workspace boxes._ **Locked vault.** `devbox vault migrate` moves
-  OpenBao to a system user of its own (`devbox-bao`): data and audit log in root-level
+  OpenBao to a system user of its own (`op-bao`): data and audit log in root-level
   folders, a unix socket in place of the TCP port, the token outside the login user's
-  home. The operator machine's vault commands log in as `devbox-vaultop` with a
+  home. The operator machine's vault commands log in as `op-vault` with a
   non-forwarded key (Touch ID on a Mac) and sshd forces one root-owned script. The move
   backs up first, copies the data, checks every entry and linked file by fingerprint, and
   has `--undo`. Linked files keep working through a root-owned getter limited to the
@@ -135,7 +135,7 @@ Each requirement is observable — you can check whether a given box satisfies i
   project/env pairs in a list delivered from the operator machine, each with one fixed
   Azure Key Vault and named secrets. It shows a plan (new / changed / same, no values)
   and sets values only with `--confirm`; it never deletes. It reads OpenBao as root,
-  then drops for good to the locked user `devbox-push`, the only reader of the Azure
+  then drops for good to the locked user `op-push`, the only reader of the Azure
   credential — a service principal whose custom role allows get, list and set of
   secrets only, with an expiry date both sides warn about 30 days ahead. No allowance
   is needed. Runs and sets are logged.

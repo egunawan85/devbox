@@ -74,7 +74,7 @@ EOT
 H="$SCRATCH/home"; CONF="$SCRATCH/example.conf"; DH="$H/.config/devbox/example"
 mkdir -p "$H/.ssh" "$DH"
 echo "ssh-ed25519 AAAAfakeloginblob0001 example@laptop" > "$H/.ssh/id_ed25519.pub"
-echo "ecdsa-sha2-nistp256 AAAAfakevaultblob0001 devbox-admin@secretive.example.local" > "$H/.ssh/devbox_vault_admin.pub"
+echo "ecdsa-sha2-nistp256 AAAAfakevaultblob0001 devbox-touch-vault@secretive.example.local" > "$H/.ssh/devbox_vault_admin.pub"
 cat > "$CONF" <<EOT
 DROPLET_NAME=example
 REGION=xx1
