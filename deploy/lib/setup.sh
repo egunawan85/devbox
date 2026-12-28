@@ -480,10 +480,15 @@ setup_touch_key() {
   k=0
   while [ "$k" -le "$n" ]; do
     d=$(mktemp -d)
-    # First line: the (empty) PIN prompt. Then k times "overwrite", then "keep".
-    ( cd "$d" && { echo; i=0; while [ "$i" -lt "$k" ]; do echo y; i=$((i + 1)); done
+    # ssh-keygen asks a "PIN for authenticator" question, as it would of a USB security
+    # key. These keys have no PIN, so a helper answers with an empty line; without it the
+    # question lands on the terminal. Its "overwrite?" question is read from stdin:
+    # k times "yes", then "no".
+    printf '#!/bin/sh\necho\n' > "$d/nopin"; chmod 0700 "$d/nopin"
+    ( cd "$d" && { i=0; while [ "$i" -lt "$k" ]; do echo y; i=$((i + 1)); done
                    i=0; while [ "$i" -lt 40 ]; do echo n; i=$((i + 1)); done; } \
-        | /usr/bin/ssh-keygen -w "$SETUP_TOUCH_PROVIDER" -K -N "" >/dev/null 2>&1 ) || true
+        | SSH_ASKPASS="$d/nopin" SSH_ASKPASS_REQUIRE=force DISPLAY="${DISPLAY:-none}" \
+          /usr/bin/ssh-keygen -w "$SETUP_TOUCH_PROVIDER" -K -N "" >/dev/null 2>&1 ) || true
     got=""
     [ -f "$d/id_ecdsa_sk_rk.pub" ] && got=$(ssh-keygen -lf "$d/id_ecdsa_sk_rk.pub" 2>/dev/null | awk '{ print $2 }')
     if [ "$got" = "$fp" ]; then
