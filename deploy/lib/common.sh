@@ -1039,7 +1039,7 @@ vault_status() {
   [ "$OS" = windows ] && { win_vault_status; return; }   # PowerShell-native path (os/windows.sh)
   local host; host=$(vault_host)
   ssh_box "$host" 'exit 0'   # pin host key; 'exit 0' is a no-op in both bash and PowerShell
-  if vault_box_locked "$host"; then vault_status_locked "$host"; return; fi
+  if vault_box_locked "$host"; then vault_status_locked "$host"; push_cred_warn; return; fi
   ssh_box "$host" 'export BAO_ADDR="http://127.0.0.1:8200"
     s=$(curl -fsS "$BAO_ADDR/v1/sys/seal-status" 2>/dev/null) || { echo "OpenBao: not running — run: devbox vault up"; exit 0; }
     echo "OpenBao: running (localhost-only); initialized=$(printf "%s" "$s" | jq -r .initialized) sealed=$(printf "%s" "$s" | jq -r .sealed)"'
@@ -1088,7 +1088,7 @@ cmd_toolchain() {
   log "toolchain install complete"
 }
 
-usage() { sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'; }
 
 main() {
   # Global flags before the subcommand: -p/--profile selects the target (default 'linux').
@@ -1114,6 +1114,7 @@ main() {
     doctor)    cmd_doctor "$@" ;;
     toolchain) cmd_toolchain "$@" ;;
     vault)     cmd_vault "$@" ;;
+    push)      cmd_push "$@" ;;
     down)      cmd_down "$@" ;;
     help|-h|--help) usage ;;
     *) usage; die "unknown command: $sub" ;;

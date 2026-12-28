@@ -130,6 +130,15 @@ Each requirement is observable — you can check whether a given box satisfies i
   survive a restart. Every action is one line, without values, in a root-owned
   append-only log. A command run under an allowance holds the value and can leak it;
   the helper cannot prevent that.
+- **A12** _Optional, with A11._ **`secrets-push <project> <env> [--confirm]`.** One
+  root-owned script the login user may start through one sudo rule. It accepts only the
+  project/env pairs in a list delivered from the operator machine, each with one fixed
+  Azure Key Vault and named secrets. It shows a plan (new / changed / same, no values)
+  and sets values only with `--confirm`; it never deletes. It reads OpenBao as root,
+  then drops for good to the locked user `devbox-push`, the only reader of the Azure
+  credential — a service principal whose custom role allows get, list and set of
+  secrets only, with an expiry date both sides warn about 30 days ahead. No allowance
+  is needed. Runs and sets are logged.
 
 ## C — Claude configuration
 

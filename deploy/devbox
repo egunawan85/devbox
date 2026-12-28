@@ -27,6 +27,8 @@
 #   devbox [-p PROFILE] vault migrate [--undo]  move the vault to its own locked user (backup first, every entry checked); --undo goes back
 #   devbox [-p PROFILE] vault allow <entry> [key...] [time]  let the box's commands use an entry (or keys) for 15m by default, 8h at most; Touch ID
 #   devbox [-p PROFILE] vault revoke [entry] | allowed | log [lines]  close what is allowed; show it; show the action log
+#   devbox [-p PROFILE] push <project> <env> [--confirm]  copy a listed project's values from the box's vault to its Azure Key Vault (plan first)
+#   devbox [-p PROFILE] push credential   deliver the Azure login that secrets-push uses
 #   devbox secrets init | open | close | status   the password-protected folder that holds the master copies (macOS)
 #   devbox [-p PROFILE] down [--yes]      destroy the box + firewall
 #
@@ -52,5 +54,6 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd)
 . "$SCRIPT_DIR/lib/secretsdir.sh" # `devbox secrets` — the password-protected folder for the master copies
 . "$SCRIPT_DIR/lib/vaultlock.sh" # the locked vault: OpenBao out of the login user's reach
 . "$SCRIPT_DIR/lib/vaulthelper.sh" # devbox-vault on the box; vault allow/revoke/allowed/log
+. "$SCRIPT_DIR/lib/secretspush.sh" # secrets-push on the box; devbox push
 
 main "$@"
