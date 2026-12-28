@@ -539,7 +539,8 @@ os_configure() {
   ensure_machine_identity "$host"
   log "ensuring agent CLIs on $host (ori)"
   ensure_ori "$host"
-  ssh -A -p "$SSH_PORT" -o StrictHostKeyChecking=yes -o ConnectTimeout=15 \
+  login_fwd_opts
+  ssh "${LOGIN_OPTS[@]}" -p "$SSH_PORT" -o StrictHostKeyChecking=yes -o ConnectTimeout=15 \
       "$DEVBOX_USER@$host" "bash -s" <<EOF
 set -euo pipefail
 # GitHub's host keys were pre-seeded into /etc/ssh/ssh_known_hosts by cloud-init;

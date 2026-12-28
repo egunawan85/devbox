@@ -38,6 +38,13 @@ SSH_PUBKEY_FILES="$HOME/.ssh/id_ed25519.pub"
 # a Secretive (Touch ID) key named devbox-admin.
 #VAULT_ADMIN_PUBKEY_FILE="$HOME/.ssh/devbox_vault_admin.pub"
 
+# --- Touch ID login (optional; see "Touch ID to log in to the box" in deploy/README.md) ---
+# The public half of the key this CLI logs in with. `devbox setup` records it when it
+# finds a Secretive (Touch ID) key named devbox-login. LOGIN_REUSE is how many seconds one
+# login is shared by the commands that follow it (10-3600).
+#LOGIN_PUBKEY_FILE="$HOME/.ssh/devbox_login.pub"
+#LOGIN_REUSE=120
+
 # --- Config source (cloned on the box during `configure`, via your forwarded key) ---
 REPO_URL=git@github.com:egunawan85/devbox.git
 REPO_BRANCH=main

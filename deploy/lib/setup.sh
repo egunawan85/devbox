@@ -467,7 +467,7 @@ setup_step_vaultkey() {
     setup_note "optional, for a locked vault: install Secretive (brew install --cask secretive), open it, and create a key named '$SETUP_VAULT_KEY_NAME' with 'Require Authentication' — then run setup again"
     return 0
   fi
-  line=$(SSH_AUTH_SOCK="$sock" ssh-add -L 2>/dev/null | awk -v n="$SETUP_VAULT_KEY_NAME" '$3 == n || index($3, n "@") == 1 { print; exit }')
+  line=$(SSH_AUTH_SOCK="$sock" ssh-add -L 2>/dev/null | awk -v n="$SETUP_VAULT_KEY_NAME" '$3 == n || index($3, n "@") == 1 { print; exit }') || true
   if [ -z "$line" ]; then
     setup_note "Secretive is running but has no key named '$SETUP_VAULT_KEY_NAME' — create one with 'Require Authentication', then run setup again"
     return 0
@@ -485,6 +485,60 @@ setup_step_vaultkey() {
   else
     setup_todo "Touch ID key '$SETUP_VAULT_KEY_NAME' is ready but not recorded for this profile — setup would add it to $SETUP_CONF"
   fi
+}
+
+# ---- the Touch ID login key ---------------------------------------------------------
+# Optional (spec A10): log in to the box as the login user with a Touch ID key, one touch
+# per burst of commands. Setup looks for a Secretive key named SETUP_LOGIN_KEY_NAME. When
+# the box already exists it adds the key there over today's login and proves a login with
+# it BEFORE the profile is switched over; the keys that worked before keep working.
+SETUP_LOGIN_KEY_NAME=devbox-login
+setup_step_loginkey() {
+  local have sock pub line rel res
+  have=$(setup_conf_val "$SETUP_CONF" LOGIN_PUBKEY_FILE)
+  sock=$(setup_conf_val "$SETUP_CONF" TOUCHID_AGENT_SOCK)
+  : "${sock:=$HOME/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh}"
+  if [ -n "$have" ]; then
+    if [ ! -f "$have" ]; then
+      setup_todo "login key $have is missing (LOGIN_PUBKEY_FILE in $SETUP_CONF)"
+    elif [ -f "${have%.pub}" ] && [ "${have%.pub}" != "$have" ]; then
+      setup_ok "login key $have (a plain key file — no Touch ID)"
+    elif [ -S "$sock" ]; then
+      setup_ok "login key $have (Touch ID, held by Secretive)"
+    else
+      setup_todo "the login key is set, but Secretive is not running — open the Secretive app"
+    fi
+    return 0
+  fi
+  [ "$(uname -s)" = Darwin ] || [ -n "$(setup_conf_val "$SETUP_CONF" TOUCHID_AGENT_SOCK)" ] || return 0
+  if [ ! -S "$sock" ]; then
+    setup_note "optional, Touch ID to log in to the box: in Secretive, create a key named '$SETUP_LOGIN_KEY_NAME' with 'Require Authentication' — then run setup again"
+    return 0
+  fi
+  line=$(SSH_AUTH_SOCK="$sock" ssh-add -L 2>/dev/null | awk -v n="$SETUP_LOGIN_KEY_NAME" '$3 == n || index($3, n "@") == 1 { print; exit }') || true
+  if [ -z "$line" ]; then
+    setup_note "optional, Touch ID to log in to the box: Secretive has no key named '$SETUP_LOGIN_KEY_NAME' — create one with 'Require Authentication', then run setup again"
+    return 0
+  fi
+  pub="$HOME/.ssh/devbox_login.pub"; rel="\$HOME/.ssh/devbox_login.pub"
+  if ! setup_may "log in to this profile's box with the Touch ID key '$SETUP_LOGIN_KEY_NAME'"; then
+    setup_todo "Touch ID key '$SETUP_LOGIN_KEY_NAME' is ready but not used by this profile — setup would add it to the box and to $SETUP_CONF"
+    return 0
+  fi
+  ( umask 077; mkdir -p "$HOME/.ssh" )
+  [ -f "$pub" ] || printf '%s\n' "$line" > "$pub"
+  res=$( ( load_conf; LOGIN_PUBKEY_FILE=""; login_enroll "$pub" ) ) || res=fail
+  case "$res" in
+    ok)    setup_note "added the key to the box and logged in with it" ;;
+    nobox) setup_note "no box yet — it will accept this key from its first boot" ;;
+    *)     setup_todo "could not add the Touch ID login key to the box, or log in with it (see above) — nothing was switched; run setup again"
+           return 0 ;;
+  esac
+  {
+    printf '\n# --- Login key (Touch ID; one touch per burst of commands; added by devbox setup) ---\n'
+    printf 'LOGIN_PUBKEY_FILE="%s"\n' "$rel"
+  } >> "$CONF"
+  setup_done "this profile now logs in with the Touch ID key '$SETUP_LOGIN_KEY_NAME' ($pub) — the keys that worked before still work"
 }
 
 setup_admin_add_backup() {
@@ -563,6 +617,7 @@ cmd_setup() {
     setup_step_secrets
     setup_step_admin
     setup_step_vaultkey
+    setup_step_loginkey
     setup_step_box
   fi
   if [ "$SETUP_N_TODO" -gt 0 ]; then

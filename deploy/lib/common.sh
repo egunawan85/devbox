@@ -85,6 +85,18 @@ load_conf() {
   # Touch ID agent at TOUCHID_AGENT_SOCK (Secretive). Empty = this profile does not use it.
   : "${VAULT_ADMIN_PUBKEY_FILE:=}"
   : "${TOUCHID_AGENT_SOCK:=$HOME/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh}"
+  # Touch ID login (spec A10). LOGIN_PUBKEY_FILE is the public half of the key this CLI
+  # logs in to the box with as DEVBOX_USER — on a Mac a Secure Enclave key served by the
+  # same Touch ID agent. One login is then shared by every command for LOGIN_REUSE seconds
+  # after the last one ends, so a burst of commands asks for one touch. The key is also
+  # added to SSH_PUBKEY_FILES, so a box created later accepts it from its first boot.
+  # Empty = log in with whatever key ssh picks, as before.
+  : "${LOGIN_PUBKEY_FILE:=}" "${LOGIN_REUSE:=120}"
+  case "$LOGIN_REUSE" in ''|*[!0-9]*) die "LOGIN_REUSE must be a number of seconds, got '$LOGIN_REUSE'";; esac
+  [ "$LOGIN_REUSE" -ge 10 ] && [ "$LOGIN_REUSE" -le 3600 ] || die "LOGIN_REUSE must be between 10 and 3600 seconds, got '$LOGIN_REUSE'"
+  if [ -n "$LOGIN_PUBKEY_FILE" ]; then
+    case " $SSH_PUBKEY_FILES " in *" $LOGIN_PUBKEY_FILE "*) ;; *) SSH_PUBKEY_FILES="$SSH_PUBKEY_FILES $LOGIN_PUBKEY_FILE" ;; esac
+  fi
   # All sensitive per-deployment state lives OUTSIDE the repo, in a per-PROFILE home under
   # ~/.config/devbox/<profile>/. Rationale: (1) plaintext secrets + unseal keys are never in the
   # repo tree, so no gitignore gap can leak them; (2) each box gets its own files, so two boxes
@@ -123,15 +135,109 @@ load_conf() {
   fi
 }
 
+# ---- Touch ID login (spec A10) ------------------------------------------------
+# login_key_line FILE — the one public key in FILE as an authorized_keys line, checked.
+login_key_line() {
+  local f=$1 line
+  [ -f "$f" ] || die "login key $f is missing (LOGIN_PUBKEY_FILE in $CONF) — run '$(basename "$0") setup'"
+  [ "$(grep -c . "$f")" = 1 ] || die "login key $f must hold exactly one public key"
+  line=$(awk 'NF { print $1, $2; exit }' "$f")
+  case "$line" in
+    "ecdsa-sha2-nistp256 "*|"ssh-ed25519 "*|"ssh-rsa "*|"sk-ssh-ed25519@openssh.com "*|"sk-ecdsa-sha2-nistp256@openssh.com "*) ;;
+    *) die "login key $f is not a public key of a type this accepts" ;;
+  esac
+  case "${line#* }" in ''|*[!A-Za-z0-9+/=]*) die "login key $f does not look like a public key" ;; esac
+  printf '%s devbox-login\n' "$line"
+}
+
+# login_opts HOST — fill LOGIN_OPTS with the ssh options for a login as DEVBOX_USER, and
+# make sure the shared login is up. With no LOGIN_PUBKEY_FILE it is empty and nothing
+# happens. Otherwise: one background ssh connection, authenticated with the Touch ID key
+# (one touch), carries every later command; it closes LOGIN_REUSE seconds after the last
+# of them ends. It never forwards an agent (see login_fwd_opts).
+# Expand as ${LOGIN_OPTS[@]+"${LOGIN_OPTS[@]}"} (bash 3.2 with `set -u`).
+LOGIN_OPTS=()
+login_id_opts() {   # the identity half: which key, and from where
+  local pub=$LOGIN_PUBKEY_FILE
+  [ -f "$pub" ] || die "login key $pub is missing (LOGIN_PUBKEY_FILE in $CONF) — run '$(basename "$0") setup'"
+  if [ -f "${pub%.pub}" ] && [ "${pub%.pub}" != "$pub" ]; then
+    # A plain key file: no Touch ID. (Not IdentityAgent=none: ssh then drops forwarding too.)
+    LOGIN_OPTS=(-i "${pub%.pub}" -o IdentitiesOnly=yes)
+  else
+    [ -S "$TOUCHID_AGENT_SOCK" ] || die "the Touch ID key agent is not running ($TOUCHID_AGENT_SOCK) — open Secretive, or run: $(basename "$0") setup"
+    LOGIN_OPTS=(-i "$pub" -o "IdentityAgent=$TOUCHID_AGENT_SOCK" -o IdentitiesOnly=yes)
+  fi
+}
+login_opts() {
+  LOGIN_OPTS=()
+  [ -n "$LOGIN_PUBKEY_FILE" ] || return 0
+  local host=$1 cp="$HOME/.ssh/dbx-l-%C"
+  login_id_opts
+  # ssh keeps the first value it is given for an option, so the line that starts the
+  # shared login names ControlMaster before these do.
+  LOGIN_OPTS=("${LOGIN_OPTS[@]}" -o "ControlPath=$cp" -o ControlMaster=no)
+  ssh "${LOGIN_OPTS[@]}" -p "$SSH_PORT" -O check "$DEVBOX_USER@$host" >/dev/null 2>&1 && return 0
+  ( umask 077; mkdir -p "$HOME/.ssh" )
+  ssh -f -N -a -p "$SSH_PORT" \
+      -o ControlMaster=yes -o "ControlPersist=$LOGIN_REUSE" \
+      "${LOGIN_OPTS[@]}" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 \
+      "$DEVBOX_USER@$host" </dev/null >/dev/null
+}
+
+# login_fwd_opts — fill LOGIN_OPTS for a session that forwards the operator's agent to the
+# box (`devbox ssh`, and the repo pull in configure). With no LOGIN_PUBKEY_FILE that is
+# plain -A. With one, the session gets a connection of its own (one more touch) rather
+# than the shared login: sshd keeps a forwarded agent open for as long as the connection
+# lives, so forwarding over the shared one would leave the agent reachable on the box
+# after the session ended. What is forwarded is the operator's ordinary agent — never
+# the Touch ID agent.
+login_fwd_opts() {
+  LOGIN_OPTS=(-A)
+  [ -n "$LOGIN_PUBKEY_FILE" ] || return 0
+  login_id_opts
+  if [ -n "${SSH_AUTH_SOCK:-}" ]; then
+    LOGIN_OPTS=(-o "ForwardAgent=$SSH_AUTH_SOCK" "${LOGIN_OPTS[@]}" -o ControlPath=none)
+  else
+    LOGIN_OPTS=(-a "${LOGIN_OPTS[@]}" -o ControlPath=none)
+  fi
+}
+
+# login_enroll PUBFILE — on a box that exists: add the key to the login user's
+# authorized_keys over today's login, then prove a login with it and nothing else.
+# Prints "nobox" when there is no box yet, "ok" when proven; fails otherwise.
+# Call in a subshell, after load_conf, with LOGIN_PUBKEY_FILE still empty.
+login_enroll() {
+  local pub=$1 ip line
+  line=$(login_key_line "$pub")
+  ip=$(prov_ip 2>/dev/null || true)
+  [ -n "$ip" ] || { echo nobox; return 0; }
+  printf '%s\n' "$line" | ssh_box "$ip" '
+    set -e; umask 077; mkdir -p "$HOME/.ssh"; f="$HOME/.ssh/authorized_keys"; touch "$f"
+    IFS= read -r line; blob=${line#* }; blob=${blob%% *}
+    grep -qF -- "$blob" "$f" || printf "%s\n" "$line" >> "$f"' >&2 || return 1
+  LOGIN_PUBKEY_FILE=$pub
+  login_id_opts
+  ssh -a -p "$SSH_PORT" "${LOGIN_OPTS[@]}" -o ControlPath=none -o PreferredAuthentications=publickey \
+      -o StrictHostKeyChecking=yes -o ConnectTimeout=10 "$DEVBOX_USER@$ip" 'exit 0' </dev/null >&2 || return 1
+  echo ok
+}
+
+# login_close HOST — end the shared login now instead of waiting out LOGIN_REUSE.
+login_close() {
+  [ -n "$LOGIN_PUBKEY_FILE" ] || return 0
+  ssh -o "ControlPath=$HOME/.ssh/dbx-l-%C" -p "$SSH_PORT" -O exit "$DEVBOX_USER@$1" >/dev/null 2>&1 || true
+}
+
 # NON-forwarded ssh (no -A). Used to wait/verify/pin the host key, so the agent is
 # never exposed to an unverified host on first contact (M2). accept-new pins the key
 # on first use, then refuses a changed key thereafter.
 ssh_box() {
   local ip=$1; shift
+  login_opts "$ip" || return 255
   # -a: "non-forwarded" must not depend on the operator's own ssh config (a ForwardAgent
   # yes under Host * would otherwise hand the agent to every box this reaches, a
   # credential-free appliance included).
-  ssh -a -p "$SSH_PORT" \
+  ssh -a -p "$SSH_PORT" ${LOGIN_OPTS[@]+"${LOGIN_OPTS[@]}"} \
       -o StrictHostKeyChecking=accept-new \
       -o ConnectTimeout=10 \
       "$DEVBOX_USER@$ip" "$@"
@@ -357,10 +463,18 @@ cmd_ssh() {
   local ip; ip=$(prov_ip 2>/dev/null || true)
   [ -n "$ip" ] || { prov_ready; ip=$(prov_ip); }
   [ -n "$ip" ] || die "no box named '$DROPLET_NAME'"
-  ssh_box "$ip" 'exit 0'   # pin host key (no agent) before forwarding (M2); cross-shell no-op
+  # Pin the host key (no agent) before forwarding (M2); 'exit 0' is a cross-shell no-op.
+  # With a Touch ID login key each connection is a touch, so skip it once the key is pinned.
+  if [ -z "$LOGIN_PUBKEY_FILE" ] || ! ssh-keygen -F "[$ip]:$SSH_PORT" >/dev/null 2>&1; then
+    ssh_box "$ip" 'exit 0'
+  fi
   # A credential-free box never sees the operator's agent, interactive sessions included.
-  local fwd=-A; [ "$CREDENTIAL_FREE" = 1 ] && fwd=-a
-  exec ssh "$fwd" -p "$SSH_PORT" -o StrictHostKeyChecking=yes "$DEVBOX_USER@$ip"
+  if [ "$CREDENTIAL_FREE" = 1 ]; then
+    login_opts "$ip"
+    exec ssh -a -p "$SSH_PORT" ${LOGIN_OPTS[@]+"${LOGIN_OPTS[@]}"} -o StrictHostKeyChecking=yes "$DEVBOX_USER@$ip"
+  fi
+  login_fwd_opts
+  exec ssh "${LOGIN_OPTS[@]}" -p "$SSH_PORT" -o StrictHostKeyChecking=yes "$DEVBOX_USER@$ip"
 }
 
 # ---- admin user (hardware-key login + sudo; spec A7) -------------------------

@@ -70,7 +70,8 @@ os_configure() {
   git -C "$repotop" archive --format=tar.gz -o "$tarball" "$REPO_BRANCH" \
     || { rm -f "$tarball"; die "configure: 'git archive $REPO_BRANCH' failed (does the branch exist locally?)"; }
   # SFTP is binary-clean. Lands at the SSH default dir (the user home) as payload.tgz.
-  scp -q -P "$SSH_PORT" -o StrictHostKeyChecking=yes "$tarball" "$DEVBOX_USER@$host:payload.tgz" \
+  login_opts "$host"
+  scp -q -P "$SSH_PORT" ${LOGIN_OPTS[@]+"${LOGIN_OPTS[@]}"} -o StrictHostKeyChecking=yes "$tarball" "$DEVBOX_USER@$host:payload.tgz" \
     || { rm -f "$tarball"; die "configure: scp of payload failed"; }
   rm -f "$tarball"
   # Extract into REPO_DIR + run install.ps1 (cohesive script via win_ps). Unquoted heredoc:

@@ -387,6 +387,37 @@ with "run: devbox secrets open" while it is closed.
 - Opening with Touch ID is not available yet: the tool it needs does not install on
   macOS 14.
 
+## Touch ID to log in to the box (macOS)
+
+Optional. The CLI logs in as the login user with a key held by the Mac's Secure Enclave,
+so each login needs your finger and the key cannot be copied off the laptop.
+
+1. In Secretive, create a key named **`devbox-login`** with "Require Authentication".
+2. `devbox setup`. It adds the key to the box over today's login, logs in once with the
+   new key alone to prove it, and only then writes `LOGIN_PUBKEY_FILE` to the profile.
+
+**One touch covers a burst of commands.** The first command opens one login and the
+commands after it share that login; it closes `LOGIN_REUSE` seconds (default 120) after
+the last of them ends. So `devbox vault status` four times in a row is one touch.
+
+**A session that forwards your agent takes one more touch.** `devbox ssh`, and the repo
+pull inside `devbox configure`, get a connection of their own. sshd keeps a forwarded
+agent open for as long as its connection lives, so sharing the login would leave your
+agent reachable on the box for two minutes after the session ended. What is forwarded is
+your ordinary agent, never the Touch ID agent.
+
+What this does and does not do:
+
+- While a shared login is open, any program running as you on the laptop can use it
+  without a touch. That is the price of one touch per burst; lower `LOGIN_REUSE` to
+  shorten it.
+- **The keys that worked before still work.** Until the old key is taken out of the
+  box's `~/.ssh/authorized_keys`, Touch ID is a convenience, not a lock. Remove the old
+  key only after the new one has worked for a while, and keep the admin user as the way
+  back in.
+- Your own `ssh`, `scp` or editor connections do not go through this; only the `devbox`
+  CLI does.
+
 ## Machine identity — box-to-box SSH (unattended runs)
 
 A deployed devbox is sometimes the **operator** for *another* deployment: the Linux
