@@ -453,11 +453,15 @@ setup_step_admin() {
 # only names the key inside the Secure Enclave, and is useless on another machine.
 SETUP_TOUCH_PROVIDER=/usr/lib/ssh-keychain.dylib
 setup_touch_native() {   # true when this Mac can make and use such keys
+  local help
   [ "$(uname -s)" = Darwin ] && [ -f "$SETUP_TOUCH_PROVIDER" ] && [ -x /usr/bin/ssh-keygen ] \
-    && command -v sc_auth >/dev/null 2>&1 && sc_auth 2>&1 | grep -q 'create-ctk-identity'
+    && command -v sc_auth >/dev/null 2>&1 || return 1
+  # sc_auth with no arguments prints its usage and exits non-zero: read the text, not the status.
+  help=$(sc_auth 2>&1 || true)
+  case "$help" in *create-ctk-identity*) return 0 ;; *) return 1 ;; esac
 }
 setup_touch_fp() {       # $1 = label -> the key's SHA256 fingerprint, or nothing
-  sc_auth list-ctk-identities -t ssh 2>/dev/null | awk -v l="$1" 'NR > 1 && $4 == l { print $2; exit }'
+  sc_auth list-ctk-identities -t ssh 2>/dev/null | awk -v l="$1" 'NR > 1 && $4 == l && !seen { print $2; seen = 1 }'
 }
 # setup_touch_key LABEL HANDLE — make the key if there is none of that name, and write
 # its handle to HANDLE and HANDLE.pub. ssh-keygen can only export all such keys at once,
