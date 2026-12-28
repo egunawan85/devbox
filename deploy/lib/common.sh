@@ -185,6 +185,9 @@ login_opts() {
   LOGIN_OPTS=("${LOGIN_OPTS[@]}" -o "ControlPath=$cp" -o ControlMaster=no)
   ssh "${LOGIN_OPTS[@]}" -p "$SSH_PORT" -O check "$DEVBOX_USER@$host" >/dev/null 2>&1 && return 0
   ( umask 077; mkdir -p "$HOME/.ssh" )
+  # macOS's own prompt names only its helper ("ctkcard"), so say here what is asking.
+  [ -f "${LOGIN_PUBKEY_FILE%.pub}" ] && case "$(awk '{ print $1; exit }' "$LOGIN_PUBKEY_FILE")" in sk-*) ;; *) false ;; esac \
+    && printf 'Touch ID: devbox is logging in to %s as %s\n' "$host" "$DEVBOX_USER" >&2
   ssh -f -N -a -p "$SSH_PORT" \
       -o ControlMaster=yes -o "ControlPersist=$LOGIN_REUSE" \
       "${LOGIN_OPTS[@]}" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 \

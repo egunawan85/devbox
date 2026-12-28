@@ -369,6 +369,7 @@ vault_admin() {
 vault_admin_begin() {
   [ -z "${_VAULT_ADMIN_HOST:-}" ] || return 0
   _VAULT_ADMIN_HOST=$1
+  printf 'Touch ID: devbox is about to run vault commands on %s (vault admin key)\n' "$1" >&2
   # shellcheck disable=SC2064
   trap "ssh -o 'ControlPath=$HOME/.ssh/dbx-$$-%C' -p '$SSH_PORT' -O exit '$VAULTOP_USER@$1' >/dev/null 2>&1 || true" EXIT
 }
