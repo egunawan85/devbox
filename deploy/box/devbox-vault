@@ -1,0 +1,729 @@
+#!/usr/bin/python3 -I
+# Managed by devbox configure. Do not edit.
+"""devbox-vault -- the login user's only way to the box's stored secrets.
+
+Installed root-owned at /usr/local/sbin/devbox-vault. The login user reaches it through
+one sudo rule (called plainly, it calls itself through that rule) and cannot change it,
+its rules, its limits or its log. It reads OpenBao with a token the login user never
+sees, and enforces access to single keys itself (OpenBao policies cover whole entries).
+
+  check  [<entry> [key]]            set or not, and whether the shape is right
+  match  <entry> <key>              is this the stored value? (hidden input or stdin)
+  match  <entry> <key> --same-as <entry2> <key2>
+  run    <entry> [key...] -- <command>   only while the operator has allowed it
+  status                            what is allowed now, and until when
+  revoke [<entry>]                  close what is allowed (all of it, or one entry)
+
+The operator's side (allow / revoke / allowed) arrives through the vault admin login's
+forced command, as the vault operator user: op-allow, op-revoke, op-status.
+
+It never prints, logs or passes on a value, except into the environment (or the private
+file) of a command run under a live allowance. What that command then does with the
+value -- print it, save it, send it -- this helper cannot prevent.
+"""
+import base64, errno, fcntl, fnmatch, getpass, hmac, http.client, json, os, pwd, re
+import secrets as _secrets
+import selectors, shutil, signal, socket, sys, time
+
+CONF = "/etc/devbox/vault-helper.json"
+RULES = "/etc/devbox/vault-rules"
+ALLOW_DIR = "/run/devbox-vault/allow"
+STATE = "/var/lib/devbox-vault/match.json"
+LOG = "/var/log/devbox-vault/actions.log"
+SOCK = "/run/devbox-bao/bao.sock"
+TOKEN = "/var/lib/devbox-vaultop/app-token"
+SHM = "/dev/shm"
+CGROOT = "/sys/fs/cgroup"
+
+MAX_ALLOW = 8 * 3600          # the longest one allowance may last
+PER_VALUE_HOUR = 5            # wrong answers per stored value per hour
+ALL_HOUR = 20                 # wrong answers over everything per hour
+ALL_DAY = 60                  # ... and per day
+MASK_MIN = 6                  # shorter values are not hidden in output (too common)
+
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_.:-]{0,127}\Z")
+ENVNAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+FILEKEY = "__file__"
+
+
+def die(msg, code=2):
+    sys.stderr.write("devbox-vault: %s\n" % msg)
+    sys.exit(code)
+
+
+def load_conf():
+    try:
+        with open(CONF) as f:
+            c = json.load(f)
+        return c["mount"], c["login"], c["op"]
+    except Exception:
+        die("not set up on this box -- run: devbox configure --admin")
+
+
+MOUNT, LOGIN, OP = load_conf()
+
+
+def who():
+    """The role and name of the caller: ('login', name), ('op', name) or ('root', 'root')."""
+    euid = os.geteuid()
+    if euid == 0:
+        sudo_uid = os.environ.get("SUDO_UID", "")
+        if sudo_uid.isdigit() and int(sudo_uid) != 0:
+            if int(sudo_uid) != pwd.getpwnam(LOGIN).pw_uid:
+                die("only %s may use this" % LOGIN)
+            return "login", LOGIN
+        return "root", "root"
+    if euid == pwd.getpwnam(OP).pw_uid:
+        return "op", "operator"
+    if euid == pwd.getpwnam(LOGIN).pw_uid:
+        # Called plainly: go through the one sudo rule. Not exec -- this process stays as
+        # the parent, and its environment is what `run` hands to the command.
+        import subprocess
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        return sys.exit(subprocess.call(["/usr/bin/sudo", "-n", "/usr/local/sbin/devbox-vault"] + sys.argv[1:]))
+    die("only %s may use this" % LOGIN)
+
+
+def log(actor, act, entry="", key="", result=""):
+    """One line per action. Never a value or a candidate. No log, no action."""
+    line = json.dumps({"t": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "who": actor,
+                       "act": act, "entry": entry, "key": key, "result": result},
+                      separators=(",", ":")) + "\n"
+    try:
+        fd = os.open(LOG, os.O_WRONLY | os.O_APPEND)
+        try:
+            os.write(fd, line.encode())
+        finally:
+            os.close(fd)
+    except OSError:
+        die("cannot write the log (%s) -- refusing to go on" % LOG, 1)
+
+
+# ---- OpenBao -----------------------------------------------------------------
+class _Unix(http.client.HTTPConnection):
+    def connect(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(10)
+        s.connect(SOCK)
+        self.sock = s
+
+
+def bao(method, path):
+    try:
+        with open(TOKEN) as f:
+            tok = f.read().strip()
+    except OSError:
+        die("the box has no vault token -- ask the operator to run: devbox vault unseal", 1)
+    try:
+        c = _Unix("bao")
+        c.request(method, "/v1/" + path, headers={"X-Vault-Token": tok})
+        r = c.getresponse()
+        body = r.read()
+        c.close()
+    except OSError:
+        die("the vault is not running", 1)
+    finally:
+        tok = None
+    if r.status == 503:
+        die("the vault is sealed -- ask the operator to run: devbox vault unseal", 1)
+    if r.status == 403:
+        die("the box's vault token is not accepted -- ask the operator to run: devbox vault unseal", 1)
+    if r.status == 404:
+        return None
+    if r.status != 200:
+        die("the vault answered %d" % r.status, 1)
+    return json.loads(body)
+
+
+def read_entry(entry):
+    """The entry's keys and values (all strings), or None when there is no such entry."""
+    j = bao("GET", "%s/data/%s" % (MOUNT, entry))
+    if j is None or not isinstance(j.get("data", {}).get("data"), dict):
+        return None
+    return {str(k): ("" if v is None else str(v)) for k, v in j["data"]["data"].items()}
+
+
+def list_entries():
+    j = bao("LIST", "%s/metadata" % MOUNT)
+    return sorted(j["data"]["keys"]) if j else []
+
+
+def value_bytes(data, key):
+    """What a key holds, as bytes. A file entry's content is stored in base64."""
+    v = data[key]
+    if key == FILEKEY:
+        try:
+            return base64.b64decode(v, validate=True)
+        except Exception:
+            return v.encode()
+    return v.encode()
+
+
+def need_name(s, what="entry"):
+    if not NAME.match(s or ""):
+        die("bad %s name" % what)
+    return s
+
+
+def need_key(s):
+    if not KEY.match(s or ""):
+        die("bad key name")
+    return s
+
+
+# ---- check ---------------------------------------------------------------------
+def _is_json(s):
+    try:
+        json.loads(s)
+        return True
+    except Exception:
+        return False
+
+
+def _is_b64(s):
+    try:
+        return bool(s) and bool(base64.b64decode(s, validate=True) or True)
+    except Exception:
+        return False
+
+
+SHAPES = {
+    "nonempty": lambda s, a: bool(s.strip()),
+    "int": lambda s, a: re.fullmatch(r"-?[0-9]+", s) is not None,
+    "bool": lambda s, a: s.lower() in ("true", "false", "0", "1", "yes", "no"),
+    "url": lambda s, a: re.fullmatch(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s]+", s) is not None,
+    "https-url": lambda s, a: re.fullmatch(r"https://[^\s]+", s) is not None,
+    "host": lambda s, a: re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?", s) is not None,
+    "email": lambda s, a: re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", s) is not None,
+    "uuid": lambda s, a: re.fullmatch(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", s) is not None,
+    "hex": lambda s, a: re.fullmatch(r"([0-9a-fA-F]{2})+", s) is not None,
+    "base64": lambda s, a: _is_b64(s),
+    "json": lambda s, a: _is_json(s),
+    "pem": lambda s, a: re.search(r"-----BEGIN [A-Z0-9 ]+-----[\s\S]+-----END [A-Z0-9 ]+-----", s) is not None,
+    "len": lambda s, a: _len_ok(s, a),
+    "oneof": lambda s, a: s in [x for x in a.split(",") if x],
+    "regex": lambda s, a: re.fullmatch(a, s) is not None,
+}
+
+
+def _len_ok(s, a):
+    m = re.fullmatch(r"([0-9]+)-([0-9]+)", a.strip())
+    return bool(m) and int(m.group(1)) <= len(s) <= int(m.group(2))
+
+
+def load_rules():
+    """Lines of: <entry pattern> <key pattern> <shape> [argument]. First match wins."""
+    out = []
+    try:
+        with open(RULES) as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                p = line.split(None, 3)
+                if len(p) >= 3 and p[2] in SHAPES:
+                    out.append((p[0], p[1], p[2], p[3] if len(p) > 3 else ""))
+    except OSError:
+        pass
+    return out
+
+
+def shape_of(rules, entry, key, raw):
+    for ep, kp, shape, arg in rules:
+        if fnmatch.fnmatchcase(entry, ep) and fnmatch.fnmatchcase(key, kp):
+            try:
+                text = raw.decode()
+            except UnicodeDecodeError:
+                return shape, False
+            try:
+                return shape, bool(SHAPES[shape](text, arg))
+            except Exception:
+                return shape, False
+    return None, None
+
+
+def cmd_check(actor, args):
+    if not args:
+        for e in list_entries():
+            print(e)
+        log(actor, "check", "*", "", "listed")
+        return 0
+    entry = need_name(args[0])
+    key = need_key(args[1]) if len(args) > 1 else None
+    if len(args) > 2:
+        die("usage: devbox-vault check [<entry> [key]]")
+    data = read_entry(entry)
+    if data is None:
+        print("%s: no such entry" % entry)
+        log(actor, "check", entry, key or "", "no such entry")
+        return 1
+    rules = load_rules()
+    keys = [key] if key else sorted(data)
+    bad = 0
+    for k in keys:
+        if k not in data:
+            state = "not set"
+            bad += 1
+        else:
+            raw = value_bytes(data, k)
+            if not raw:
+                state = "empty"
+                bad += 1
+            else:
+                shape, good = shape_of(rules, entry, k, raw)
+                if shape is None:
+                    state = "set (no shape rule)"
+                elif good:
+                    state = "set, shape ok (%s)" % shape
+                else:
+                    state = "set, shape WRONG (%s)" % shape
+                    bad += 1
+        print("%-40s %s" % (k, state))
+        log(actor, "check", entry, k, state)
+    return 1 if bad else 0
+
+
+# ---- match ---------------------------------------------------------------------
+def _limits(wrong, ids, now):
+    """Why this try is refused (text), or None. `wrong` is [[time, id], ...]."""
+    hour = [w for w in wrong if w[0] > now - 3600]
+    for i in ids:
+        mine = sorted(w[0] for w in hour if w[1] == i)
+        if len(mine) >= PER_VALUE_HOUR:
+            return "too many wrong tries for this value -- try again in %d min" % ((mine[0] + 3600 - now) // 60 + 1)
+    if len(hour) >= ALL_HOUR:
+        return "too many wrong tries this hour -- try again in %d min" % ((min(w[0] for w in hour) + 3600 - now) // 60 + 1)
+    if len(wrong) >= ALL_DAY:
+        return "too many wrong tries today -- try again in %d h" % ((min(w[0] for w in wrong) + 86400 - now) // 3600 + 1)
+    return None
+
+
+def cmd_match(actor, args):
+    usage = "usage: devbox-vault match <entry> <key> [--same-as <entry2> <key2>]"
+    if len(args) == 2:
+        other = None
+    elif len(args) == 5 and args[2] == "--same-as":
+        other = (need_name(args[3]), need_key(args[4]))
+    else:
+        die(usage)
+    entry, key = need_name(args[0]), need_key(args[1])
+    ids = ["%s/%s" % (entry, key)] + (["%s/%s" % other] if other else [])
+    label = key + ((" = %s/%s" % other) if other else "")
+
+    def stored(e, k):
+        d = read_entry(e)
+        if d is None or k not in d:
+            print("%s/%s: not set" % (e, k))
+            log(actor, "match", entry, label, "not set")
+            sys.exit(2)
+        return value_bytes(d, k)
+
+    # The limits live in a root-owned file, so they outlast a restart; the lock makes
+    # two tries at once count as two.
+    fd = os.open(STATE, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        now = int(time.time())
+        try:
+            wrong = json.loads(os.read(fd, 1 << 20) or b"[]")
+        except Exception:
+            wrong = []
+        wrong = [w for w in wrong if isinstance(w, list) and len(w) == 2 and w[0] > now - 86400]
+        why = _limits(wrong, ids, now)
+        if why:
+            print(why)
+            log(actor, "match", entry, label, "refused: limit")
+            return 3
+        a = stored(entry, key)
+        if other:
+            b = stored(*other)
+        elif sys.stdin.isatty():
+            b = getpass.getpass("value to compare (hidden): ").encode()
+        else:
+            b = sys.stdin.buffer.read((1 << 20) + 1)
+            if len(b) > 1 << 20:
+                die("that is too long to compare")
+            if b.endswith(b"\n"):
+                b = b[:-1]
+        same = hmac.compare_digest(a, b)
+        a = b = None
+        if not same:
+            wrong += [[now, i] for i in ids]
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.ftruncate(fd, 0)
+            os.write(fd, json.dumps(wrong).encode())
+            os.fsync(fd)
+        log(actor, "match", entry, label, "yes" if same else "no")
+        print("yes" if same else "no")
+        return 0 if same else 1
+    finally:
+        os.close(fd)
+
+
+# ---- allowances ------------------------------------------------------------------
+def boot_id():
+    with open("/proc/sys/kernel/random/boot_id") as f:
+        return f.read().strip()
+
+
+def allowances():
+    """Live allowances, as dicts. A reboot empties /run; the boot id is a second check."""
+    out, now, boot = [], time.time(), boot_id()
+    try:
+        names = os.listdir(ALLOW_DIR)
+    except OSError:
+        return out
+    for n in names:
+        p = os.path.join(ALLOW_DIR, n)
+        try:
+            with open(p) as f:
+                a = json.load(f)
+            if a["boot"] != boot or a["expires"] <= now or not NAME.match(a["entry"]):
+                raise ValueError
+            a["path"] = p
+            out.append(a)
+        except Exception:
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+    return sorted(out, key=lambda a: (a["entry"], a["expires"]))
+
+
+def covering(entry, keys):
+    """The live allowance (latest to expire) that covers entry and all of keys, or None.
+    With no keys asked for, any allowance for the entry will do: the caller then uses
+    exactly what that allowance names."""
+    best = None
+    for a in allowances():
+        if a["entry"] != entry:
+            continue
+        if keys and a["keys"] is not None and not set(keys) <= set(a["keys"]):
+            continue
+        if best is None or a["expires"] > best["expires"]:
+            best = a
+    return best
+
+
+def show_allowed():
+    now = time.time()
+    al = allowances()
+    if not al:
+        print("nothing is allowed right now")
+    for a in al:
+        left = int(a["expires"] - now)
+        what = "whole entry" if a["keys"] is None else "keys: " + " ".join(a["keys"])
+        print("%-32s %-40s %dm%02ds left" % (a["entry"], what, left // 60, left % 60))
+    return al
+
+
+def cmd_status(actor, args):
+    j = None
+    try:
+        c = _Unix("bao")
+        c.request("GET", "/v1/sys/seal-status")
+        j = json.loads(c.getresponse().read())
+        c.close()
+    except Exception:
+        pass
+    print("vault: %s" % ("not running" if j is None else "sealed" if j.get("sealed") else "open"))
+    show_allowed()
+    return 0
+
+
+def do_revoke(actor, args):
+    entry = need_name(args[0]) if args else None
+    n = 0
+    for a in allowances():
+        if entry is None or a["entry"] == entry:
+            try:
+                os.unlink(a["path"])
+                n += 1
+            except OSError as e:
+                die("could not revoke %s: %s" % (a["entry"], e.strerror), 1)
+    log(actor, "revoke", entry or "*", "", "%d closed" % n)
+    print("revoked: %d allowance(s) closed" % n)
+    return 0
+
+
+def op_allow(actor, args):
+    # op-allow <entry> <seconds> [key...]
+    if len(args) < 2 or not args[1].isdigit():
+        die("usage: allow <entry> <seconds> [key...]")
+    entry, secs = need_name(args[0]), int(args[1])
+    keys = [need_key(k) for k in args[2:]]
+    if not 1 <= secs <= MAX_ALLOW:
+        die("the time must be between 1 second and 8 hours")
+    data = read_entry(entry)
+    if data is None:
+        log(actor, "allow", entry, " ".join(keys), "refused: no such entry")
+        die("no such entry: %s" % entry, 1)
+    missing = [k for k in keys if k not in data]
+    if missing:
+        log(actor, "allow", entry, " ".join(keys), "refused: no such key")
+        die("entry %s has no key: %s" % (entry, " ".join(missing)), 1)
+    a = {"entry": entry, "keys": keys or None, "expires": int(time.time()) + secs,
+         "boot": boot_id(), "made": int(time.time())}
+    name = "%d-%s" % (a["made"], _secrets.token_hex(4))
+    tmp = os.path.join(ALLOW_DIR, "." + name)
+    with open(tmp, "w") as f:
+        json.dump(a, f)
+    os.rename(tmp, os.path.join(ALLOW_DIR, name))
+    log(actor, "allow", entry, " ".join(keys) or "*", "%ds" % secs)
+    print("allowed: %s (%s) for %ds" % (entry, "whole entry" if not keys else " ".join(keys), secs))
+    return 0
+
+
+# ---- run -------------------------------------------------------------------------
+class Masker:
+    """Replaces exact values in a stream, including ones split across two reads."""
+
+    def __init__(self, values):
+        self.vals = sorted({v for v in values if len(v) >= MASK_MIN}, key=len, reverse=True)
+        self.buf = b""
+
+    def feed(self, data):
+        self.buf += data
+        for v in self.vals:
+            self.buf = self.buf.replace(v, b"***")
+        hold = 0   # keep back a tail that could be the start of a value
+        longest = max((len(v) for v in self.vals), default=1) - 1
+        for i in range(max(0, len(self.buf) - longest), len(self.buf)):
+            tail = self.buf[i:]
+            if any(v.startswith(tail) for v in self.vals):
+                hold = len(self.buf) - i
+                break
+        out, self.buf = self.buf[:len(self.buf) - hold], self.buf[len(self.buf) - hold:]
+        return out
+
+    def flush(self):
+        out, self.buf = self.buf, b""
+        return out
+
+
+def caller_env(uid):
+    """The environment of the login user's process that called us (through sudo)."""
+    pid = os.getppid()
+    for _ in range(8):
+        try:
+            if os.stat("/proc/%d" % pid).st_uid == uid:
+                with open("/proc/%d/environ" % pid, "rb") as f:
+                    raw = f.read()
+                env = {}
+                for item in raw.split(b"\0"):
+                    k, sep, v = item.partition(b"=")
+                    if sep and k:
+                        env[os.fsdecode(k)] = os.fsdecode(v)
+                return env
+            with open("/proc/%d/stat" % pid) as f:
+                pid = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+        if pid <= 1:
+            break
+    pw = pwd.getpwuid(uid)
+    return {"HOME": pw.pw_dir, "USER": pw.pw_name, "LOGNAME": pw.pw_name, "SHELL": pw.pw_shell,
+            "PATH": "/usr/local/bin:/usr/bin:/bin"}
+
+
+def cmd_run(actor, args):
+    if "--" not in args:
+        die("usage: devbox-vault run <entry> [key...] -- <command>")
+    cut = args.index("--")
+    head, cmd = args[:cut], args[cut + 1:]
+    if not head or not cmd:
+        die("usage: devbox-vault run <entry> [key...] -- <command>")
+    entry, keys = need_name(head[0]), [need_key(k) for k in head[1:]]
+    label = " ".join(keys) or "*"
+    a = covering(entry, keys)
+    if a is None:
+        log(actor, "run", entry, label, "refused: not allowed")
+        die("not allowed: %s -- the operator opens it with: devbox vault allow %s" % (entry, entry), 3)
+    data = read_entry(entry)
+    if data is None:
+        die("no such entry: %s" % entry, 1)
+    use = keys or (a["keys"] if a["keys"] is not None else sorted(data))
+    missing = [k for k in use if k not in data]
+    if missing:
+        die("entry %s has no key: %s" % (entry, " ".join(missing)), 1)
+
+    pw = pwd.getpwnam(LOGIN)
+    env = caller_env(pw.pw_uid)
+    hide, tmpdir = [], None
+    for k in use:
+        raw = value_bytes(data, k)
+        if k == FILEKEY:
+            # A whole file: private, in memory, gone when the command ends.
+            tmpdir = os.path.join(SHM, "devbox-vault-run.%s" % _secrets.token_hex(8))
+            os.mkdir(tmpdir, 0o700)
+            path = os.path.join(tmpdir, entry)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            os.write(fd, raw)
+            os.close(fd)
+            os.chown(path, pw.pw_uid, pw.pw_gid)
+            os.chown(tmpdir, pw.pw_uid, pw.pw_gid)
+            env["DEVBOX_SECRET_FILE"] = path
+            hide.append(raw)
+            hide += [ln.strip() for ln in raw.splitlines() if len(ln.strip()) >= 20]
+        elif ENVNAME.match(k):
+            env[k] = raw.decode(errors="surrogateescape")
+            hide.append(raw)
+        else:
+            sys.stderr.write("devbox-vault: key %s cannot be an environment variable -- left out\n" % k)
+    data = None
+    log(actor, "run", entry, label, "started: %s" % os.path.basename(cmd[0])[:60])
+
+    # A cgroup of its own, so that the command AND everything it starts can be stopped.
+    cg = os.path.join(CGROOT, "devbox-vault-run-%d" % os.getpid())
+    try:
+        os.mkdir(cg)
+    except OSError:
+        cg = None
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = pw.pw_dir
+    go_r, go_w = os.pipe()
+    out_r, out_w = os.pipe()
+    err_r, err_w = os.pipe()
+    groups = os.getgrouplist(pw.pw_name, pw.pw_gid)
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.close(go_w)
+            os.read(go_r, 1)                      # wait until we are in the cgroup
+            os.setsid()
+            os.dup2(out_w, 1)
+            os.dup2(err_w, 2)
+            for fd in (go_r, out_r, out_w, err_r, err_w):
+                os.close(fd)
+            os.setgroups(groups)
+            os.setgid(pw.pw_gid)
+            os.setuid(pw.pw_uid)
+            os.umask(0o022)
+            try:
+                os.chdir(cwd)
+            except OSError:
+                os.chdir(pw.pw_dir)
+            os.execvpe(cmd[0], cmd, env)
+        except BaseException as e:
+            os.write(2, ("devbox-vault: cannot run %s: %s\n" % (cmd[0], e)).encode())
+        os._exit(127)
+    env = None
+    for fd in (go_r, out_w, err_w):
+        os.close(fd)
+    if cg:
+        try:
+            with open(os.path.join(cg, "cgroup.procs"), "w") as f:
+                f.write(str(pid))
+        except OSError:
+            cg = None
+    os.close(go_w)                                # releases the child
+
+    def stop_all(sig=signal.SIGKILL):
+        if cg and sig == signal.SIGKILL:
+            try:
+                with open(os.path.join(cg, "cgroup.kill"), "w") as f:
+                    f.write("1")
+            except OSError:
+                pass
+        try:
+            os.killpg(pid, sig)
+        except OSError:
+            pass
+
+    def passing(signum, frame):
+        try:
+            os.killpg(pid, signum)
+        except OSError:
+            pass
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+        signal.signal(s, passing)
+
+    sel = selectors.DefaultSelector()
+    streams = {out_r: (sys.stdout.buffer, Masker(hide)), err_r: (sys.stderr.buffer, Masker(hide))}
+    for fd in streams:
+        sel.register(fd, selectors.EVENT_READ)
+    status, why, ended_at = None, None, None
+    while streams:
+        for k, _ in sel.select(0.5):
+            dst, m = streams[k.fd]
+            try:
+                chunk = os.read(k.fd, 65536)
+            except OSError as e:
+                if e.errno == errno.EINTR:
+                    continue
+                chunk = b""
+            if chunk:
+                dst.write(m.feed(chunk))
+                dst.flush()
+            else:
+                dst.write(m.flush())
+                dst.flush()
+                sel.unregister(k.fd)
+                os.close(k.fd)
+                del streams[k.fd]
+        if status is None:
+            try:
+                done, st = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                done, st = pid, 0
+            if done:
+                status, ended_at = st, time.time()
+        if status is None and why is None:
+            if time.time() >= a["expires"]:
+                why = "the allowed time is over"
+            elif not os.path.exists(a["path"]):
+                why = "the allowance was revoked"
+            if why:
+                stop_all(signal.SIGTERM)
+                time.sleep(2)
+                stop_all()
+        # The command itself is done: whatever it left running goes too, and with it
+        # the last holders of our output pipes.
+        if ended_at and streams and time.time() - ended_at > 1:
+            stop_all()
+            ended_at = time.time() + 3600
+    if status is None:
+        _, status = os.waitpid(pid, 0)
+    stop_all()
+    if tmpdir:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    if cg:
+        for _ in range(20):
+            try:
+                os.rmdir(cg)
+                break
+            except OSError:
+                time.sleep(0.1)
+    if why:
+        sys.stderr.write("devbox-vault: stopped -- %s\n" % why)
+        log(actor, "run", entry, label, "stopped: " + why)
+        return 124
+    code = os.waitstatus_to_exitcode(status)
+    log(actor, "run", entry, label, "ended: %d" % code)
+    return code if code >= 0 else 128 - code
+
+
+def main():
+    args = sys.argv[1:]
+    cmd = args[0] if args else ""
+    role, actor = who()
+    os.umask(0o077)
+    login_cmds = {"check": cmd_check, "match": cmd_match, "run": cmd_run,
+                  "status": cmd_status, "revoke": do_revoke}
+    op_cmds = {"op-allow": op_allow, "op-revoke": do_revoke, "op-status": cmd_status}
+    if role == "op" and cmd in op_cmds:
+        return op_cmds[cmd](actor, args[1:])
+    if role in ("login", "root") and cmd in login_cmds:
+        return login_cmds[cmd](actor, args[1:])
+    sys.stderr.write(__doc__.split("\n\n")[2] + "\n" if role != "op" else "allow | revoke | allowed\n")
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

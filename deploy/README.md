@@ -359,6 +359,84 @@ Nothing is deleted by the move. Remove these yourself, once you are satisfied:
 | Unseal key and root token | `vault-keys.json` on the laptop | after it is in your password manager |
 | Provider snapshots | the provider's account | after a rekey; they hold the vault data and tokens |
 
+## `devbox-vault` — working with secrets without reading them
+
+Comes with the locked vault (`configure --admin` installs it). On the box, the login
+user — AI sessions included — has one command for stored settings. It is root-owned,
+reached through one sudo rule, and never hands out a vault token.
+
+```sh
+devbox-vault check                         # the entry names
+devbox-vault check example-web             # each key: set / empty, and whether its shape is right
+devbox-vault check example-web DB_URL      # one key
+devbox-vault match example-web API_KEY     # "is this the stored value?" — asks for it hidden, or reads stdin
+devbox-vault match example-web API_KEY --same-as example-api API_KEY   # are two stored values equal?
+devbox-vault run example-web -- npm start  # run a command with the values in its environment
+devbox-vault run example-web DB_URL -- ./migrate.sh    # ...or with only the keys named
+devbox-vault status                        # what is allowed now, and for how long
+devbox-vault revoke [entry]                # close what is allowed (anyone may close)
+```
+
+**`check`** uses shape rules that come from your laptop; a caller cannot supply a
+pattern. Put them in `~/.config/devbox/<profile>/vault-rules`, one per line, and run
+`devbox configure --admin`:
+
+```
+# <entry pattern>   <key pattern>   <shape> [argument]      (first match wins; * and ? allowed)
+example-web         DB_URL          url
+example-*           PORT            int
+example-web         MODE            oneof dev,prd
+*.cert.pem          __file__        pem
+```
+
+Shapes: `nonempty int bool url https-url host email uuid hex base64 json pem`,
+`len MIN-MAX`, `oneof a,b,c`, `regex PATTERN` (a full match).
+
+**`match`** answers yes or no and nothing else. The candidate is never taken from the
+command line. Wrong answers are limited: 5 per stored value per hour, 20 per hour and 60
+per day over everything. The count is kept in a root-only file, so a restart does not
+reset it.
+
+**`run`** works only while you have allowed it, from the laptop:
+
+```sh
+devbox vault allow example-web             # every key of the entry, for 15 minutes
+devbox vault allow example-web DB_URL 2h   # one key, for 2 hours (90s, 15m, 2h; 8h at most)
+devbox vault allowed                       # what is open now
+devbox vault revoke [entry]                # close it early
+devbox vault log [lines]                   # the action log
+```
+
+`allow` prints the exact request, then asks for the vault admin key — a touch every
+time. Inside `run`:
+
+- each key becomes an environment variable of the command; a whole-file entry becomes a
+  private in-memory file whose path is in `DEVBOX_SECRET_FILE`, removed when the command
+  ends;
+- the command runs as the login user, in the folder and with the environment it was
+  called from;
+- exact values (6 characters or longer) are replaced by `***` in what it prints;
+- when the time is up or you revoke, the command and everything it started are stopped;
+  whatever it left running in the background is stopped when it ends;
+- a restart of the box closes everything that was allowed.
+
+**What it cannot prevent.** A command run under an allowance has the value. It can
+print it in another form (reversed, encoded), save it to a file, or send it somewhere.
+Allow only the keys a command needs, for as long as it needs them, and read what you are
+about to let run.
+
+**The log.** `/var/log/devbox-vault/actions.log` gets one line for every check, match,
+run, allow and revoke: when, who, which entry and key, and the result. Never a value or
+a candidate. It is root-owned and append-only (`chattr +a`): the login user can read it
+but not change it, and the helpers themselves can only add lines.
+
+**Everyday development without linked `.env` files.** Today the linked files are still
+there. After the final lock-out they are gone, and the pattern becomes: ask for an
+allowance, then `devbox-vault run <entry> -- <your command>`. Checking that a setting is
+present and well-formed needs no allowance.
+
+As with the rest: **not a barrier while the login user has sudo or docker.**
+
 ## The protected secrets folder (macOS)
 
 `~/.config/devbox` holds the master copies: every profile's secret files, `secrets.map`

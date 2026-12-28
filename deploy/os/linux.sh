@@ -479,6 +479,7 @@ admin_root_body() {
   echo '('; operator_tools_script; echo ')'
   if admin_enabled; then echo '('; admin_box_script; echo ')'; fi
   if vaultlock_enabled; then echo '('; vaultlock_box_script; echo ')'; fi
+  if vaulthelper_enabled; then echo '('; vaulthelper_box_script; echo ')'; fi
 }
 admin_root_script() { # -> stdout: the body, then the lines that record its fingerprint
   local body hash

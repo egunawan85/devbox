@@ -207,7 +207,11 @@ case "$cmd" in
     BAO_TOKEN="$(cat "$TOK")" bao kv put -mount="$mount" "$proj" - >/dev/null
     echo "loaded $mount/$proj"
     ;;
-  *) echo "devbox-vault-admin: status | unseal | mint | renew | load <mount> <project>" >&2; exit 2 ;;
+  # What the login user's commands may use, and for how long (see devbox-vault).
+  allow)   exec /usr/local/sbin/devbox-vault op-allow "$@" ;;
+  revoke)  exec /usr/local/sbin/devbox-vault op-revoke "$@" ;;
+  allowed) exec /usr/local/sbin/devbox-vault op-status ;;
+  *) echo "devbox-vault-admin: status | unseal | mint | renew | load <mount> <project> | allow <entry> <seconds> [key...] | revoke [entry] | allowed" >&2; exit 2 ;;
 esac
 HELPER
 
@@ -316,9 +320,13 @@ vault_box_locked() {
 vault_admin() {
   local host=$1; shift
   local pub=$VAULT_ADMIN_PUBKEY_FILE
-  set -- -a -T -p "$SSH_PORT" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 \
-         -o ControlMaster=auto -o "ControlPath=$HOME/.ssh/dbx-$$-%C" -o ControlPersist=60 \
-         "$VAULTOP_USER@$host" "$@"
+  # VAULT_ADMIN_FRESH=1: a connection of its own, so this one call needs its own touch.
+  if [ "${VAULT_ADMIN_FRESH:-0}" = 1 ]; then
+    set -- -o ControlPath=none "$VAULTOP_USER@$host" "$@"
+  else
+    set -- -o ControlMaster=auto -o "ControlPath=$HOME/.ssh/dbx-$$-%C" -o ControlPersist=60 "$VAULTOP_USER@$host" "$@"
+  fi
+  set -- -a -T -p "$SSH_PORT" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 "$@"
   if [ -f "${pub%.pub}" ] && [ "${pub%.pub}" != "$pub" ]; then
     set -- -i "${pub%.pub}" -o IdentityAgent=none "$@"
   else

@@ -118,6 +118,18 @@ Each requirement is observable — you can check whether a given box satisfies i
   never outlives its session; the Touch ID agent itself is never forwarded. `devbox
   setup` enrols the key on an existing box and proves a login with it before switching
   the profile. Earlier keys stay authorized until the operator removes them.
+- **A11** _Optional, with A8._ **`devbox-vault`.** One root-owned command the login user
+  reaches through one sudo rule; it reads OpenBao with a token the login user never
+  holds. `check` (set / shape, by rules delivered from the operator machine), `match`
+  (yes/no; candidate never on the command line; 5 wrong per value per hour, 20 per hour
+  and 60 per day overall, kept across restarts), `run` (values in the command's
+  environment, only under a live allowance; exact values hidden in output; the command
+  and its children stopped at expiry or revoke), `status`, `revoke`. Allowances are made
+  from the operator machine with the vault admin key (`devbox vault allow <entry>
+  [key...] [time]`, default 15 minutes, 8 hours at most), live in `/run`, and do not
+  survive a restart. Every action is one line, without values, in a root-owned
+  append-only log. A command run under an allowance holds the value and can leak it;
+  the helper cannot prevent that.
 
 ## C — Claude configuration
 

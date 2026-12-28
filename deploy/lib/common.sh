@@ -1049,7 +1049,10 @@ cmd_vault() {
   load_conf   # sets VAULT_MOUNT / SECRETS_DIR / VAULT_KEYS_FILE defaults
   [ "$CREDENTIAL_FREE" = 1 ] && die "profile '$DEVBOX_PROFILE' is credential-free — it has no vault, by design"
   local action=${1:-}; shift || true
-  [ "$action" = status ] || secrets_need_open   # everything else reads the keys file or the secret files
+  case "$action" in
+    status|allow|revoke|allowed|log) ;;
+    *) secrets_need_open ;;   # everything else reads the keys file or the secret files
+  esac
   case "$action" in
     up)      vault_up ;;
     init)    vault_init ;;
@@ -1058,7 +1061,11 @@ cmd_vault() {
     refresh) vault_refresh "$@" ;;
     status)  vault_status ;;
     migrate) vault_migrate "$@" ;;
-    *) die "usage: $(basename "$0") vault up | init | unseal | load <project> | refresh [project] | status | migrate [--undo]" ;;
+    allow)   vault_allow "$@" ;;
+    revoke)  vault_revoke "$@" ;;
+    allowed) vault_allowed ;;
+    log)     vault_log "$@" ;;
+    *) die "usage: $(basename "$0") vault up | init | unseal | load <project> | refresh [project] | status | migrate [--undo] | allow <entry> [key...] [time] | revoke [entry] | allowed | log [lines]" ;;
   esac
 }
 
@@ -1081,7 +1088,7 @@ cmd_toolchain() {
   log "toolchain install complete"
 }
 
-usage() { sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; }
 
 main() {
   # Global flags before the subcommand: -p/--profile selects the target (default 'linux').
