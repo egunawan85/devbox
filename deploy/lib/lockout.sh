@@ -280,7 +280,13 @@ lockout_cmd() {
       *) die "usage: $(basename "$0") admin lockout [--check | --undo] [--deploys-confirmed] [--tests-without-docker] [--keep-agent-forwarding]" ;;
     esac
   done
-  lockout_enabled || die "lockout needs the admin user and the locked vault on this profile — run: $(basename "$0") setup"
+  # The way back needs only the admin user: it must not be refused over a vault key the
+  # profile on this machine lacks (a box locked out from another profile or machine).
+  if [ "$mode" = undo ]; then
+    admin_enabled || die "lockout --undo needs the admin user on this profile — run: $(basename "$0") setup"
+  else
+    lockout_enabled || die "lockout needs the admin user and the locked vault on this profile — run: $(basename "$0") setup"
+  fi
   if [ "$mode" != check ]; then
     [ -t 0 ] || die "admin lockout must be run on a terminal"
     if [ "$mode" = apply ]; then

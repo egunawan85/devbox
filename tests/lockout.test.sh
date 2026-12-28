@@ -99,6 +99,13 @@ conf <<EOT
 VAULT_ADMIN_PUBKEY_FILE="$H/.ssh/devbox_vault_admin.pub"
 EOT
 s=$(render lockout_cmd 192.0.2.1 --check); check "a profile without an admin user is refused" 'has "$s" "needs the admin user"' "$s"
+s=$(render lockout_cmd 192.0.2.1 --undo); check "so is --undo without an admin user" 'has "$s" "--undo needs the admin user"' "$s"
+conf <<EOT
+ADMIN_USER=ghost
+ADMIN_PUBKEY_FILES="$H/.ssh/id_ghost.pub"
+EOT
+s=$(render lockout_cmd 192.0.2.1 --undo </dev/null); check "--undo is not refused for a missing vault key" 'has "$s" "must be run on a terminal"' "$s"
+s=$(render lockout_cmd 192.0.2.1 --check); check "the lock-out itself still needs the locked vault" 'has "$s" "needs the admin user and the locked vault"' "$s"
 
 echo
 echo "lockout: $pass passed, $fail failed"
