@@ -611,6 +611,13 @@ devbox secrets close     # eject it
 devbox secrets status
 ```
 
+**It closes itself.** Thirty minutes after it was opened, or last used by a devbox command
+that reads it, a small background watcher closes the folder. It never forces: while a
+program still has a file in it open (an editor, a terminal sitting in the folder) it
+waits and tries again, so an unsaved edit is not lost. `devbox secrets status` shows the
+time. `DEVBOX_SECRETS_AUTOCLOSE=<minutes>` in your shell profile changes it; `0` turns it
+off.
+
 The image is `~/.config/devbox.sparseimage` (AES-256) and it opens **at**
 `~/.config/devbox`, so open it is the same folder: edit, add, delete and search as before.
 Closed, the folder is empty and the image is one scrambled file that is safe to copy

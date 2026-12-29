@@ -20,12 +20,49 @@
 # until the operator removes it. Commands that read the folder (vault …, configure, up)
 # stop with "run: devbox secrets open" while it is closed, instead of seeing an empty one.
 #
+# It closes itself: DEVBOX_SECRETS_AUTOCLOSE minutes (default 30; 0 = never) after it was
+# opened or last used by a devbox command that reads it. A small background watcher does
+# this; it never forces: while a program still has a file in it open, it waits and
+# tries again, so an unsaved edit is not lost.
+#
 # What it does not do: while the folder is open, programs running as the operator can
 # read it. It protects the closed state — theft, backups, and malware that is not there at
 # the right moment.
 
 : "${DEVBOX_SECRETS_ROOT:=$HOME/.config/devbox}"
 : "${DEVBOX_SECRETS_IMAGE:=$HOME/.config/devbox.sparseimage}"
+
+: "${DEVBOX_SECRETS_AUTOCLOSE:=30}"
+secrets_deadline_file() { printf '%s.autoclose' "$DEVBOX_SECRETS_IMAGE"; }
+# (Re)start the countdown, and make sure one watcher is running. The watcher compares the
+# clock with the deadline every 20 seconds, so a laptop that slept still closes on time.
+secrets_autoclose_arm() {
+  local dl pidf pid
+  dl=$(secrets_deadline_file); pidf="$dl.pid"
+  case "$DEVBOX_SECRETS_AUTOCLOSE" in ''|*[!0-9]*) die "DEVBOX_SECRETS_AUTOCLOSE must be a number of minutes, got '$DEVBOX_SECRETS_AUTOCLOSE'" ;; esac
+  if [ "$DEVBOX_SECRETS_AUTOCLOSE" = 0 ]; then rm -f "$dl"; return 0; fi
+  secrets_protected && secrets_open || return 0
+  ( umask 077; echo $(( $(date +%s) + DEVBOX_SECRETS_AUTOCLOSE * 60 )) > "$dl" )
+  pid=$(cat "$pidf" 2>/dev/null || true)
+  case "$pid" in ''|*[!0-9]*) ;; *) if kill -0 "$pid" 2>/dev/null; then return 0; fi ;; esac
+  DL="$dl" ROOT="$DEVBOX_SECRETS_ROOT" TICK="${DEVBOX_SECRETS_TICK:-20}" nohup bash -c '
+    cd /
+    while sleep "$TICK"; do
+      [ -f "$DL" ] || break
+      [ "$(stat -f %d "$ROOT" 2>/dev/null)" != "$(stat -f %d "$(dirname "$ROOT")" 2>/dev/null)" ] || break
+      [ "$(date +%s)" -ge "$(cat "$DL" 2>/dev/null || echo 0)" ] || continue
+      if hdiutil detach "$ROOT" >/dev/null 2>&1; then break; fi
+    done
+    rm -f "$DL" "$DL.pid"' >/dev/null 2>&1 </dev/null &
+  echo $! > "$pidf"
+  disown 2>/dev/null || true
+}
+secrets_autoclose_note() {
+  local dl t; dl=$(secrets_deadline_file)
+  [ -f "$dl" ] || return 0
+  t=$(date -r "$(cat "$dl")" +%H:%M 2>/dev/null) || return 0
+  printf 'it closes itself at %s (or when its files are no longer in use after that)' "$t"
+}
 
 secrets_protected() { [ -f "$DEVBOX_SECRETS_IMAGE" ]; }
 # Open == a filesystem of its own is mounted at the folder.
@@ -39,6 +76,7 @@ secrets_need_open() {
   secrets_protected || return 0
   case "${DEVBOX_HOME:-$DEVBOX_SECRETS_ROOT}/" in "$DEVBOX_SECRETS_ROOT"/*) ;; *) return 0 ;; esac
   secrets_open || die "the secrets folder is closed — open it first: $(basename "$0") secrets open"
+  secrets_autoclose_arm   # in use: the countdown starts again
 }
 
 # hdiutil reads the password from the terminal; with no terminal (tests) it is read from
@@ -55,7 +93,9 @@ secrets_cmd_open() {
     || die "$DEVBOX_SECRETS_ROOT is not empty while closed — move those files aside first (opening would hide them)"
   secrets_hdiutil attach "$DEVBOX_SECRETS_IMAGE" -mountpoint "$DEVBOX_SECRETS_ROOT" -nobrowse -owners on >/dev/null \
     || die "could not open the secrets folder (wrong password?)"
+  secrets_autoclose_arm
   log "secrets folder: open at $DEVBOX_SECRETS_ROOT — close it when done: $(basename "$0") secrets close"
+  [ -z "$(secrets_autoclose_note)" ] || log "$(secrets_autoclose_note)"
 }
 
 secrets_cmd_close() {
@@ -63,12 +103,13 @@ secrets_cmd_close() {
   secrets_protected || die "$DEVBOX_SECRETS_ROOT is a mounted volume, but not one devbox made — leaving it alone"
   hdiutil detach "$DEVBOX_SECRETS_ROOT" >/dev/null \
     || die "could not close the secrets folder — a program still has a file in it open (an editor? a terminal sitting in that folder?)"
+  rm -f "$(secrets_deadline_file)"
   log "secrets folder: closed"
 }
 
 secrets_cmd_status() {
   if ! secrets_protected; then echo "secrets folder: NOT protected — plain files at $DEVBOX_SECRETS_ROOT (protect it with: $(basename "$0") secrets init)"
-  elif secrets_open; then echo "secrets folder: open at $DEVBOX_SECRETS_ROOT (image: $DEVBOX_SECRETS_IMAGE)"
+  elif secrets_open; then echo "secrets folder: open at $DEVBOX_SECRETS_ROOT (image: $DEVBOX_SECRETS_IMAGE)"; local n; n=$(secrets_autoclose_note); [ -z "$n" ] || echo "  $n"
   else echo "secrets folder: closed (image: $DEVBOX_SECRETS_IMAGE)"; fi
 }
 
@@ -115,7 +156,9 @@ secrets_cmd_init() {
   pass=""
   log "copied and checked $n file(s); the protected folder is open at $DEVBOX_SECRETS_ROOT"
   warn "the plain copy is kept at $aside and still holds everything — once you are happy with the protected folder, remove that copy yourself"
+  secrets_autoclose_arm
   log "close it when done: $(basename "$0") secrets close"
+  [ -z "$(secrets_autoclose_note)" ] || log "$(secrets_autoclose_note)"
 }
 
 cmd_secrets() {
