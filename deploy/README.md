@@ -706,8 +706,19 @@ being unsealed.
 - A run inside a slip's window deploys whatever is on the branch then; the slip does not
   name a commit.
 
-Rehearsed on a throwaway box with a made-up project and fake logins. Not built yet: a
-Docker daemon for the two deploy users (builds), and the Azure sign-in step.
+### Builds
+
+Where the toolchain installed Docker's rootless start script, each of the two deploy users
+gets a Docker daemon of its own, without root (`devbox-deploy-docker-gated.service`,
+`-open.service`). A run starts its user's daemon if it is not running and gets
+`DOCKER_HOST` set to it; it is not started at boot. Inside its containers "root" is the
+deploy user, so a build must not ask for another user id (`--user 1000:1000` cannot write
+to a mounted folder). There is no user session behind these daemons, so container
+resource limits (`--memory`) are not applied.
+
+Rehearsed on a throwaway box with a made-up project and fake logins: open and
+slip-covered runs, refusals, a build in a container, and a run that finished after its
+caller's connection was cut. Not built yet: the Azure sign-in step for a run.
 
 ## The protected secrets folder (macOS)
 

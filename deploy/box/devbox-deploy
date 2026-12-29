@@ -341,6 +341,21 @@ def copy_home(dirs, home, pw):
                 os.chown(t, pw.pw_uid, pw.pw_gid)
 
 
+def docker_up(kind):
+    """Start this kind's own Docker daemon (no root; the run user's) if the box has one,
+    and wait for it. -> its socket path, or None."""
+    unit = "devbox-deploy-docker-%s.service" % kind
+    if not os.path.exists("/etc/systemd/system/" + unit):
+        return None
+    sock = "/run/devbox-deploy-docker-%s/docker.sock" % kind
+    subprocess.call(["/usr/bin/systemctl", "start", unit], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(60):
+        if os.path.exists(sock):
+            return sock
+        time.sleep(0.5)
+    raise RuntimeError("the deploy user's Docker did not start -- see: journalctl -u %s" % unit)
+
+
 # ---- a run -----------------------------------------------------------------------------
 CHECKOUT = r'''
 set -eu
@@ -491,11 +506,9 @@ def cmd_run(actor, args):
         copy_home(dirs, home, pw)
         env = {"HOME": home, "USER": user, "LOGNAME": user, "PATH": PATH, "LANG": "C.UTF-8",
                "DEVBOX_DEPLOY": "1", "DEVBOX_DEPLOY_RUN": rid, "GIT_TERMINAL_PROMPT": "0"}
-        rt = "/run/user/%d" % pw.pw_uid
-        if os.path.isdir(rt):
-            env["XDG_RUNTIME_DIR"] = rt
-            if os.path.exists(rt + "/docker.sock"):
-                env["DOCKER_HOST"] = "unix://%s/docker.sock" % rt
+        sock = docker_up(kind)
+        if sock:
+            env["DOCKER_HOST"] = "unix://" + sock
         env.update(cred_env(dirs))
         if "GH_TOKEN" in env:
             env.update({"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "credential.helper", "GIT_CONFIG_VALUE_0": GIT_HELPER})

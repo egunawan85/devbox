@@ -88,6 +88,41 @@ for pair in "$GATED:gated" "$OPEN:open"; do
   install -d -o "$u" -g "$u" -m 0700 "$d"
 done
 
+
+# -- a Docker daemon of its own for each of the two, without root (builds). Present only
+#    where the toolchain installed Docker's rootless start script. Started by a run that
+#    needs it, never at boot. No user session behind it, so no resource limits.
+if [ -x /usr/local/bin/dockerd-rootless.sh ]; then
+  for pair in "$GATED:gated" "$OPEN:open"; do
+    u=${pair%%:*}; k=${pair##*:}
+    if ! grep -q "^$u:" /etc/subuid || ! grep -q "^$u:" /etc/subgid; then
+      next=$(awk -F: 'BEGIN { m = 100000 } { e = $2 + $3; if (e > m) m = e } END { print m }' /etc/subuid /etc/subgid)
+      usermod --add-subuids "$next-$((next + 65535))" --add-subgids "$next-$((next + 65535))" "$u"
+      echo "deploy: gave $u a range of ids for containers"
+    fi
+    if put "/etc/systemd/system/devbox-deploy-docker-$k.service" 0644 <<UNIT
+# Managed by devbox configure. Do not edit.
+[Unit]
+Description=Docker for devbox-deploy runs as $u (no root)
+
+[Service]
+User=$u
+Group=$u
+RuntimeDirectory=devbox-deploy-docker-$k
+RuntimeDirectoryMode=0700
+Environment=XDG_RUNTIME_DIR=/run/devbox-deploy-docker-$k
+Environment=HOME=/var/lib/devbox-deploy/$k
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/local/bin/dockerd-rootless.sh --exec-opt native.cgroupdriver=cgroupfs
+Delegate=yes
+Restart=on-failure
+UNIT
+    then systemctl daemon-reload; systemctl try-restart "devbox-deploy-docker-$k.service" || true; echo "deploy: installed Docker for $u"; fi
+  done
+else
+  echo "deploy: no Docker for the deploy users (run 'devbox toolchain' first if a project builds in containers)"
+fi
+
 install -d -o root -g root -m 0755 /etc/devbox/deploy /var/log/devbox-deploy
 install -d -o root -g root -m 0700 /etc/devbox/deploy/cred
 if put /etc/tmpfiles.d/devbox-deploy.conf 0644 <<TMPF
@@ -128,6 +163,12 @@ check "each keeps its files from the other and from $LOGIN" \
   '[ "$(stat -c %U:%a /var/lib/devbox-deploy/gated)" = "$GATED:700" ] && [ "$(stat -c %U:%a /var/lib/devbox-deploy/open)" = "$OPEN:700" ]'
 check "script, list and settings root-owned, not writable by others" \
   'for f in /usr/local/sbin/devbox-deploy /etc/devbox/deploy/list /etc/devbox/deploy/conf.json /etc/devbox/deploy; do [ "$(stat -c %U:%G "$f")" = root:root ] && [ "$(( 0$(stat -c %a "$f") & 022 ))" = 0 ] || exit 1; done'
+if [ -f /etc/systemd/system/devbox-deploy-docker-gated.service ]; then
+  check "the deploy users' Docker units are root-owned and not started at boot" \
+    '( for k in gated open; do f=/etc/systemd/system/devbox-deploy-docker-$k.service; [ "$(stat -c %U:%a "$f")" = root:644 ] && [ "$(systemctl is-enabled "devbox-deploy-docker-$k.service" 2>/dev/null)" = static ] || exit 1; done )'
+  check "their container id ranges do not overlap anyone's" \
+    '[ -z "$(sort -t: -k2,2n /etc/subuid | awk -F: "\$2 < e { print } { e = \$2 + \$3 }")" ]'
+fi
 check "logins readable by root alone"       '[ "$(stat -c %U:%a /etc/devbox/deploy/cred)" = root:700 ]'
 check "sudo rule valid and root-owned"      'visudo -cf /etc/sudoers.d/95-devbox-deploy && [ "$(stat -c %U:%G:%a /etc/sudoers.d/95-devbox-deploy)" = root:root:440 ]'
 check "permission slips closed to $LOGIN"   '[ "$(stat -c %U:%a /run/devbox-deploy/allow)" = "$OP:700" ]'
