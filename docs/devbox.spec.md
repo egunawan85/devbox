@@ -146,6 +146,15 @@ Each requirement is observable — you can check whether a given box satisfies i
 - **A15** _With A8._ **Sealing a locked vault.** `devbox vault seal` restarts OpenBao (it
   comes up sealed); with `AUTOSEAL_TTL` a root-owned timer does so that long after each
   unseal. The vault admin login may do exactly those two things through sudo.
+- **A16** _Linux._ **Toolchain as root's own script; Docker without root.** Everything in
+  the toolchain layer that needs root (packages, the Docker service, the AppArmor grant)
+  is one script delivered like the root part of `configure`: by the login user's sudo
+  while it exists, by the admin user after the lock-out. Beside the system Docker daemon
+  the login user gets a **rootless** daemon of its own (Docker's `dockerd-rootless.sh`,
+  root-owned, a user service that lives from first login to last logout). With
+  `DOCKER_DEFAULT=rootless`, sshd points the login user's sessions at it
+  (`DOCKER_HOST`, from a root-owned file), so tests that start containers run without
+  the docker group.
 - **A13** _Operator-started._ **Final lock-out.** `devbox admin lockout`, run as the
   admin user, removes the login user's root-equivalent groups and its unrestricted sudo
   rule (keeping the rules for `devbox-vault` and `secrets-push`), removes the linked
@@ -355,8 +364,9 @@ production secrets.
   `.vault`/`.env` are real files on the encrypted disk that the watchdog wipes when the
   operator's SSH session count reaches zero (and a closed window / dropped connection
   wipes them too, not just a clean logout).
-- **V6** _(Linux, T6)_ `toolchain` reports, from a **fresh** SSH session: `docker` enabled
-  and `docker info` succeeding **without sudo**, `docker buildx version` succeeding, every
+- **V6** _(Linux, T6)_ `toolchain` reports, from a **fresh** SSH session: `docker` enabled,
+  the login user's rootless daemon answering and running a container, plain `docker`
+  meaning the daemon `DOCKER_DEFAULT` names (the system one **without sudo**, or the rootless one), `docker buildx version` succeeding, every
   Chromium library installed, and the `playwright-chromium` profile loaded in the kernel
   **as the only profile attaching to those binaries** (a second one makes the attachment
   ambiguous and voids the grant). The browser launch itself

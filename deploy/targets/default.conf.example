@@ -76,3 +76,10 @@ VAULT_MOUNT=secret
 #PROVISION_ATTEMPTS=2     # total create attempts; >1 auto-recreates on a bad VM
 #PROBE_INTERVAL=10        # secs between probes
 #DEATH_STREAK=6           # consecutive missed pings (after being alive) => died mid-install
+
+# --- Docker for the login user (toolchain) ---
+# Which daemon a session's plain `docker` talks to. Both are installed.
+#   system   = the box's root daemon; needs the docker group, which is root in all but name
+#   rootless = the login user's own daemon, no root. Needed before `admin lockout`.
+# After changing it: devbox toolchain   (applies to logins made afterwards)
+#DOCKER_DEFAULT=system

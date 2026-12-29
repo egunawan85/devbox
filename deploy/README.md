@@ -414,7 +414,7 @@ login user's own sudo.
 | The vault is locked and `devbox-vault` installed | `devbox configure --admin`, `devbox vault migrate` |
 | Root runs no file the login user can edit | it scans root's PATH, system units, cron and sudo rules, and lists what it finds |
 | Every project deploys through the locked deploy command | you say so: `--deploys-confirmed`. **That command is not built yet.** |
-| Tests run without the docker group | you say so: `--tests-without-docker`. Rootless Docker is the usual answer; **not set up yet.** |
+| Tests run without the docker group | set `DOCKER_DEFAULT=rootless` in the profile, run `devbox toolchain`, run each project's tests; then you say so: `--tests-without-docker` |
 | The box reaches its repository without your forwarded agent | give the box's own key read access to the repository (a deploy key), or `--keep-agent-forwarding` |
 
 **Afterwards it checks that the login user is really locked out** — as that user: no
@@ -437,9 +437,9 @@ the lock-out until it is moved:
 | `devbox configure --admin`, `admin configure` | root | goes in as the admin (a touch) |
 | `devbox vault unseal / load / refresh / status / allow` | the vault admin key | works |
 | `devbox push`, `secrets-push`, `devbox-vault` | their own sudo rules | work |
-| `devbox toolchain` (Docker, Playwright libraries, AppArmor profile) | the login user's sudo | **fails** — run before the lock-out; not yet moved to the root part |
+| `devbox toolchain` (Docker, Playwright libraries, AppArmor profile) | root | goes in as the admin (a touch) |
 | Appliance layout and idle monitor (`lin-test` profiles) | the login user's sudo | not affected: those boxes are not locked out |
-| Tests that start containers | the docker group | **fail** until rootless Docker is set up |
+| Tests that start containers | the docker group | work on the login user's own rootless daemon (`DOCKER_DEFAULT=rootless`); a test that needs a privileged port or the host's own network does not |
 | Deployments run from the box | the login user's sudo, docker, linked secret files | **fail** until the locked deploy command exists |
 | `devbox ssh`, the repo pull in configure | agent forwarding | work without forwarding once the box has its own read access to the repository |
 
@@ -830,6 +830,43 @@ its own. Implementation: `install_test_prereqs` in `deploy/os/linux.sh`.
   `/sys/kernel/security/apparmor/profiles` (`sudo aa-status | grep playwright` by hand).
   The browser launch itself is only checkable once a project has installed a browser —
   provisioning stops at "profile loaded".
+
+### Who installs it, and Docker without root
+
+Everything above that needs root is one script (`toolchain_root_script`), delivered like
+the root part of `configure`: with the login user's sudo while it has it, as the admin
+user (a touch of the security key) once it does not. `devbox toolchain` therefore keeps
+working after the final lock-out.
+
+The box runs **two Docker daemons**:
+
+| | The system daemon | The rootless daemon |
+|---|---|---|
+| Runs as | root | the login user, inside a user namespace |
+| Who may use it | members of the `docker` group, which is root in all but name | the login user alone |
+| Root in a container is | root on the box | the login user on the box |
+| Lives | always | from the login user's first login to its last logout (a user service, no lingering), about two seconds to start |
+| Images and volumes | `/var/lib/docker` | `~/.local/share/docker`: a separate set, pulled again |
+
+`DOCKER_DEFAULT` in the profile says which one a session's plain `docker` means:
+
+- `system` (the default): as before.
+- `rootless`: sshd sets `DOCKER_HOST=unix:///run/user/<uid>/docker.sock` for every ssh
+  session of the login user, from a root-owned file
+  (`/etc/ssh/sshd_config.d/95-devbox-docker.conf`). It applies to logins made after the
+  change; a tmux server started before it keeps the old meaning until it is restarted.
+  A program that is not started from an ssh session (a user timer) must set the variable
+  itself.
+
+The rootless start script is Docker's own (`contrib/dockerd-rootless.sh`, tag
+`docker-v29.1.3`, Apache-2.0), kept unchanged in `deploy/box/` because Ubuntu's package
+leaves it out; root installs it to `/usr/local/bin`, and the unit to `/etc/systemd/user`.
+
+What differs on the rootless daemon: a container cannot bind a port below 1024, cannot
+reach the box's own `127.0.0.1`, and `--privileged` or a mount of `/` gives it only what
+the login user can already read. Rehearsed on a throwaway box: containers, a published
+port, a BuildKit build, a bind mount (files come out owned by the login user), and the
+SQL Server image the .NET tests start.
 
 ## Secrets — the on-box vault
 

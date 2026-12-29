@@ -103,7 +103,7 @@ verify() {
           | grep -vx '(root) NOPASSWD: /usr/local/sbin/devbox-secrets-push' || true)
   if [ -z "$rules" ]; then ok "$LOGIN's only sudo rules are devbox-vault and secrets-push"; else no "$LOGIN has other sudo rules: $(echo $rules)"; fi
   check "$LOGIN cannot become root with sudo"          '! as_login sudo -n true'
-  check "$LOGIN cannot use docker"                     '! command -v docker || ! as_login docker ps'
+  check "$LOGIN cannot use the system docker daemon"   '! command -v docker || ! as_login env -u DOCKER_HOST docker -H unix:///var/run/docker.sock ps'
   for f in /var/lib/devbox-vaultop/app-token /var/lib/devbox-bao/data /var/log/devbox-bao/audit.log \
            /etc/devbox/push/credential.json /var/lib/devbox-vault /var/backups/devbox-bao /var/backups/devbox-lockout /run/devbox-vault/allow /etc/shadow; do
     [ -e "$f" ] || continue
@@ -199,7 +199,7 @@ else echo "  STOP  root runs or obeys files $LOGIN can edit:"; printf '%s\n' "$e
 need "you confirm: every project deploys through the locked deploy command" '[ "$DEPLOYS_OK" = 1 ]' \
      "after this, $LOGIN cannot deploy with its own sudo or docker. When that is true for every project, add --deploys-confirmed"
 need "you confirm: tests run without the docker group"   '[ "$DOCKER_OK" = 1 ]' \
-     "after this, $LOGIN cannot reach the docker daemon (rootless Docker is the usual answer). When tests pass that way, add --tests-without-docker"
+     "after this, $LOGIN cannot reach the system docker daemon. Its own rootless daemon is the answer: set DOCKER_DEFAULT=rootless in the profile, run toolchain, run your tests. When they pass that way, add --tests-without-docker"
 if [ "$KEEP_FWD" != 1 ]; then
   need "the box reaches its repository without your forwarded agent" \
        'as_login env -u SSH_AUTH_SOCK GIT_SSH_COMMAND="ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" git ls-remote "$REPO_URL" HEAD' \

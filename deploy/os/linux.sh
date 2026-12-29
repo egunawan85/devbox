@@ -625,56 +625,157 @@ PLAYWRIGHT_CHROMIUM_DEPS="xvfb fonts-noto-color-emoji fonts-unifont libfontconfi
   libdbus-1-3 libdrm2 libgbm1 libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 libx11-6
   libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2"
 
-install_test_prereqs() {
-  local host=$1
-  log "installing test prerequisites on $host (Docker Engine + buildx + docker group, Playwright Chromium libs, AppArmor userns grant)"
-  ssh_box "$host" "PW_DEPS='$(echo $PLAYWRIGHT_CHROMIUM_DEPS)' bash -s" <<'EOF'
-set -eu
-me=$(id -un)
-pkg_installed() { dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'install ok installed'; }
+# Rootless Docker (spec A16). Docker's own start script for a daemon that runs as the login
+# user, inside a user namespace — root in a container is the login user on the box, so it
+# opens nothing the login user could not already open. Vendored unchanged from
+# moby/moby tag docker-v29.1.3, contrib/dockerd-rootless.sh (Apache-2.0), because Ubuntu's
+# docker.io package does not ship it. sha256 8eb00d61b5e7…143c8a5 (checked by the tests).
+ROOTLESS_SH="$SCRIPT_DIR/box/dockerd-rootless.sh"
 
-# 1+2) packages: Docker Engine (+ buildx) and the Chromium shared libraries, only for
-#      what's missing — a converged box never touches apt.
-DOCKER_PKGS="docker.io docker-buildx"
+# The part of the toolchain that needs root, as one script on stdout. It is delivered by
+# box_root: the login user's sudo while it has it, the admin user (security key) after the
+# lock-out. Nothing in it runs a file the login user can edit.
+#   DOCKER_DEFAULT=system    plain `docker` talks to the system daemon (needs the docker group)
+#   DOCKER_DEFAULT=rootless  plain `docker` talks to the login user's own rootless daemon
+# Both daemons are installed either way; the setting only says which one a session gets.
+docker_default() {
+  : "${DOCKER_DEFAULT:=system}"
+  case "$DOCKER_DEFAULT" in system|rootless) ;; *) die "DOCKER_DEFAULT must be 'system' or 'rootless', got '$DOCKER_DEFAULT'" ;; esac
+}
+toolchain_root_script() {
+  docker_default
+  [ -f "$ROOTLESS_SH" ] || die "missing $ROOTLESS_SH"
+  printf "LOGIN='%s'\nPW_DEPS='%s'\nDOCKER_DEFAULT='%s'\n" "$DEVBOX_USER" "$(echo $PLAYWRIGHT_CHROMIUM_DEPS)" "$DOCKER_DEFAULT"
+  cat <<'EOF'
+set -eu
+[ "$(id -u)" = 0 ] || { echo "toolchain: this must run as root" >&2; exit 1; }
+umask 022
+id "$LOGIN" >/dev/null 2>&1 || { echo "toolchain: no user $LOGIN on this box" >&2; exit 1; }
+HOMEDIR=$(getent passwd "$LOGIN" | cut -d: -f6); LUID=$(id -u "$LOGIN")
+pkg_installed() { dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'install ok installed'; }
+put() { # $1 = path, $2 = mode, stdin = wanted content; true when the file was (re)written
+  local t; t=$(mktemp); cat > "$t"
+  if cmp -s "$t" "$1" 2>/dev/null; then rm -f "$t"; return 1; fi
+  install -o root -g root -m "$2" "$t" "$1"; rm -f "$t"; return 0
+}
+
+# 1+2) packages: Docker Engine (+ buildx), what a rootless daemon needs beside it, and
+#      the Chromium shared libraries — only what is missing; a converged box never
+#      touches apt.
+DOCKER_PKGS="docker.io docker-buildx rootlesskit uidmap slirp4netns"
 missing_docker=""
 for p in $DOCKER_PKGS; do pkg_installed "$p" || missing_docker="$missing_docker $p"; done
 missing_pw=""
 for p in $PW_DEPS; do pkg_installed "$p" || missing_pw="$missing_pw $p"; done
 if [ -n "$missing_docker" ] || [ -n "$missing_pw" ]; then
-  sudo apt-get update -qq
+  apt-get update -qq
   if [ -n "$missing_docker" ]; then
     echo "test-prereqs: installing Docker:$missing_docker"
     # shellcheck disable=SC2086  # intentional word-splitting of the package list
-    sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $missing_docker
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $missing_docker
   fi
   if [ -n "$missing_pw" ]; then
     echo "test-prereqs: installing Playwright Chromium libs:$missing_pw"
     # --no-install-recommends is what `playwright install-deps` itself passes.
     # shellcheck disable=SC2086  # intentional word-splitting of the package list
-    sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $missing_pw
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $missing_pw
   fi
   for p in $DOCKER_PKGS $PW_DEPS; do pkg_installed "$p" || { echo "test-prereqs: package $p still missing after install" >&2; exit 1; }; done
 else
-  echo "test-prereqs: docker.io + docker-buildx + Playwright Chromium libs already installed -- nothing to do"
+  echo "test-prereqs: Docker, the rootless pieces and Playwright Chromium libs already installed -- nothing to do"
 fi
 
-# 1) Docker daemon on now and on every boot (enable --now is idempotent), then wait for
-#    the API so the verify step below can't race a still-starting daemon.
-sudo systemctl enable --now docker >/dev/null 2>&1 || { echo "test-prereqs: systemctl enable --now docker failed" >&2; exit 1; }
-for _ in $(seq 1 30); do sudo docker info >/dev/null 2>&1 && break; sleep 1; done
-sudo docker info >/dev/null 2>&1 || { echo "test-prereqs: docker daemon not answering (journalctl -u docker)" >&2; exit 1; }
-if id -nG "$me" | tr ' ' '\n' | grep -qx docker; then
-  echo "test-prereqs: $me already in the docker group"
+# 1a) The system daemon, on now and on every boot.
+systemctl enable --now docker >/dev/null 2>&1 || { echo "test-prereqs: systemctl enable --now docker failed" >&2; exit 1; }
+for _ in $(seq 1 30); do docker info >/dev/null 2>&1 && break; sleep 1; done
+docker info >/dev/null 2>&1 || { echo "test-prereqs: docker daemon not answering (journalctl -u docker)" >&2; exit 1; }
+if [ -e /etc/devbox/locked-out ]; then
+  echo "test-prereqs: this box is locked out -- $LOGIN stays out of the docker group"
+elif id -nG "$LOGIN" | tr ' ' '\n' | grep -qx docker; then
+  echo "test-prereqs: $LOGIN already in the docker group"
 else
-  sudo usermod -aG docker "$me"
-  echo "test-prereqs: added $me to the docker group (root-equivalent) -- takes effect at the next login"
+  usermod -aG docker "$LOGIN"
+  echo "test-prereqs: added $LOGIN to the docker group (root-equivalent) -- takes effect at the next login"
+fi
+
+# 1b) The rootless daemon: the login user's own, started with its login, stopped at its
+#     last logout. Root owns the start script and the unit; the daemon itself has no more
+#     rights than the login user.
+grep -q "^$LOGIN:" /etc/subuid 2>/dev/null && grep -q "^$LOGIN:" /etc/subgid 2>/dev/null || {
+  usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$LOGIN"
+  echo "test-prereqs: gave $LOGIN a range of sub-ids for containers"
+}
+t=$(mktemp)
+cat > "$t" <<'DEVBOX_ROOTLESS_SH'
+EOF
+  cat "$ROOTLESS_SH"
+  cat <<'EOF'
+DEVBOX_ROOTLESS_SH
+if cmp -s "$t" /usr/local/bin/dockerd-rootless.sh 2>/dev/null; then rm -f "$t"
+else install -o root -g root -m 0755 "$t" /usr/local/bin/dockerd-rootless.sh; rm -f "$t"; echo "test-prereqs: installed dockerd-rootless.sh"; fi
+install -d -o root -g root -m 0755 /etc/systemd/user /etc/systemd/user/default.target.wants
+put /etc/systemd/user/devbox-docker.service 0644 <<UNIT && echo "test-prereqs: installed the rootless Docker unit" || true
+[Unit]
+Description=devbox: Docker for $LOGIN without root (rootless)
+Documentation=https://docs.docker.com/go/rootless/
+ConditionUser=$LOGIN
+
+[Service]
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/local/bin/dockerd-rootless.sh
+ExecReload=/bin/kill -s HUP \$MAINPID
+TimeoutSec=0
+RestartSec=2
+Restart=always
+StartLimitBurst=3
+StartLimitInterval=60s
+LimitNOFILE=infinity
+LimitNPROC=infinity
+LimitCORE=infinity
+TasksMax=infinity
+Delegate=yes
+Type=notify
+NotifyAccess=all
+KillMode=mixed
+
+[Install]
+WantedBy=default.target
+UNIT
+ln -sfn /etc/systemd/user/devbox-docker.service /etc/systemd/user/default.target.wants/devbox-docker.service
+
+# 1c) Which daemon a session's plain `docker` talks to. sshd sets DOCKER_HOST for the
+#     login user's sessions (every kind: a shell, one command, an editor), from a
+#     root-owned file. sshd checks the config before it is used; a rejected one is taken back.
+DCONF=/etc/ssh/sshd_config.d/95-devbox-docker.conf
+mkdir -p /run/sshd
+reload_ssh() { if systemctl is-active --quiet ssh; then systemctl reload ssh; fi; }
+if [ "$DOCKER_DEFAULT" = rootless ]; then
+  old=$(mktemp); had=0; if [ -f "$DCONF" ]; then cp -p "$DCONF" "$old"; had=1; fi
+  if put "$DCONF" 0644 <<CONF
+# Managed by devbox toolchain (DOCKER_DEFAULT=rootless). Do not edit.
+Match User $LOGIN
+    SetEnv DOCKER_HOST=unix:///run/user/$LUID/docker.sock
+CONF
+  then
+    if sshd -t 2>/dev/null; then
+      reload_ssh; echo "test-prereqs: plain 'docker' for $LOGIN now means its own rootless daemon (new logins)"
+    else
+      if [ "$had" = 1 ]; then install -o root -g root -m 0644 "$old" "$DCONF"; else rm -f "$DCONF"; fi
+      rm -f "$old"; echo "test-prereqs: sshd rejected the DOCKER_HOST rule -- put back as it was" >&2; exit 1
+    fi
+  fi
+  rm -f "$old"
+elif [ -f "$DCONF" ]; then
+  rm -f "$DCONF"
+  sshd -t || { echo "test-prereqs: sshd rejects its config after removing $DCONF" >&2; exit 1; }
+  reload_ssh; echo "test-prereqs: plain 'docker' for $LOGIN means the system daemon again (new logins)"
 fi
 
 # 3) AppArmor userns grant for Playwright's Chromium. Attachment covers both browser
 #    layouts Playwright has shipped: chromium-NNNN/chrome-linux/chrome (older) and
 #    chromium-NNNN/chrome-linux64/chrome + chromium_headless_shell-NNNN/
 #    chrome-headless-shell-linux64/chrome-headless-shell (current). The grant is scoped to
-#    THIS user's cache — the same single-primary-user stance as the docker group.
+#    the login user's cache.
 restrict=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo "")
 if [ "$restrict" != "1" ]; then
   echo "test-prereqs: kernel.apparmor_restrict_unprivileged_userns=${restrict:-absent} -- Chromium's sandbox needs no AppArmor grant here; profile not installed"
@@ -690,58 +791,91 @@ include <tunables/global>
 # ~/.cache/ms-playwright, so Chromium's own sandbox can start while
 # kernel.apparmor_restrict_unprivileged_userns=1 (the Ubuntu 24.04 default).
 # flags=(unconfined) + userns only: a capability grant, NOT a confinement profile.
-profile playwright-chromium $HOME/.cache/ms-playwright/chromium*/chrome*/{chrome,headless_shell,chrome-headless-shell} flags=(unconfined) {
+profile playwright-chromium $HOMEDIR/.cache/ms-playwright/chromium*/chrome*/{chrome,headless_shell,chrome-headless-shell} flags=(unconfined) {
   userns,
 
   # Site-specific additions and overrides. See local/README for details.
   include if exists <local/playwright-chromium>
 }"
-  if [ "$(sudo cat "$prof" 2>/dev/null || true)" != "$want" ]; then
-    printf '%s\n' "$want" | sudo tee "$prof" >/dev/null
-    sudo chmod 0644 "$prof"
-    sudo apparmor_parser -r "$prof"       # load now; apparmor.service reloads /etc/apparmor.d on boot
+  if [ "$(cat "$prof" 2>/dev/null || true)" != "$want" ]; then
+    printf '%s\n' "$want" > "$prof"
+    chmod 0644 "$prof"
+    apparmor_parser -r "$prof"       # load now; apparmor.service reloads /etc/apparmor.d on boot
     echo "test-prereqs: installed + loaded AppArmor profile playwright-chromium ($prof)"
-  elif ! sudo grep -q '^playwright-chromium ' /sys/kernel/security/apparmor/profiles; then
-    sudo apparmor_parser -r "$prof"
+  elif ! grep -q '^playwright-chromium ' /sys/kernel/security/apparmor/profiles; then
+    apparmor_parser -r "$prof"
     echo "test-prereqs: AppArmor profile playwright-chromium was on disk but not loaded -- loaded it"
   else
     echo "test-prereqs: AppArmor profile playwright-chromium already loaded"
   fi
+fi
+
+# What only root can see, checked here; the rest is checked as the login user afterwards.
+bad=0
+check() { if eval "$2" >/dev/null 2>&1; then echo "  ok    $1"; else echo "  FAIL  $1"; bad=$((bad+1)); fi; }
+owned_by_root() { [ "$(stat -c '%U:%G' "$1")" = root:root ] && [ -z "$(find "$1" -perm /022)" ]; }
+check "docker daemon enabled"                         "systemctl is-enabled --quiet docker"
+check "rootless start script and unit root-owned"     "owned_by_root /usr/local/bin/dockerd-rootless.sh && owned_by_root /etc/systemd/user/devbox-docker.service"
+check "$LOGIN has sub-ids for containers"             "grep -q '^$LOGIN:' /etc/subuid && grep -q '^$LOGIN:' /etc/subgid"
+check "sshd config valid"                             "sshd -t"
+if [ "$DOCKER_DEFAULT" = rootless ]; then
+  check "sshd points $LOGIN's docker at its own daemon" "sshd -T -C user=$LOGIN,host=localhost,addr=127.0.0.1 | grep -qix 'setenv DOCKER_HOST=unix:///run/user/$LUID/docker.sock'"
+fi
+if [ "$restrict" = "1" ]; then
+  check "apparmor playwright-chromium loaded"         "grep -q '^playwright-chromium ' /sys/kernel/security/apparmor/profiles"
   # A SECOND profile attaching to the same binaries (e.g. a per-project one a test script
   # wrote) makes the attachment ambiguous: the kernel logs "conflicting profile
   # attachments", runs Chromium plain-unconfined, and the grant is lost -- the sandbox
-  # fails exactly as if no profile existed. Flag it here; the verify step fails on it.
-  others=$(sudo find /etc/apparmor.d -maxdepth 1 -type f ! -name playwright-chromium -exec grep -l 'ms-playwright' {} + 2>/dev/null || true)
-  [ -z "$others" ] || echo "test-prereqs: WARNING: other AppArmor profile(s) also attach to ms-playwright binaries: $(echo $others) -- keep exactly one (see 'verify' below)" >&2
-fi
-EOF
-  # Verify in a NEW ssh session: group membership is computed at login, so this is the
-  # honest "docker without sudo" check (the install session above still had the old groups).
-  log "verifying test prerequisites"
-  ssh_box "$host" "PW_DEPS='$(echo $PLAYWRIGHT_CHROMIUM_DEPS)' bash -s" <<'EOF'
-set -u
-bad=0
-check() { if eval "$2" >/dev/null 2>&1; then echo "  ok    $1"; else echo "  FAIL  $1"; bad=$((bad+1)); fi; }
-pw_libs_ok() { local p; for p in $PW_DEPS; do dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' || return 1; done; }
-check "docker daemon enabled"            "systemctl is-enabled --quiet docker"
-check "docker without sudo (new login)"  "docker info"
-check "docker buildx (BuildKit builds)"  "docker buildx version"
-n=0; for p in $PW_DEPS; do n=$((n+1)); done
-check "playwright chromium libs ($n pkgs)" "pw_libs_ok"
-if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null)" = "1" ]; then
-  check "apparmor playwright-chromium loaded" "sudo grep -q '^playwright-chromium ' /sys/kernel/security/apparmor/profiles"
-  others=$(sudo find /etc/apparmor.d -maxdepth 1 -type f ! -name playwright-chromium -exec grep -l 'ms-playwright' {} + 2>/dev/null || true)
+  # fails exactly as if no profile existed.
+  others=$(find /etc/apparmor.d -maxdepth 1 -type f ! -name playwright-chromium -exec grep -l 'ms-playwright' {} + 2>/dev/null || true)
   if [ -n "$others" ]; then
     echo "  FAIL  apparmor: only one profile attaches to ms-playwright (also: $(echo $others))"
     echo "        two matching profiles = 'conflicting profile attachments' -> Chromium runs without the userns grant."
-    echo "        fix: sudo apparmor_parser -R <file> && sudo rm <file>   (or park it: ln -s <file> /etc/apparmor.d/disable/)"
+    echo "        fix (as the admin): apparmor_parser -R <file> && rm <file>   (or park it: ln -s <file> /etc/apparmor.d/disable/)"
     bad=$((bad+1))
   else
     echo "  ok    apparmor: only one profile attaches to ms-playwright"
   fi
+  check "apparmor lets rootlesskit make its namespace" "grep -q '^rootlesskit ' /sys/kernel/security/apparmor/profiles"
 else
-  echo "  skip  apparmor playwright-chromium (userns not restricted on this box)"
+  echo "  skip  apparmor grants (userns not restricted on this box)"
 fi
+[ "$bad" -eq 0 ] || { echo "test-prereqs: $bad root-side check(s) failed" >&2; exit 1; }
+EOF
+}
+
+install_test_prereqs() {
+  local host=$1
+  docker_default
+  log "installing test prerequisites on $host (Docker Engine + buildx, a rootless daemon for $DEVBOX_USER, Playwright Chromium libs, AppArmor userns grant)"
+  toolchain_root_script | box_root "$host" || die "the root part of the toolchain failed on $host (see above)"
+  # Verify in a NEW login: group membership and sshd's DOCKER_HOST are both decided at
+  # login, so the shared login is closed first and this is what the next session gets.
+  login_close "$host"
+  log "verifying test prerequisites as $DEVBOX_USER"
+  ssh_box "$host" "PW_DEPS='$(echo $PLAYWRIGHT_CHROMIUM_DEPS)' DOCKER_DEFAULT='$DOCKER_DEFAULT' bash -s" <<'EOF'
+set -u
+bad=0
+check() { if eval "$2" >/dev/null 2>&1; then echo "  ok    $1"; else echo "  FAIL  $1"; bad=$((bad+1)); fi; }
+pw_libs_ok() { local p; for p in $PW_DEPS; do dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' || return 1; done; }
+own="unix://${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/docker.sock"
+# A login that began before the unit existed has not started it; one that begins later does.
+systemctl --user daemon-reload >/dev/null 2>&1 || true
+systemctl --user start devbox-docker.service >/dev/null 2>&1 || true
+for _ in $(seq 1 30); do DOCKER_HOST=$own docker info >/dev/null 2>&1 && break; sleep 1; done
+is_rootless() { docker info --format '{{.SecurityOptions}}' 2>/dev/null | grep -q rootless; }
+check "rootless docker answers (no root, no docker group)" "DOCKER_HOST=$own is_rootless"
+check "a container runs on it"                             "DOCKER_HOST=$own docker run --rm --pull=missing alpine:3.20 true"
+if [ "$DOCKER_DEFAULT" = rootless ]; then
+  check "plain 'docker' is the rootless daemon (new login)" "is_rootless"
+elif [ -e /etc/devbox/locked-out ]; then
+  echo "  note  plain 'docker' is the system daemon, which $(id -un) can no longer use -- set DOCKER_DEFAULT=rootless in the profile, then run toolchain again"
+else
+  check "plain 'docker' is the system daemon, without sudo (new login)" "docker info && ! is_rootless"
+fi
+check "docker buildx (BuildKit builds)"  "docker buildx version"
+n=0; for p in $PW_DEPS; do n=$((n+1)); done
+check "playwright chromium libs ($n pkgs)" "pw_libs_ok"
 if [ "$bad" -eq 0 ]; then
   echo "verify: all checks passed"
   echo "note: a project verifies the browser itself after 'npx playwright install chromium':"

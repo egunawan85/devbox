@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Regression suite for the Linux toolchain's root part and rootless Docker
+# (deploy/os/linux.sh: toolchain_root_script, install_test_prereqs).
+#
+# Laptop side only: the root script is built and checked, never run. The install itself —
+# the rootless daemon, the DOCKER_HOST rule, containers, ports, builds and the SQL Server
+# image — is rehearsed on a throwaway box (see deploy/README.md).
+#
+# Run: tests/toolchain.test.sh
+set -uo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+mkdir -p "$ROOT/tmp"
+SCRATCH=$(mktemp -d "$ROOT/tmp/toolchain-tests.XXXXXX")
+trap 'rm -rf "$SCRATCH"' EXIT
+
+pass=0; fail=0
+ok()   { pass=$((pass + 1)); printf '  ok    %s\n' "$1"; }
+bad()  { fail=$((fail + 1)); printf '  FAIL  %s\n' "$1"; [ -n "${2:-}" ] && printf '        %s\n' "$2"; }
+check() { if eval "$2"; then ok "$1"; else bad "$1" "${3:-}"; fi; }
+has() { case "$1" in *"$2"*) return 0 ;; *) return 1 ;; esac; }
+
+H="$SCRATCH/home"; CONF="$SCRATCH/example.conf"
+mkdir -p "$H/.ssh" "$H/.config/devbox/example"
+echo "ssh-ed25519 AAAAfakeloginblob0001 example@laptop" > "$H/.ssh/id_ed25519.pub"
+conf() {
+  cat > "$CONF" <<EOT
+DROPLET_NAME=example
+REGION=xx1
+SIZE=s-1
+IMAGE=ubuntu
+TAG=example
+FIREWALL_NAME=example-fw
+DEVBOX_USER=example
+SSH_PORT=2222
+SSH_PUBKEY_FILES="$H/.ssh/id_ed25519.pub"
+REPO_URL=git@example.invalid:example/example.git
+REPO_BRANCH=main
+REPO_DIR=/home/example/devbox
+EOT
+  cat >> "$CONF"
+}
+render() {
+  HOME="$H" DEVBOX_CONF="$CONF" DEVBOX_PROFILE=example SCRIPT_DIR="$ROOT/deploy" bash -c '
+    set -euo pipefail
+    for l in common setup secretsdir vaultlock vaulthelper secretspush lockout loginlock; do . "$SCRIPT_DIR/lib/$l.sh"; done
+    DEVBOX_PROFILE=example; CONF=$DEVBOX_CONF; load_conf
+    box_root() { echo "BOX_ROOT $1"; cat >/dev/null; }
+    ssh_box()  { echo "SSH_BOX $*"; cat >/dev/null; }
+    login_close() { echo "LOGIN_CLOSE $1"; }
+    "$@"' _ "$@" 2>&1
+}
+
+echo "the vendored rootless start script"
+f="$ROOT/deploy/box/dockerd-rootless.sh"
+check "is Docker's own, unchanged (sha256)" '[ "$(shasum -a 256 "$f" | cut -d" " -f1)" = 8eb00d61b5e78ffc0dcd628f056389b5859cc61d6fe3ce17b4a3a4b08143c8a5 ]'
+check "downloads nothing when it runs" '! grep -q -E "curl|wget" "$f"'
+check "refuses to run as root" 'grep -q "must be executed as a non-privileged user" "$f"'
+
+echo "the root part"
+conf </dev/null
+s=$(render toolchain_root_script); printf '%s\n' "$s" > "$SCRATCH/root.sh"
+check "is valid shell" 'bash -n "$SCRATCH/root.sh"'
+check "refuses to run as anyone but root" 'has "$s" "this must run as root"'
+check "never calls sudo (it is root already; nothing depends on the login user sudo)" '! grep -q -E "(^|[^a-z-])sudo " "$SCRATCH/root.sh"'
+check "names the login user" 'has "$s" "LOGIN='"'"'example'"'"'"'
+check "carries the start script whole" 'has "$s" "exec \"\$dockerd\" \"\$@\""'
+check "installs it and the unit root-owned, under /usr/local/bin and /etc/systemd/user" 'has "$s" "install -o root -g root -m 0755 \"\$t\" /usr/local/bin/dockerd-rootless.sh" && has "$s" "put /etc/systemd/user/devbox-docker.service 0644"'
+check "the unit runs for the login user only" 'has "$s" "ConditionUser=\$LOGIN"'
+check "a locked-out box does not get the docker group back" 'has "$s" "this box is locked out -- \$LOGIN stays out of the docker group"'
+check "enables no lingering (the daemon ends with the last logout, like the linked files)" '! has "$s" "enable-linger"'
+check "default: plain docker stays the system daemon" 'has "$s" "DOCKER_DEFAULT='"'"'system'"'"'"'
+check "sshd checks the DOCKER_HOST rule before it is used, and a rejected one is taken back" 'has "$s" "sshd rejected the DOCKER_HOST rule -- put back as it was"'
+conf <<EOT
+DOCKER_DEFAULT=rootless
+EOT
+s=$(render toolchain_root_script)
+check "DOCKER_DEFAULT=rootless reaches the script" 'has "$s" "DOCKER_DEFAULT='"'"'rootless'"'"'"'
+check "the rule is for the login user alone" 'has "$s" "Match User \$LOGIN" && has "$s" "SetEnv DOCKER_HOST=unix:///run/user/\$LUID/docker.sock"'
+
+echo "the command"
+s=$(render install_test_prereqs 192.0.2.1)
+check "root part goes through box_root, not the login user's sudo" 'has "$s" "BOX_ROOT 192.0.2.1"'
+check "the shared login is closed before verifying, so the check is a new login" 'has "$s" "LOGIN_CLOSE 192.0.2.1"'
+conf <<EOT
+DOCKER_DEFAULT=podman
+EOT
+s=$(render install_test_prereqs 192.0.2.1)
+check "an unknown DOCKER_DEFAULT is refused" 'has "$s" "DOCKER_DEFAULT must be"'
+
+echo
+echo "toolchain: $pass passed, $fail failed"
+[ "$fail" -eq 0 ]
