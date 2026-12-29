@@ -265,20 +265,23 @@ EOF2
   } | box_root "$host" || die "could not deliver the login (see above)"
 }
 
-# devbox deploy azure-key <project> <env> <read|full> [renew] [app=<id> tenant=<id> [subscription=<id>]]
+# devbox deploy azure-key <project> <env> <read|full> [renew] [days=<n>] [app=<id> tenant=<id> [subscription=<id>]]
+# A certificate has to have an end date; it is ten years away unless days= says sooner.
 # An Azure sign-in for that project, env and level, by certificate. The private key is made
 # on the box, as root, and never leaves it; what is printed is the public half, which is
 # what Azure is given (not a secret). `renew` makes a new key: Azure must then be given the
 # new public half before the next run. The ids say which Azure app the key signs in as.
 deploy_azure_key() {
-  local project=${1:-} env=${2:-} level=${3:-} renew=0 app= tenant= sub= a host
-  local use="usage: $(basename "$0") deploy azure-key <project> <env> <read|full> [renew] [app=<id> tenant=<id> [subscription=<id>]]"
+  local project=${1:-} env=${2:-} level=${3:-} renew=0 app= tenant= sub= days=3650 a host
+  local use="usage: $(basename "$0") deploy azure-key <project> <env> <read|full> [renew] [days=<n>] [app=<id> tenant=<id> [subscription=<id>]]"
   deploy_name_ok "$project" && deploy_name_ok "$env" || die "$use"
   case "$level" in read|full) ;; *) die "$use" ;; esac
   shift 3
   for a in "$@"; do
     case "$a" in
       renew) renew=1 ;;
+      days=*) days=${a#days=}; case "$days" in ''|*[!0-9]*) die "azure-key: days= takes a number" ;; esac
+              [ "$days" -ge 1 ] && [ "$days" -le 3650 ] || die "azure-key: days= is between 1 and 3650 (ten years)" ;;
       app=*|tenant=*|subscription=*)
         printf '%s' "${a#*=}" | grep -qiE '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' || die "azure-key: '${a%%=*}' must be an id like 1a2b3c4d-0000-0000-0000-1a2b3c4d5e6f"
         case "$a" in app=*) app=${a#*=} ;; tenant=*) tenant=${a#*=} ;; *) sub=${a#*=} ;; esac ;;
@@ -290,8 +293,8 @@ deploy_azure_key() {
   {
     printf "set -eu
 umask 077
-P='%s'; E='%s'; L='%s'; RENEW='%s'; APP='%s'; TENANT='%s'; SUB='%s'
-" "$project" "$env" "$level" "$renew" "$app" "$tenant" "$sub"
+P='%s'; E='%s'; L='%s'; RENEW='%s'; APP='%s'; TENANT='%s'; SUB='%s'; DAYS='%s'
+" "$project" "$env" "$level" "$renew" "$app" "$tenant" "$sub" "$days"
     cat <<'EOF2'
 [ -d /etc/devbox/deploy/cred ] || { echo 'devbox-deploy is not installed on this box -- run: devbox configure --admin' >&2; exit 1; }
 command -v openssl >/dev/null || { echo "deploy: openssl is not installed on this box" >&2; exit 1; }
@@ -299,7 +302,7 @@ d=/etc/devbox/deploy/key/$P/$E/$L
 install -d -o root -g root -m 0700 /etc/devbox/deploy/key "/etc/devbox/deploy/key/$P" "/etc/devbox/deploy/key/$P/$E" "$d"
 if [ ! -f "$d/azure.pem" ] || [ "$RENEW" = 1 ]; then
   t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
-  openssl req -x509 -newkey rsa:2048 -nodes -days 180 -subj "/CN=devbox-deploy-$P-$E-$L" -keyout "$t/k" -out "$t/c" 2>/dev/null     || { echo "deploy: could not make a key" >&2; exit 1; }
+  openssl req -x509 -newkey rsa:2048 -nodes -days "$DAYS" -subj "/CN=devbox-deploy-$P-$E-$L" -keyout "$t/k" -out "$t/c" 2>/dev/null     || { echo "deploy: could not make a key" >&2; exit 1; }
   cat "$t/k" "$t/c" > "$t/pem"
   install -o root -g root -m 0600 "$t/pem" "$d/azure.pem"
   install -o root -g root -m 0600 "$t/c" "$d/azure.crt"

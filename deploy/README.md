@@ -713,8 +713,9 @@ and is never printed; the command prints the public half, which is what the othe
 given and is not a secret. `renew` makes a new pair.
 
 - `devbox deploy azure-key <project> <env> <read|full> [app=<id> tenant=<id> [subscription=<id>]]`
-  — a certificate for an Azure app (service principal). It runs out after 180 days; a run
-  warns in the last 30. A run signs in with it into its own home
+  — a certificate for an Azure app (service principal). A certificate has to have an end
+  date: ten years away, or sooner with `days=<n>` when the key is made. A run warns in the
+  last 30 days. A run signs in with it into its own home
   (`az login --service-principal … --certificate`).
 - `devbox deploy ssh-key <project> <env> <read|full> [host=<server>[:port] …]` — an SSH key
   for a server's `authorized_keys`. `host=` records that server's own key as it answers
