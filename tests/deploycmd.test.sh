@@ -71,6 +71,12 @@ us = {m.run_user(*x) for x in (("p", "prd", "gated"), ("p", "prd", "open"), ("p"
 t("each project, env and kind of run has its own user", len(us) == 4 and all(re.match(r"opd-[0-9a-f]{12}$", u) for u in us))
 t("a touch env with plan or apply actions gets a user for slip-covered runs", [r[1:] for r in m.list_users(P)] == [("p", "prd", "gated")])
 t("the token is given to the repository's own host alone", 'credential "https://github.com"' in m.gitconfig_for("https://github.com/e/p.git") and m.gitconfig_for("git@github.com:e/p.git") is None)
+R = "/subscriptions/33333333-3333-3333-3333-333333333333/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/vm"
+base = "project p https://github.com/e/p.git\nenv p dev open\naction p s read x\n"
+P2, e2 = m.parse_list(base + "azure p dev read Virtual_Machine_Contributor " + R + "\n")
+t("an azure line gives a role on one resource", not e2 and P2["p"]["azure"] == [("dev", "read", "Virtual Machine Contributor", R)])
+t("a right on a whole subscription or resource group is refused", all(m.parse_list(base + "azure p dev read Owner " + x + "\n")[1] for x in (R.split("/resourceGroups")[0], R.split("/providers")[0])))
+t("so is one for an env that is not listed", bool(m.parse_list(base + "azure p prd read Reader " + R + "\n")[1]))
 import tempfile
 d = tempfile.mkdtemp(); f = os.path.join(d, "e")
 m.write_envfile(f, {"A": 'x"y\\z', "GH": "$TOKEN"})

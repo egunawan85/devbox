@@ -717,6 +717,23 @@ given and is not a secret. `renew` makes a new pair.
   date: ten years away, or sooner with `days=<n>` when the key is made. A run warns in the
   last 30 days. A run signs in with it into its own home
   (`az login --service-principal … --certificate`).
+  Where the list says what the sign-in may do and `az` on your machine is signed in, the
+  same command sets Azure up as well: it shows what it will do and asks, then makes (or
+  updates) an app named `devbox-deploy-<project>-<env>-<level>` whose one credential is the
+  public half, gives it the listed rights, and records its ids on the box. In the list:
+
+  ```
+  azure example-web dev read Virtual_Machine_Contributor /subscriptions/<id>/resourceGroups/<group>/providers/Microsoft.Compute/virtualMachines/<vm>
+  azure example-web dev read Key_Vault_Secrets_User      /subscriptions/<id>/resourceGroups/<group>/providers/Microsoft.KeyVault/vaults/<vault>
+  ```
+
+  A role's name is written with `_` for its spaces; the resource is written whole, and a
+  whole subscription or resource group is refused. A right the app has that the list does
+  not name is reported, and taken away with `prune`. Not signed in: the command says how,
+  and is run again. Without `azure` lines it only prints the public half, to hand to Azure
+  yourself (then `app=<id> tenant=<id>`). Sign out again when done (`az logout`): that
+  sign-in is your own, and can do far more than the app. Rehearsed against a stand-in
+  `az` only.
 - `devbox deploy ssh-key <project> <env> <read|full> [host=<server>[:port] …]` — an SSH key
   for a server's `authorized_keys`. `host=` records that server's own key as it answers
   now; compare the printed fingerprint with the server's once. A run gets the key as

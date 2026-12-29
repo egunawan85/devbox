@@ -54,6 +54,8 @@ URL = re.compile(r"(https://[A-Za-z0-9.-]+/[A-Za-z0-9._/-]+|git@[A-Za-z0-9.-]+:[
 WORD = re.compile(r"[A-Za-z0-9_.,:/=@%+{}-]+\Z")
 GUID = re.compile(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\Z")
 RELPATH = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._/-]{0,255}\Z")
+ROLE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,95}\Z")
+SCOPE = re.compile(r"/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[A-Za-z0-9._()-]{1,90}/providers/[A-Za-z0-9._()/-]{3,300}\Z")
 PLACE = re.compile(r"\{([a-z][a-z0-9_]*)\}")
 LEVELS = ("read", "plan", "apply")
 
@@ -88,10 +90,10 @@ def parse_list(text):
                 err(n, "bad repository url"); continue
             if not BRANCH.match(br) or ".." in br:
                 err(n, "bad branch name"); continue
-            P[a[0]] = {"url": a[1], "branch": br, "envs": {}, "actions": {}}
+            P[a[0]] = {"url": a[1], "branch": br, "envs": {}, "actions": {}, "azure": []}
             continue
-        if kind not in ("env", "action"):
-            err(n, "unknown line (project | env | action)"); continue
+        if kind not in ("env", "action", "azure"):
+            err(n, "unknown line (project | env | action | azure)"); continue
         if not a or a[0] not in P:
             err(n, "names a project that has no 'project' line above it"); continue
         p = P[a[0]]
@@ -101,6 +103,16 @@ def parse_list(text):
             if a[1] in p["envs"]:
                 err(n, "env %s is listed twice" % a[1]); continue
             p["envs"][a[1]] = a[2]
+        elif kind == "azure":
+            # A right of that env and level's Azure sign-in, on one resource: never on a
+            # whole subscription or resource group. Read on the operator's machine only.
+            if len(a) != 5 or a[2] not in ("read", "full") or not ROLE.match(a[3]):
+                err(n, "needs: azure <project> <env> read|full <Role_Name> <resource id>   (spaces in a role's name written _)"); continue
+            if a[1] not in p["envs"]:
+                err(n, "names an env that has no 'env' line above it"); continue
+            if not SCOPE.match(a[4]) or ".." in a[4]:
+                err(n, "the resource is written whole: /subscriptions/<id>/resourceGroups/<group>/providers/<type>/<name>..."); continue
+            p["azure"].append((a[1], a[2], a[3].replace("_", " "), a[4]))
         else:
             if len(a) < 4 or not NAME.match(a[1]) or a[2] not in LEVELS:
                 err(n, "needs: action <project> <name> read|plan|apply <command ...>"); continue
@@ -122,7 +134,7 @@ def parse_list(text):
     return P, errs
 
 
-RESERVED = ("list", "allowed", "revoke", "output", "stop", "op-allow", "op-revoke", "op-status", "check-list", "users")
+RESERVED = ("list", "allowed", "revoke", "output", "stop", "op-allow", "op-revoke", "op-status", "check-list", "users", "azure")
 
 
 def load_list():
@@ -792,11 +804,15 @@ def main():
     # Validate a list file, change nothing: for the operator's machine and the installer,
     # which run a copy of this file. Never as the installed command: through the sudo rule
     # it would open a file of the caller's choosing as root.
-    if cmd in ("check-list", "users") and os.path.realpath(sys.argv[0]) != SELF and len(args) == 2:
+    if cmd in ("check-list", "users", "azure") and os.path.realpath(sys.argv[0]) != SELF and len(args) == 2:
         with open(args[1]) as f:
             P, errs = parse_list(f.read())
         for e in errs:
             sys.stderr.write("%s: %s\n" % (args[1], e))
+        if cmd == "azure" and not errs:
+            for name in sorted(P):
+                for env, level, role, scope in P[name]["azure"]:
+                    print("\t".join((name, env, level, role, scope)))
         if cmd == "users" and not errs:
             for row in list_users(P):
                 print(" ".join(row))

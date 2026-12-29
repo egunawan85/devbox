@@ -265,30 +265,18 @@ EOF2
   } | box_root "$host" || die "could not deliver the login (see above)"
 }
 
-# devbox deploy azure-key <project> <env> <read|full> [renew] [days=<n>] [app=<id> tenant=<id> [subscription=<id>]]
+# devbox deploy azure-key <project> <env> <read|full> [renew] [prune] [days=<n>] [app=<id> tenant=<id> [subscription=<id>]]
 # A certificate has to have an end date; it is ten years away unless days= says sooner.
+# Where the list has `azure` lines for it and az on this machine is signed in, the app in
+# Azure is made or updated to match too (asked first), and its ids recorded on the box.
 # An Azure sign-in for that project, env and level, by certificate. The private key is made
 # on the box, as root, and never leaves it; what is printed is the public half, which is
 # what Azure is given (not a secret). `renew` makes a new key: Azure must then be given the
 # new public half before the next run. The ids say which Azure app the key signs in as.
-deploy_azure_key() {
-  local project=${1:-} env=${2:-} level=${3:-} renew=0 app= tenant= sub= days=3650 a host
-  local use="usage: $(basename "$0") deploy azure-key <project> <env> <read|full> [renew] [days=<n>] [app=<id> tenant=<id> [subscription=<id>]]"
-  deploy_name_ok "$project" && deploy_name_ok "$env" || die "$use"
-  case "$level" in read|full) ;; *) die "$use" ;; esac
-  shift 3
-  for a in "$@"; do
-    case "$a" in
-      renew) renew=1 ;;
-      days=*) days=${a#days=}; case "$days" in ''|*[!0-9]*) die "azure-key: days= takes a number" ;; esac
-              [ "$days" -ge 1 ] && [ "$days" -le 3650 ] || die "azure-key: days= is between 1 and 3650 (ten years)" ;;
-      app=*|tenant=*|subscription=*)
-        printf '%s' "${a#*=}" | grep -qiE '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' || die "azure-key: '${a%%=*}' must be an id like 1a2b3c4d-0000-0000-0000-1a2b3c4d5e6f"
-        case "$a" in app=*) app=${a#*=} ;; tenant=*) tenant=${a#*=} ;; *) sub=${a#*=} ;; esac ;;
-      *) die "$use" ;;
-    esac
-  done
-  if [ -n "$app$tenant$sub" ]; then [ -n "$app" ] && [ -n "$tenant" ] || die "azure-key: give app= and tenant= together"; fi
+# The box's part: make the key if there is none (or renew), record the ids, print the state
+# and the public half.
+deploy_azure_key_box() { # project env level renew app tenant sub days
+  local project=$1 env=$2 level=$3 renew=$4 app=$5 tenant=$6 sub=$7 days=$8 host
   host=$(vaulthelper_host) || exit 1
   {
     printf "set -eu
@@ -321,7 +309,110 @@ if [ -f "$d/azure.json" ]; then echo "  ids:       $(tr -d '{}"' < "$d/azure.jso
 echo "  public half (give this to Azure; it is not a secret):"
 cat "$d/azure.crt"
 EOF2
-  } | box_root "$host" || die "azure-key failed (see above)"
+  } | box_root "$host"
+}
+
+# Azure's part, from this machine, with the operator's own az sign-in: an app named for
+# the project, env and level, whose one credential is the public half in $4, and the
+# rights the list's `azure` lines give it -- each on one resource. Prints "<app> <tenant>
+# <subscription>" as its last line. Nothing here is secret.
+deploy_azure_apply() { # project env level certfile [prune]
+  local project=$1 env=$2 level=$3 cert=$4 prune=${5:-0} rights sub tenant name app oid role scope have extra answer err n=0
+  rights=$(python3 -I "$SCRIPT_DIR/box/devbox-deploy" azure "$(deploy_list_file)" | awk -F'\t' -v p="$project" -v e="$env" -v l="$level" '$1 == p && $2 == e && $3 == l { print $4 "\t" $5 }') || return 1
+  [ -n "$rights" ] || { log "the deploy list has no 'azure' lines for $project $env $level — Azure is left as it is (give it the public half above yourself, then: app=… tenant=…)"; return 3; }
+  command -v az >/dev/null 2>&1 || { warn "az is not installed on this machine — Azure is left as it is"; return 3; }
+  sub=$(printf '%s\n' "$rights" | awk -F'\t' '{ split($2, a, "/"); print a[3] }' | sort -u)
+  [ "$(printf '%s\n' "$sub" | grep -c .)" = 1 ] || die "azure-key: the 'azure' lines for $project $env $level name more than one subscription"
+  tenant=$(az account show --subscription "$sub" --query tenantId -o tsv 2>/dev/null | tr -d '\r') || tenant=
+  if [ -z "$tenant" ] || ! az account get-access-token --subscription "$sub" --query expiresOn -o tsv >/dev/null 2>&1 \
+     || ! az ad signed-in-user show --query id -o tsv >/dev/null 2>&1; then
+    {
+      echo "az on this machine is not signed in to subscription $sub (or its sign-in ran out)."
+      echo "Sign in, then run this same command again — the key on the box is kept:"
+      echo "  az login${tenant:+ --tenant $tenant}"
+    } >&2
+    return 4
+  fi
+  name="devbox-deploy-$project-$env-$level"
+  app=$(az ad app list --display-name "$name" --query '[0].appId' -o tsv | tr -d '\r')
+  {
+    echo "In Azure (tenant $tenant, subscription $sub), with your sign-in on this machine:"
+    if [ -n "$app" ]; then echo "  app '$name' exists ($app): its credentials are replaced by the public half above"
+    else echo "  make app '$name', whose one credential is the public half above"; fi
+    printf '%s\n' "$rights" | while IFS=$'\t' read -r role scope; do echo "  give it: $role  on  ${scope##*/providers/}"; done
+    printf "Go on? Type yes: "
+  } >&2
+  [ -t 0 ] || die "azure-key: changing Azure is confirmed at a terminal"
+  read -r answer || true
+  [ "$answer" = yes ] || die "not done — Azure is as it was"
+  if [ -z "$app" ]; then
+    app=$(az ad app create --display-name "$name" --sign-in-audience AzureADMyOrg --query appId -o tsv | tr -d '\r') && [ -n "$app" ] || die "azure-key: could not make the app (above)"
+    log "made app $name ($app)"
+  fi
+  az ad app credential reset --id "$app" --cert "@$cert" -o none || die "azure-key: could not give the app its certificate (above)"
+  log "the app's one credential is now this key's public half"
+  oid=$(az ad sp show --id "$app" --query id -o tsv 2>/dev/null | tr -d '\r') || oid=
+  [ -n "$oid" ] || oid=$(az ad sp create --id "$app" --query id -o tsv | tr -d '\r')
+  [ -n "$oid" ] || die "azure-key: could not make the app's service principal"
+  while IFS=$'\t' read -r role scope; do
+    # A new service principal takes a moment to be known everywhere: try a few times.
+    n=0
+    until err=$(az role assignment create --assignee-object-id "$oid" --assignee-principal-type ServicePrincipal --role "$role" --scope "$scope" -o none 2>&1); do
+      n=$((n + 1)); [ "$n" -lt 6 ] || { printf '%s\n' "$err" >&2; die "azure-key: could not give '$role' on $scope (does your sign-in have the right to assign roles there?)"; }
+      sleep 10
+    done
+    log "it has: $role  on  ${scope##*/providers/}"
+  done <<EOF2
+$rights
+EOF2
+  have=$(az role assignment list --assignee "$oid" --all --subscription "$sub" --query '[].[roleDefinitionName,scope,id]' -o tsv | tr -d '\r')
+  extra=$(printf '%s\n' "$have" | while IFS=$'\t' read -r role scope id; do
+    [ -n "$role" ] || continue
+    printf '%s\n' "$rights" | grep -qixF "$role"$'\t'"$scope" || printf '%s\t%s\t%s\n' "$role" "$scope" "$id"
+  done)
+  if [ -n "$extra" ]; then
+    printf '%s\n' "$extra" | while IFS=$'\t' read -r role scope id; do
+      if [ "$prune" = 1 ]; then az role assignment delete --ids "$id" -o none && log "took away (not in the list): $role  on  ${scope##*/providers/}"
+      else warn "it also has, and the list does not say so: $role  on  $scope   (to take it away: add 'prune')"; fi
+    done
+  fi
+  printf '%s %s %s\n' "$app" "$tenant" "$sub"
+}
+
+deploy_azure_key() {
+  local project=${1:-} env=${2:-} level=${3:-} renew=0 prune=0 app= tenant= sub= days=3650 a out cert ids rc
+  local use="usage: $(basename "$0") deploy azure-key <project> <env> <read|full> [renew] [prune] [days=<n>] [app=<id> tenant=<id> [subscription=<id>]]"
+  deploy_name_ok "$project" && deploy_name_ok "$env" || die "$use"
+  case "$level" in read|full) ;; *) die "$use" ;; esac
+  shift 3
+  for a in "$@"; do
+    case "$a" in
+      renew) renew=1 ;;
+      prune) prune=1 ;;
+      days=*) days=${a#days=}; case "$days" in ''|*[!0-9]*) die "azure-key: days= takes a number" ;; esac
+              [ "$days" -ge 1 ] && [ "$days" -le 3650 ] || die "azure-key: days= is between 1 and 3650 (ten years)" ;;
+      app=*|tenant=*|subscription=*)
+        printf '%s' "${a#*=}" | grep -qiE '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' || die "azure-key: '${a%%=*}' must be an id like 1a2b3c4d-0000-0000-0000-1a2b3c4d5e6f"
+        case "$a" in app=*) app=${a#*=} ;; tenant=*) tenant=${a#*=} ;; *) sub=${a#*=} ;; esac ;;
+      *) die "$use" ;;
+    esac
+  done
+  if [ -n "$app$tenant$sub" ]; then [ -n "$app" ] && [ -n "$tenant" ] || die "azure-key: give app= and tenant= together"; fi
+  out=$(deploy_azure_key_box "$project" "$env" "$level" "$renew" "$app" "$tenant" "$sub" "$days") || die "azure-key failed (see above)"
+  printf '%s\n' "$out"
+  [ -z "$app" ] || return 0                       # ids given by hand: nothing to ask Azure
+  cert=$(mktemp) || die "azure-key: no temporary file"
+  printf '%s\n' "$out" | sed -n '/^-----BEGIN CERTIFICATE-----$/,/^-----END CERTIFICATE-----$/p' > "$cert"
+  grep -q 'END CERTIFICATE' "$cert" || { rm -f "$cert"; die "azure-key: the box did not print the public half"; }
+  rc=0; ids=$(deploy_azure_apply "$project" "$env" "$level" "$cert" "$prune") || rc=$?
+  rm -f "$cert"
+  case "$rc" in 0) ;; 3) return 0 ;; *) exit 1 ;; esac
+  ids=$(printf '%s\n' "$ids" | tail -1)
+  set -- $ids
+  if printf '%s\n' "$out" | grep -q "app:$1,tenant:$2,subscription:$3"; then log "the box already has these ids — done"; return 0; fi
+  log "recording the app on the box"
+  deploy_azure_key_box "$project" "$env" "$level" 0 "$1" "$2" "$3" "$days" | sed -n '/^deploy: recorded/p;/^  ids:/p' || die "azure-key: could not record the ids (run again)"
+  log "done — $project $env ($level) signs in to Azure as $1"
 }
 
 # devbox deploy ssh-key <project> <env> <read|full> [renew] [host=<server>[:port] ...]
