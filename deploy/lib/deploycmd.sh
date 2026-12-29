@@ -546,14 +546,22 @@ EOF2
   } | box_root "$host" || die "ssh-key failed (see above)"
 }
 
-# devbox deploy setup <project> <env> — everything one project and env needs beyond the
+# devbox deploy setup <project> <env> [prune] — everything one project and env needs beyond the
 # list itself, from the list's `github`, `azure` and `settings` lines: the repository key,
 # the Azure sign-in of each level, and the settings files. Each part asks before it changes
-# anything outside the box, and each is safe to run again.
+# anything outside the box, and each is safe to run again. It installs the list on the box
+# first when the box's is older. `prune` also takes away Azure rights the list no longer names.
 deploy_setup() {
-  local project=${1:-} env=${2:-} rows level mode path master dir did=0 l
-  deploy_name_ok "$project" && deploy_name_ok "$env" && [ $# -eq 2 ] || die "usage: $(basename "$0") deploy setup <project> <env>"
+  local project=${1:-} env=${2:-} prune=${3:-} rows level mode path master dir did=0 l host
+  deploy_name_ok "$project" && deploy_name_ok "$env" && { [ $# -eq 2 ] || { [ $# -eq 3 ] && [ "$prune" = prune ]; }; } \
+    || die "usage: $(basename "$0") deploy setup <project> <env> [prune]"
   deploy_list >/dev/null || die "invalid deploy list (see above)"
+  # The box first, when what it has is not what this machine would send now (a changed list).
+  host=$(vaulthelper_host) || exit 1
+  if admin_stale "$host"; then
+    log "— the box's root-owned part is older than this machine's (the list changed?): installing it"
+    admin_configure "$host"
+  fi
   rows=$(python3 -I "$SCRIPT_DIR/box/devbox-deploy" extras "$(deploy_list_file)" | awk -F'\t' -v p="$project" -v e="$env" '$2 == p && $3 == e') || die "invalid deploy list"
   [ -n "$rows" ] || die "setup: the deploy list has no github, azure or settings lines for $project $env"
   for l in $(printf '%s\n' "$rows" | awk -F'\t' '$1 == "github" { print $4 ":" $5 }'); do
@@ -564,7 +572,7 @@ deploy_setup() {
   done
   for level in $(printf '%s\n' "$rows" | awk -F'\t' '$1 == "azure" { print $4 }' | sort -u); do
     log "— the Azure sign-in ($level)"
-    ( deploy_azure_key "$project" "$env" "$level" ) || die "setup stopped at the Azure sign-in"
+    ( deploy_azure_key "$project" "$env" "$level" $prune ) || die "setup stopped at the Azure sign-in"
     did=1
   done
   for level in $(printf '%s\n' "$rows" | awk -F'\t' '$1 == "settings" { print $4 }' | sort -u); do

@@ -772,13 +772,15 @@ A run can read its key while it runs. Rehearsed against a server (SSH) and a sta
    its own for the repository, read-only or `write`. `azure` gives its Azure sign-in one
    right on one resource. `settings` names a file the deploy reads that is not in git:
    where it goes in the project, and its master under the profile's folder.
-2. **Install the list**: `devbox configure --admin`.
-3. **Set it up**: `devbox deploy setup <project> <env>`, with `gh` and `az` signed in on
-   your machine. It makes the keys on the box, shows what it will change on GitHub and in
+2. **Set it up**: `devbox deploy setup <project> <env>`, with `gh` and `az` signed in on
+   your machine. It installs the list on the box if the box's is older, makes the keys on
+   the box, shows what it will change on GitHub and in
    Azure and asks, and delivers the settings files. Safe to run again; sign out of `az`
-   after.
-4. **Try a read action**, then a plan, then a deploy of the lowest env.
-5. **Remove the login user's own way in** to the same places — its cloud sign-in, token,
+   after. After a later change to the list, the same command again brings the box, GitHub
+   and Azure in line with it; add `prune` to take away Azure rights the list no longer
+   names.
+3. **Try a read action**, then a plan, then a deploy of the lowest env.
+4. **Remove the login user's own way in** to the same places — its cloud sign-in, token,
    SSH key. Until then this is a convenience, not a barrier.
 
 What has no key pair (a token, a password) still goes in a login folder's `env` file and
