@@ -697,7 +697,6 @@ setup_step_toolchain() {
       *)      setup_note "could not ask the box whether it uses Docker without root — check with: $(basename "$0") toolchain"; return 0 ;;
     esac
   fi
-  SETUP_BOX_EXISTS=1
   if [ "$SETUP_CONFIGURE" = 1 ] || { [ "$SETUP_YES" = 0 ] && setup_may "install it on the box now ($(basename "$0") toolchain)"; }; then
     if ( cmd_toolchain ); then
       setup_done "the box's sessions now use Docker without root — run your projects' tests to see they still pass"
