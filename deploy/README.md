@@ -634,7 +634,9 @@ What a run does:
 4. Runs the action as a locked user, in a unit of its own, so everything it started is
    gone when it ends. The run goes on if the caller's connection drops; its output is kept
    (`devbox-deploy output`), and `devbox-deploy stop <run>` ends it. A stopped run is
-   never a success: it does not use up a permission slip.
+   never a success: it does not use up a permission slip. A stop asks the command itself first
+   and gives it five minutes (a deploy script may hold a lock on a server that it has to
+   give back); what is left when it ends is killed.
 5. Removes the run's home, its environment file and the settings files. Writes the start
    and the end to the action log (`devbox deploy log`).
 
