@@ -209,9 +209,11 @@ check "answering yes does every step" '[ "$rc" = 0 ] && [ -f "$CONF" ] && [ "$H/
 check "the two security keys are made, touch only" '[ -f "$H/.ssh/id_ghost_yk1.pub" ] && [ -f "$H/.ssh/id_ghost_yk2.pub" ] && [ "$(grep -c "^sk-keygen -t ed25519-sk -O application=ssh:devbox-ghost" "$STATE/calls")" = 2 ] && ! grep -q "verify-required" "$STATE/calls"' "$(grep keygen "$STATE/calls")"
 check "and the operator is told to back the key files up" 'printf "%s" "$out" | grep -q "back up .*id_ghost_yk1"'
 check "and named in the config, \$HOME kept symbolic" 'grep -qx "ADMIN_USER=ghost" "$CONF" && grep -qx "ADMIN_PUBKEY_FILES=\"\\\$HOME/.ssh/id_ghost_yk1.pub \\\$HOME/.ssh/id_ghost_yk2.pub\"" "$CONF"' "$(grep ^ADMIN "$CONF")"
+check "a profile with the admin user is set to Docker without root" 'grep -qx "DOCKER_DEFAULT=rootless" "$CONF" && [ "$(grep -c "^DOCKER_DEFAULT" "$CONF")" = 1 ]' "$(grep DOCKER "$CONF")"
 check "with no box, none is created and none contacted" 'printf "%s" "$out" | grep -q "no box yet" && ! grep -q -E "^doctl compute droplet create|^ssh " "$STATE/calls"' "$(cat "$STATE/calls")"
 sleep 1; before=$(snapshot)
 asked y
+check "a second run reports Docker without root as already chosen" 'printf "%s" "$out" | grep -q "ok    sessions on the box use Docker without root"' "$out"
 check "a second run has nothing to ask" '! printf "%s" "$out" | grep -q "\[y/N\]" && [ "$(snapshot)" = "$before" ] && [ "$rc" = 0 ]' "$out"
 
 echo "only one security key"

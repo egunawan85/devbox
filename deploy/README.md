@@ -415,7 +415,7 @@ login user's own sudo.
 | The vault is locked and `devbox-vault` installed | `devbox configure --admin`, `devbox vault migrate` |
 | Root runs no file the login user can edit | it scans root's PATH, system units, cron and sudo rules, and lists what it finds |
 | Every project deploys through the locked deploy command | you say so: `--deploys-confirmed`. **That command is not built yet.** |
-| Tests run without the docker group | set `DOCKER_DEFAULT=rootless` in the profile, run `devbox toolchain`, run each project's tests; then you say so: `--tests-without-docker` |
+| Tests run without the docker group | `devbox setup` offers it (it sets `DOCKER_DEFAULT=rootless` in the profile and runs `devbox toolchain`); run each project's tests; then you say so: `--tests-without-docker` |
 | The box reaches its repository without your forwarded agent | give the box's own key read access to the repository (a deploy key), or `--keep-agent-forwarding` |
 
 **Afterwards it checks that the login user is really locked out** — as that user: no
@@ -857,6 +857,11 @@ The box runs **two Docker daemons**:
 | Images and volumes | `/var/lib/docker` | `~/.local/share/docker`: a separate set, pulled again |
 
 `DOCKER_DEFAULT` in the profile says which one a session's plain `docker` means:
+
+`devbox setup` makes this choice for a profile that has the admin user: it asks once, adds
+`DOCKER_DEFAULT=rootless` to the profile, and (when the box exists and you say yes) runs
+`devbox toolchain` to apply it. A profile that already names a daemon is left as it is; to
+go back, change the line to `system` and run `devbox toolchain`.
 
 - `system` (the default): as before.
 - `rootless`: sshd sets `DOCKER_HOST=unix:///run/user/<uid>/docker.sock` for every ssh

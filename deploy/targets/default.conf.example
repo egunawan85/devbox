@@ -82,4 +82,5 @@ VAULT_MOUNT=secret
 #   system   = the box's root daemon; needs the docker group, which is root in all but name
 #   rootless = the login user's own daemon, no root. Needed before `admin lockout`.
 # After changing it: devbox toolchain   (applies to logins made afterwards)
+# `devbox setup` adds DOCKER_DEFAULT=rootless for you on a profile that has the admin user.
 #DOCKER_DEFAULT=system

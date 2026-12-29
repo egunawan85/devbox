@@ -154,7 +154,8 @@ Each requirement is observable — you can check whether a given box satisfies i
   root-owned, a user service that lives from first login to last logout). With
   `DOCKER_DEFAULT=rootless`, sshd points the login user's sessions at it
   (`DOCKER_HOST`, from a root-owned file), so tests that start containers run without
-  the docker group.
+  the docker group. `devbox setup` offers that setting, once, to a profile that has the
+  admin user, and then offers to run `devbox toolchain` against the box.
 - **A13** _Operator-started._ **Final lock-out.** `devbox admin lockout`, run as the
   admin user, removes the login user's root-equivalent groups and its unrestricted sudo
   rule (keeping the rules for `devbox-vault` and `secrets-push`), removes the linked

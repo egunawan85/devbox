@@ -16,6 +16,8 @@
 #   devbox setup --add-admin-key  enrol a second security key as the admin's backup
 #   devbox setup --configure  when the laptop is ready and the box exists, also run
 #                           `devbox configure --admin` against it without asking
+#                           (and `devbox toolchain`, when the profile asks for Docker
+#                           without root and the box does not have it yet)
 #
 # The box is the one thing setup reaches beyond this machine, and only at the very end:
 # when this run changed something the box has to learn (the admin user's keys), it asks
@@ -641,6 +643,74 @@ setup_step_loginkey() {
   setup_done "this profile now logs in with the Touch ID key '$SETUP_LOGIN_KEY_NAME' ($pub) — the keys that worked before still work"
 }
 
+# ---- Docker without root -------------------------------------------------------------
+# A box with the admin user is one that will be locked out (spec A16): its login user then
+# loses the docker group, so its sessions should already be using their own rootless
+# daemon. Setup records that choice in the profile once; the box learns it in the last
+# step (`devbox toolchain`). A profile that already says which daemon it wants is left alone.
+SETUP_DOCKER_STALE=0
+setup_step_docker() {
+  local os have
+  os=$(setup_conf_val "$SETUP_CONF" OS); : "${os:=linux}"
+  [ "$os" = linux ] || return 0
+  [ "$(setup_conf_val "$SETUP_CONF" CREDENTIAL_FREE)" = 1 ] && return 0
+  [ -n "$(setup_conf_val "$SETUP_CONF" ADMIN_PUBKEY_FILES)" ] || return 0
+  have=$(setup_conf_val "$SETUP_CONF" DOCKER_DEFAULT)
+  case "$have" in
+    rootless) setup_ok "sessions on the box use Docker without root (DOCKER_DEFAULT=rootless)"; return 0 ;;
+    system)   setup_note "sessions on the box use the system Docker (DOCKER_DEFAULT=system in $SETUP_CONF) — the final lock-out needs 'rootless'"; return 0 ;;
+    '') ;;
+    *)        setup_todo "DOCKER_DEFAULT in $SETUP_CONF must be 'system' or 'rootless'"; return 0 ;;
+  esac
+  [ "$SETUP_CONF" = "$CONF" ] || return 0
+  # A choice about an existing profile, so it takes a person at a terminal (as the Touch ID
+  # keys do): an unattended run leaves the config as it is.
+  if [ -t 0 ] && setup_may "use Docker without root for this profile's sessions (the system Docker stays installed)"; then
+    {
+      printf '\n# --- Docker without root for the login user (added by devbox setup; "system" switches back) ---\n'
+      printf 'DOCKER_DEFAULT=rootless\n'
+    } >> "$CONF"
+    setup_done "this profile's sessions will use Docker without root (DOCKER_DEFAULT=rootless in $CONF)"
+    SETUP_DOCKER_STALE=1
+  else
+    setup_note "optional, needed before the final lock-out: Docker without root — setup would add DOCKER_DEFAULT=rootless to $SETUP_CONF"
+  fi
+}
+
+# The box's side of that choice. Runs only when nothing is left to do here and a box
+# exists; like the step above it, --yes does not answer for the box, --configure does.
+SETUP_DOCKER_RULE=/etc/ssh/sshd_config.d/95-devbox-docker.conf
+setup_step_toolchain() {
+  [ "$SETUP_CHECK" = 0 ] && [ "$SETUP_N_TODO" -eq 0 ] || return 0
+  [ "$(setup_conf_val "$SETUP_CONF" DOCKER_DEFAULT)" = rootless ] || return 0
+  [ "$SETUP_CONF" = "$CONF" ] || return 0
+  local exists state
+  exists=$( ( load_conf; prov_exists ) 2>/dev/null || true )
+  [ -n "$exists" ] || return 0
+  if [ "$SETUP_DOCKER_STALE" != 1 ] && [ "$SETUP_CONFIGURE" != 1 ]; then
+    # An earlier run may have recorded the choice without applying it: ask the box.
+    state=$( ( load_conf; ip=$(prov_ip 2>/dev/null) && [ -n "$ip" ] \
+               && ssh_box "$ip" "test -e $SETUP_DOCKER_RULE && echo there || echo absent" </dev/null ) 2>/dev/null || true )
+    case "$state" in
+      there)  setup_ok "the box's sessions use Docker without root"; return 0 ;;
+      absent) setup_note "the box does not use Docker without root yet" ;;
+      *)      setup_note "could not ask the box whether it uses Docker without root — check with: $(basename "$0") toolchain"; return 0 ;;
+    esac
+  fi
+  SETUP_BOX_EXISTS=1
+  if [ "$SETUP_CONFIGURE" = 1 ] || { [ "$SETUP_YES" = 0 ] && setup_may "install it on the box now ($(basename "$0") toolchain)"; }; then
+    if ( cmd_toolchain ); then
+      setup_done "the box's sessions now use Docker without root — run your projects' tests to see they still pass"
+      SETUP_DOCKER_STALE=0
+    else
+      setup_todo "installing Docker without root on the box failed (see above) — fix it, then run: $(basename "$0") toolchain"
+    fi
+  else
+    SETUP_DOCKER_STALE=1
+    setup_note "the box does not use it yet — apply it with: $(basename "$0") toolchain"
+  fi
+}
+
 setup_admin_add_backup() {
   local admin=$1 first=$2 k2 pin rel2
   k2="$HOME/.ssh/id_${admin}_yk2"
@@ -726,7 +796,9 @@ cmd_setup() {
     setup_step_admin
     setup_step_vaultkey
     setup_step_loginkey
+    setup_step_docker
     setup_step_box
+    setup_step_toolchain
   fi
   if [ "$SETUP_N_TODO" -gt 0 ]; then
     echo "setup: $SETUP_N_TODO thing(s) left to do (the 'todo' lines above) — then run '$(basename "$0") setup' again"
@@ -736,7 +808,9 @@ cmd_setup() {
   [ "$SETUP_N_WARN" -eq 0 ] || changed="$changed, $SETUP_N_WARN warning(s)"
   # Name the profile in the next command when it is not the default one.
   local cli; cli=$(basename "$0"); [ "$DEVBOX_PROFILE" = default ] || cli="$cli -p $DEVBOX_PROFILE"
-  if [ "$SETUP_BOX_DONE" = 1 ]; then
+  if [ "$SETUP_DOCKER_STALE" = 1 ]; then
+    echo "setup: this machine is ready ($changed) — the box does not use Docker without root yet; apply it with: $cli toolchain"
+  elif [ "$SETUP_BOX_DONE" = 1 ]; then
     echo "setup: this machine and the box are ready ($changed) — next, prove the admin key: $cli admin check"
   else
     if [ "${SETUP_BOX_EXISTS:-0}" = 1 ]; then echo "setup: this machine is ready ($changed) — the box does not know yet; apply it with: $cli configure --admin"

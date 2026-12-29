@@ -109,7 +109,10 @@ secrets_cmd_close() {
 
 secrets_cmd_status() {
   if ! secrets_protected; then echo "secrets folder: NOT protected — plain files at $DEVBOX_SECRETS_ROOT (protect it with: $(basename "$0") secrets init)"
-  elif secrets_open; then echo "secrets folder: open at $DEVBOX_SECRETS_ROOT (image: $DEVBOX_SECRETS_IMAGE)"; local n; n=$(secrets_autoclose_note); [ -z "$n" ] || echo "  $n"
+  elif secrets_open; then
+    # One write, so a reader that stops at the first line (grep -q) does not break the pipe.
+    local n; n=$(secrets_autoclose_note)
+    printf 'secrets folder: open at %s (image: %s)%s\n' "$DEVBOX_SECRETS_ROOT" "$DEVBOX_SECRETS_IMAGE" "${n:+$(printf '\n  %s' "$n")}"
   else echo "secrets folder: closed (image: $DEVBOX_SECRETS_IMAGE)"; fi
 }
 
