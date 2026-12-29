@@ -77,6 +77,11 @@ P2, e2 = m.parse_list(base + "azure p dev read Virtual_Machine_Contributor " + R
 t("an azure line gives a role on one resource", not e2 and P2["p"]["azure"] == [("dev", "read", "Virtual Machine Contributor", R)])
 t("a right on a whole subscription or resource group is refused", all(m.parse_list(base + "azure p dev read Owner " + x + "\n")[1] for x in (R.split("/resourceGroups")[0], R.split("/providers")[0])))
 t("so is one for an env that is not listed", bool(m.parse_list(base + "azure p prd read Reader " + R + "\n")[1]))
+gb = "project p git@github.com:e/p.git\nenv p dev open\naction p s read x\n"
+P3, e3 = m.parse_list(gb + "github p dev read write\nsettings p dev read deploy/config/.env.x secrets/p/x.env\n")
+t("github and settings lines are read", not e3 and P3["p"]["github"] == [("dev", "read", "write")] and P3["p"]["settings"] == [("dev", "read", "deploy/config/.env.x", "secrets/p/x.env")])
+t("a github key needs the repository written for ssh", bool(m.parse_list(base + "github p dev read write\n")[1]))
+t("a settings path may not climb out", bool(m.parse_list(gb + "settings p dev read ../x secrets/x\n")[1]) and bool(m.parse_list(gb + "settings p dev read .git/config secrets/x\n")[1]))
 import tempfile
 d = tempfile.mkdtemp(); f = os.path.join(d, "e")
 m.write_envfile(f, {"A": 'x"y\\z', "GH": "$TOKEN"})

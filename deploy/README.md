@@ -754,20 +754,36 @@ A run can read its key while it runs. Rehearsed against a server (SSH) and a sta
 
 ### Adding a project
 
-1. **List it** in `~/.config/devbox/<profile>/deploy.list`: a `project` line (repository,
-   branch), an `env` line for each environment (`open`, or `touch` for one that needs your
-   go-ahead), an `action` line for each command. Give a read-only command level `read`, a
-   plan that may write `plan`, a change `apply`. Leave out every flag that weakens a check.
+1. **List it** in `~/.config/devbox/<profile>/deploy.list`:
+
+   ```
+   project  example-web git@github.com:example/example-web.git
+   env      example-web dev open
+   action   example-web status read  deploy/status.sh {env}
+   action   example-web deploy apply deploy/release.sh {env} {commit} --apply
+   github   example-web dev read write
+   azure    example-web dev read Key_Vault_Secrets_User /subscriptions/<id>/resourceGroups/<group>/providers/Microsoft.KeyVault/vaults/<vault>
+   settings example-web dev read deploy/config/.env.provision.dev secrets/example-web/provision.dev.env
+   ```
+
+   An `env` is `open`, or `touch` for one that needs your go-ahead. An action's level is
+   `read` for a read-only command, `plan` for a plan that may write, `apply` for a change;
+   leave out every flag that weakens a check. `github` gives that env and level a key of
+   its own for the repository, read-only or `write`. `azure` gives its Azure sign-in one
+   right on one resource. `settings` names a file the deploy reads that is not in git:
+   where it goes in the project, and its master under the profile's folder.
 2. **Install the list**: `devbox configure --admin`.
-3. **Make its keys** on the box (`azure-key`, `ssh-key`), per env; `read` for what every
-   action needs, `full` for what only plan and apply need. Give the public half to the
-   other side, with rights on that env's resources only.
-4. **Deliver what has no key pair**: a repository token limited to this repository
-   (`env`: `GH_TOKEN=…`) and the settings files the deploy reads that are not in git
-   (`repo/…`), with `devbox deploy credential`.
-5. **Try a read action**, then a plan, then a deploy of the lowest env.
-6. **Remove the login user's own way in** to the same places — its cloud sign-in, token,
+3. **Set it up**: `devbox deploy setup <project> <env>`, with `gh` and `az` signed in on
+   your machine. It makes the keys on the box, shows what it will change on GitHub and in
+   Azure and asks, and delivers the settings files. Safe to run again; sign out of `az`
+   after.
+4. **Try a read action**, then a plan, then a deploy of the lowest env.
+5. **Remove the login user's own way in** to the same places — its cloud sign-in, token,
    SSH key. Until then this is a convenience, not a barrier.
+
+What has no key pair (a token, a password) still goes in a login folder's `env` file and
+is delivered with `devbox deploy credential`; a server reached over SSH gets its key
+with `devbox deploy ssh-key`.
 
 A deploy tool the project needs must be installed for every user of the box: the deploy
 users have no use of the login user's home.

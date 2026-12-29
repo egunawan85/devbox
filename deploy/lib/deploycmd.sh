@@ -541,6 +541,46 @@ EOF2
   } | box_root "$host" || die "ssh-key failed (see above)"
 }
 
+# devbox deploy setup <project> <env> — everything one project and env needs beyond the
+# list itself, from the list's `github`, `azure` and `settings` lines: the repository key,
+# the Azure sign-in of each level, and the settings files. Each part asks before it changes
+# anything outside the box, and each is safe to run again.
+deploy_setup() {
+  local project=${1:-} env=${2:-} rows level mode path master dir did=0 l
+  deploy_name_ok "$project" && deploy_name_ok "$env" && [ $# -eq 2 ] || die "usage: $(basename "$0") deploy setup <project> <env>"
+  deploy_list >/dev/null || die "invalid deploy list (see above)"
+  rows=$(python3 -I "$SCRIPT_DIR/box/devbox-deploy" extras "$(deploy_list_file)" | awk -F'\t' -v p="$project" -v e="$env" '$2 == p && $3 == e') || die "invalid deploy list"
+  [ -n "$rows" ] || die "setup: the deploy list has no github, azure or settings lines for $project $env"
+  for l in $(printf '%s\n' "$rows" | awk -F'\t' '$1 == "github" { print $4 ":" $5 }'); do
+    level=${l%%:*}; mode=${l##*:}
+    log "— the repository key ($level, $mode)"
+    ( if [ "$mode" = write ]; then deploy_github_key "$project" "$env" "$level" write; else deploy_github_key "$project" "$env" "$level"; fi ) || die "setup stopped at the repository key"
+    did=1
+  done
+  for level in $(printf '%s\n' "$rows" | awk -F'\t' '$1 == "azure" { print $4 }' | sort -u); do
+    log "— the Azure sign-in ($level)"
+    ( deploy_azure_key "$project" "$env" "$level" ) || die "setup stopped at the Azure sign-in"
+    did=1
+  done
+  for level in $(printf '%s\n' "$rows" | awk -F'\t' '$1 == "settings" { print $4 }' | sort -u); do
+    secrets_need_open
+    dir="$(deploy_cred_root)/$project/$env/$level"
+    rm -rf "$dir/repo"
+    while IFS=$'\t' read -r _ _ _ l path master; do
+      [ "$l" = "$level" ] || continue
+      [ -f "$DEVBOX_HOME/$master" ] || die "setup: no such file $DEVBOX_HOME/$master (named by a settings line)"
+      mkdir -p "$dir/repo/$(dirname "$path")"
+      ln -sf "$DEVBOX_HOME/$master" "$dir/repo/$path"
+    done <<EOF2
+$(printf '%s\n' "$rows" | awk -F'\t' '$1 == "settings"')
+EOF2
+    log "— the settings files ($level)"
+    deploy_credential "$project" "$env" "$level"
+    did=1
+  done
+  [ "$did" = 1 ] && log "setup of $project $env is done — try a read action: $(basename "$0") deploy $project $env <action>"
+}
+
 # devbox deploy allow | revoke | allowed | list | log | output | credential | <project> <env> <action> [name=value...]
 cmd_deploy() {
   load_conf
@@ -552,6 +592,7 @@ cmd_deploy() {
     azure-key)  shift; deploy_azure_key "$@"; return ;;
     ssh-key)    shift; deploy_ssh_key "$@"; return ;;
     github-key) shift; deploy_github_key "$@"; return ;;
+    setup)      shift; deploy_setup "$@"; return ;;
     log)        shift; vault_log "$@"; return ;;
   esac
   for a in "$@"; do case "$a" in -*|*[!A-Za-z0-9._/@+:=-]*) die "deploy: bad argument '$a'" ;; esac; done

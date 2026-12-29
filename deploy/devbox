@@ -35,6 +35,7 @@
 #   devbox [-p PROFILE] deploy <project> <env> <action> [name=value ...]  run a listed action (deploy, rollback, status …) on the box, as its locked deploy user
 #   devbox [-p PROFILE] deploy allow <project> <env> [time]  let ONE deploy to a touch env go ahead (default 2h; Touch ID)
 #   devbox [-p PROFILE] deploy revoke [project [env]] | allowed | list | log [lines] | output [run] | stop [run]
+#   devbox [-p PROFILE] deploy setup <project> <env>  its repository key, Azure sign-ins and settings files, from the list's github, azure and settings lines
 #   devbox [-p PROFILE] deploy credential <project> <env> <read|full>  deliver that login folder to the box (root-only there)
 #   devbox [-p PROFILE] deploy azure-key <project> <env> <read|full> [renew] [app=<id> tenant=<id> [subscription=<id>]]  an Azure sign-in whose private key is made on the box and stays there
 #   devbox [-p PROFILE] deploy ssh-key <project> <env> <read|full> [renew] [host=<server>[:port] ...]  an SSH key likewise, and the servers it may trust

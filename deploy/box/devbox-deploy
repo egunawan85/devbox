@@ -90,10 +90,10 @@ def parse_list(text):
                 err(n, "bad repository url"); continue
             if not BRANCH.match(br) or ".." in br:
                 err(n, "bad branch name"); continue
-            P[a[0]] = {"url": a[1], "branch": br, "envs": {}, "actions": {}, "azure": []}
+            P[a[0]] = {"url": a[1], "branch": br, "envs": {}, "actions": {}, "azure": [], "github": [], "settings": []}
             continue
-        if kind not in ("env", "action", "azure"):
-            err(n, "unknown line (project | env | action | azure)"); continue
+        if kind not in ("env", "action", "azure", "github", "settings"):
+            err(n, "unknown line (project | env | action | azure | github | settings)"); continue
         if not a or a[0] not in P:
             err(n, "names a project that has no 'project' line above it"); continue
         p = P[a[0]]
@@ -113,6 +113,21 @@ def parse_list(text):
             if not SCOPE.match(a[4]) or ".." in a[4]:
                 err(n, "the resource is written whole: /subscriptions/<id>/resourceGroups/<group>/providers/<type>/<name>..."); continue
             p["azure"].append((a[1], a[2], a[3].replace("_", " "), a[4]))
+        elif kind == "github":
+            # The repository reached with a key of that env and level's own (a deploy key).
+            if len(a) != 4 or a[1] not in p["envs"] or a[2] not in ("read", "full") or a[3] not in ("read", "write"):
+                err(n, "needs: github <project> <env> read|full read|write   (the env listed above it)"); continue
+            if not p["url"].startswith("git@github.com:"):
+                err(n, "a github key needs the project's repository written git@github.com:<owner>/<name>.git"); continue
+            p["github"].append((a[1], a[2], a[3]))
+        elif kind == "settings":
+            # A settings file that is not in the repository: where a run finds it in its copy,
+            # and its master under the operator's secrets folder.
+            if len(a) != 5 or a[1] not in p["envs"] or a[2] not in ("read", "full"):
+                err(n, "needs: settings <project> <env> read|full <path in the project> <file under the profile's folder>"); continue
+            if not all(RELPATH.match(x) and ".." not in x.split("/") for x in a[3:]) or a[3].split("/")[0] == ".git":
+                err(n, "both paths are plain and relative (no .., no leading /)"); continue
+            p["settings"].append((a[1], a[2], a[3], a[4]))
         else:
             if len(a) < 4 or not NAME.match(a[1]) or a[2] not in LEVELS:
                 err(n, "needs: action <project> <name> read|plan|apply <command ...>"); continue
@@ -134,7 +149,7 @@ def parse_list(text):
     return P, errs
 
 
-RESERVED = ("list", "allowed", "revoke", "output", "stop", "op-allow", "op-revoke", "op-status", "check-list", "users", "azure")
+RESERVED = ("list", "allowed", "revoke", "output", "stop", "op-allow", "op-revoke", "op-status", "check-list", "users", "azure", "extras")
 
 
 def load_list():
@@ -823,11 +838,16 @@ def main():
     # Validate a list file, change nothing: for the operator's machine and the installer,
     # which run a copy of this file. Never as the installed command: through the sudo rule
     # it would open a file of the caller's choosing as root.
-    if cmd in ("check-list", "users", "azure") and os.path.realpath(sys.argv[0]) != SELF and len(args) == 2:
+    if cmd in ("check-list", "users", "azure", "extras") and os.path.realpath(sys.argv[0]) != SELF and len(args) == 2:
         with open(args[1]) as f:
             P, errs = parse_list(f.read())
         for e in errs:
             sys.stderr.write("%s: %s\n" % (args[1], e))
+        if cmd == "extras" and not errs:
+            for name in sorted(P):
+                for kind in ("github", "azure", "settings"):
+                    for row in P[name][kind]:
+                        print("\t".join((kind, name) + tuple(row)))
         if cmd == "azure" and not errs:
             for name in sorted(P):
                 for env, level, role, scope in P[name]["azure"]:
