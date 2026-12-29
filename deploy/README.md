@@ -616,6 +616,7 @@ devbox-deploy example-web dev deploy commit=1a2b3c4  run a listed action
 devbox-deploy example-web prd status
 devbox-deploy allowed                                live permission slips
 devbox-deploy output [run]                           recent runs, or one run's output
+devbox-deploy stop [run]                             runs going on, or stop one
 ```
 
 What a run does:
@@ -623,13 +624,17 @@ What a run does:
 1. Looks the project, env and action up in the list. A caller supplies only the named
    values the action's command has a place for (`commit=…`, `release=…`). No flags, no
    environment variables: a caller cannot pass `--skip-backup` or `DEPLOY_PREFLIGHT=…`.
-2. Takes its **own copy** of the project from the project's repository, at a commit that is
-   on the project's branch. It never runs a file from the login user's checkout.
+2. Takes its **own copy** of the project from the project's repository: the project's
+   branch as the repository has it now. It never runs a file from the login user's
+   checkout. A `commit=` must be on that branch; it is handed to the command, and the
+   copy stays at the branch's newest commit (a deploy script that checks its checkout
+   against the branch, as the orca kit's does, expects that).
 3. Places the run's logins: environment values, files for the run's home (an SSH key),
    settings files in the copy. Only those of this project, env and level.
 4. Runs the action as a locked user, in a unit of its own, so everything it started is
    gone when it ends. The run goes on if the caller's connection drops; its output is kept
-   (`devbox-deploy output`).
+   (`devbox-deploy output`), and `devbox-deploy stop <run>` ends it. A stopped run is
+   never a success: it does not use up a permission slip.
 5. Removes the run's home, its environment file and the settings files. Writes the start
    and the end to the action log (`devbox deploy log`).
 
@@ -686,13 +691,51 @@ Master on your machine, in the protected folder:
 
 | | |
 |---|---|
-| `env` | `NAME=value` lines for the run's environment. `GH_TOKEN` also becomes git's password for https remotes. |
+| `env` | `NAME=value` lines for the run's environment. `GH_TOKEN` also becomes git's password for https remotes (through the run's own `~/.gitconfig`). |
 | `home/` | files for the run's home, e.g. `home/.ssh/id_ed25519`, `home/.ssh/known_hosts` |
 | `repo/` | settings files placed in the project copy, e.g. `repo/deploy/config/.env.provision.prd`. A link to the master file in the secrets folder is followed, so there is one master copy. |
 
 Deliver a folder with `devbox deploy credential <project> <env> <read|full>`. On the box
 it is readable by root alone (`/etc/devbox/deploy/cred`) and does not depend on the vault
 being unsealed.
+
+**Keys made on the box.** A sign-in that works by a key pair needs no master copy
+anywhere: the private half is made on the box, as root, stays in `/etc/devbox/deploy/key/`
+and is never printed; the command prints the public half, which is what the other side is
+given and is not a secret. `renew` makes a new pair.
+
+- `devbox deploy azure-key <project> <env> <read|full> [app=<id> tenant=<id> [subscription=<id>]]`
+  — a certificate for an Azure app (service principal). It runs out after 180 days; a run
+  warns in the last 30. A run signs in with it into its own home
+  (`az login --service-principal … --certificate`).
+- `devbox deploy ssh-key <project> <env> <read|full> [host=<server>[:port] …]` — an SSH key
+  for a server's `authorized_keys`. `host=` records that server's own key as it answers
+  now; compare the printed fingerprint with the server's once. A run gets the key as
+  `~/.ssh/id_ed25519` and the recorded servers as its `known_hosts`, so it reaches no
+  server that was not recorded.
+
+A run can read its key while it runs. Rehearsed against a server (SSH) and a stand-in
+`az`; not yet against a real Azure app.
+
+### Adding a project
+
+1. **List it** in `~/.config/devbox/<profile>/deploy.list`: a `project` line (repository,
+   branch), an `env` line for each environment (`open`, or `touch` for one that needs your
+   go-ahead), an `action` line for each command. Give a read-only command level `read`, a
+   plan that may write `plan`, a change `apply`. Leave out every flag that weakens a check.
+2. **Install the list**: `devbox configure --admin`.
+3. **Make its keys** on the box (`azure-key`, `ssh-key`), per env; `read` for what every
+   action needs, `full` for what only plan and apply need. Give the public half to the
+   other side, with rights on that env's resources only.
+4. **Deliver what has no key pair**: a repository token limited to this repository
+   (`env`: `GH_TOKEN=…`) and the settings files the deploy reads that are not in git
+   (`repo/…`), with `devbox deploy credential`.
+5. **Try a read action**, then a plan, then a deploy of the lowest env.
+6. **Remove the login user's own way in** to the same places — its cloud sign-in, token,
+   SSH key. Until then this is a convenience, not a barrier.
+
+A deploy tool the project needs must be installed for every user of the box: the deploy
+users have no use of the login user's home.
 
 ### What it does not prevent
 
@@ -718,17 +761,8 @@ resource limits (`--memory`) are not applied.
 
 Rehearsed on a throwaway box with a made-up project and fake logins: open and
 slip-covered runs, refusals, a build in a container, and a run that finished after its
-caller's connection was cut.
-
-**Azure sign-in for a run.** `devbox deploy azure-key <project> <env> <read|full>` makes a
-certificate on the box, as root; its private half stays in `/etc/devbox/deploy/key/`
-(root alone) and is never printed or copied to the operator machine. The command prints the
-public half, which is what the Azure app is given, and when it runs out (180 days; a run
-warns in the last 30). `… app=<id> tenant=<id> [subscription=<id>]` records which app it
-signs in as; `… renew` makes a new key. A run of that project, env and level then signs in
-with `az login --service-principal … --certificate` into its own home, which is removed when
-the run ends; the run can read the key while it runs. Rehearsed against a stand-in `az`
-and, for the refusal, the real one; not yet against a real Azure app.
+caller's connection was cut. Also: a production run with an SSH key, an
+Azure key and a slip together, and stopping a run.
 
 ## The protected secrets folder (macOS)
 
