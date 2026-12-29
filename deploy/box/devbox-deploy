@@ -404,25 +404,45 @@ def azure_for(project, env, level):
     return found
 
 
+# GitHub's own host key, as GitHub publishes it: a run that fetches over ssh trusts this
+# and nothing an answer on the network says.
+GITHUB_HOST_KEY = "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n"
+
+
 def ssh_into_home(project, env, level, home):
-    """An SSH key made on this box for this project, env and level (the highest level
-    present wins), with the server keys recorded beside it, into the run's ~/.ssh.
-    -> the level used, or None."""
-    used = None
+    """The SSH keys made on this box for this project, env and level (the highest level
+    present wins, for each kind) into the run's ~/.ssh: `ssh` for a server, with the
+    server keys recorded beside it, and `github` for the repository. -> what was placed."""
+    placed, known = {}, {}
     for x in (["read"] if level == "read" else ["read", "full"]):
         d = os.path.join(KEY, project, env, x)
-        if not os.path.isfile(os.path.join(d, "ssh")):
-            continue
-        dot = os.path.join(home, ".ssh")
-        os.makedirs(dot, mode=0o700, exist_ok=True)
-        for src, dst in (("ssh", "id_ed25519"), ("ssh.pub", "id_ed25519.pub"), ("known_hosts", "known_hosts")):
-            if os.path.isfile(os.path.join(d, src)):
-                t = os.path.join(dot, dst)
+        if os.path.isfile(os.path.join(d, "ssh")):
+            placed["ssh"] = (x, os.path.join(d, "ssh"), "id_ed25519")
+            known["ssh"] = os.path.join(d, "known_hosts")
+        if os.path.isfile(os.path.join(d, "github")):
+            placed["github"] = (x, os.path.join(d, "github"), "id_github")
+    if not placed:
+        return {}
+    dot = os.path.join(home, ".ssh")
+    os.makedirs(dot, mode=0o700, exist_ok=True)
+    hosts = GITHUB_HOST_KEY if "github" in placed else ""
+    if os.path.isfile(known.get("ssh", "")):
+        with open(known["ssh"]) as f:
+            hosts += f.read()
+    for kind, (x, src, name) in placed.items():
+        for a, b in ((src, name), (src + ".pub", name + ".pub")):
+            if os.path.isfile(a):
+                t = os.path.join(dot, b)
                 if os.path.lexists(t):
                     os.unlink(t)
-                put_file(os.path.join(d, src), t)
-        used = x
-    return used
+                put_file(a, t)
+    t = os.path.join(dot, "known_hosts")
+    if os.path.lexists(t):
+        os.unlink(t)
+    fd = os.open(t, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(hosts)
+    return {k: v[0] for k, v in placed.items()}
 
 
 AZ_LOGIN = ('set -eu; az login --service-principal --username "$1" --tenant "$2" '
@@ -625,9 +645,8 @@ def cmd_run(actor, args):
         os.makedirs(os.path.join(RUN, "env"), mode=0o700, exist_ok=True)
         dirs = cred_dirs(project, envn, level)
         copy_home(dirs, home)
-        lvl = ssh_into_home(project, envn, level, home)
-        if lvl:
-            out.say("ssh key: the %s %s %s login" % (project, envn, lvl))
+        for kind, lvl in sorted(ssh_into_home(project, envn, level, home).items()):
+            out.say("%s key: the %s %s %s login" % ("repository" if kind == "github" else "ssh", project, envn, lvl))
         env = {"HOME": home, "USER": user, "LOGNAME": user, "PATH": PATH, "LANG": "C.UTF-8",
                "DEVBOX_DEPLOY": "1", "DEVBOX_DEPLOY_RUN": rid, "GIT_TERMINAL_PROMPT": "0",
                "GIT_AUTHOR_NAME": "devbox-deploy", "GIT_AUTHOR_EMAIL": "devbox-deploy@devbox.invalid",

@@ -740,6 +740,15 @@ given and is not a secret. `renew` makes a new pair.
   `~/.ssh/id_ed25519` and the recorded servers as its `known_hosts`, so it reaches no
   server that was not recorded.
 
+- `devbox deploy github-key <project> <env> <read|full> [write]` — a key for the project's
+  repository alone (a GitHub deploy key), in place of a token: nothing to paste and no end
+  date. With `gh` signed in on your machine the same command puts the public half on the
+  repository, after asking; read-only unless `write` (a deploy that pushes its records
+  needs it). The project's line in the list gives the repository as
+  `git@github.com:<owner>/<name>.git`. A run trusts GitHub's published host key and no
+  other. Like a token, a key with `write` can push to any branch the repository does not
+  protect. Rehearsed against a stand-in `gh`; the run's side against GitHub itself.
+
 A run can read its key while it runs. Rehearsed against a server (SSH) and a stand-in
 `az`; not yet against a real Azure app.
 

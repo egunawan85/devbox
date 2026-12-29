@@ -110,7 +110,12 @@ while read -r u p e k; do
   # points it at the run's own home, where a run's key and known servers are put.
   put "$d/.ssh/config" 0644 <<'SSHCONF' || true
 # Managed by devbox configure. Do not edit.
-Host *
+Host github.com
+  User git
+  IdentityFile ${HOME}/.ssh/id_github
+  UserKnownHostsFile ${HOME}/.ssh/known_hosts
+  IdentitiesOnly yes
+Host * !github.com
   IdentityFile ${HOME}/.ssh/id_ed25519
   UserKnownHostsFile ${HOME}/.ssh/known_hosts
   IdentitiesOnly yes
@@ -415,6 +420,71 @@ deploy_azure_key() {
   log "done — $project $env ($level) signs in to Azure as $1"
 }
 
+# devbox deploy github-key <project> <env> <read|full> [write] [renew]
+# The project's repository, reached with a key of its own instead of a token: a GitHub
+# "deploy key", which is for that one repository and nothing else. The private half is made
+# on the box and stays there; this machine's gh sign-in (the operator's own) puts the
+# public half on the repository, after asking. Read-only unless `write` (a deploy that
+# pushes its records needs that). The project's line in the list must give the
+# repository as git@github.com:<owner>/<name>.git.
+deploy_github_key() {
+  local project=${1:-} env=${2:-} level=${3:-} renew=0 write=0 a host url repo out pub title ids id have answer
+  local use="usage: $(basename "$0") deploy github-key <project> <env> <read|full> [write] [renew]"
+  deploy_name_ok "$project" && deploy_name_ok "$env" || die "$use"
+  case "$level" in read|full) ;; *) die "$use" ;; esac
+  shift 3
+  for a in "$@"; do case "$a" in renew) renew=1 ;; write) write=1 ;; *) die "$use" ;; esac; done
+  deploy_list >/dev/null || die "invalid deploy list (see above)"
+  url=$(awk -v p="$project" '$1 == "project" && $2 == p { print $3 }' "$(deploy_list_file)")
+  case "$url" in
+    git@github.com:*/*.git) repo=${url#git@github.com:}; repo=${repo%.git} ;;
+    '') die "github-key: $project is not in the deploy list" ;;
+    *) die "github-key: for a key, the list gives the repository as git@github.com:<owner>/<name>.git (it has: $url)" ;;
+  esac
+  title="devbox-deploy-$project-$env-$level"
+  host=$(vaulthelper_host) || exit 1
+  out=$({
+    printf "set -eu\numask 077\nP='%s'; E='%s'; L='%s'; RENEW='%s'\n" "$project" "$env" "$level" "$renew"
+    cat <<'EOF2'
+[ -d /etc/devbox/deploy/cred ] || { echo 'devbox-deploy is not installed on this box -- run: devbox configure --admin' >&2; exit 1; }
+d=/etc/devbox/deploy/key/$P/$E/$L
+install -d -o root -g root -m 0700 /etc/devbox/deploy/key "/etc/devbox/deploy/key/$P" "/etc/devbox/deploy/key/$P/$E" "$d"
+if [ ! -f "$d/github" ] || [ "$RENEW" = 1 ]; then
+  rm -f "$d/github" "$d/github.pub"
+  ssh-keygen -q -t ed25519 -N '' -C "devbox-deploy-$P-$E-$L" -f "$d/github" || { echo "deploy: could not make a key" >&2; exit 1; }
+  echo "deploy: made a new repository key for $P $E ($L); the private half stays on this box, readable by root alone"
+fi
+chmod 0600 "$d"/github "$d"/github.pub
+grep -q 'id_github' /var/lib/devbox-deploy/u/*/.ssh/config 2>/dev/null || echo "deploy: note -- this box's ssh settings for the deploy users are older than this key: run 'devbox configure --admin'"
+echo "  public half (a deploy key for the repository; it is not a secret):"
+cat "$d/github.pub"
+EOF2
+  } | box_root "$host") || die "github-key failed (see above)"
+  printf '%s\n' "$out"
+  pub=$(printf '%s\n' "$out" | grep '^ssh-ed25519 ' | tail -1 | awk '{ print $1 " " $2 }')
+  [ -n "$pub" ] || die "github-key: the box did not print the public half"
+  command -v gh >/dev/null 2>&1 || { warn "gh is not installed on this machine — add the public half above to $repo yourself (Settings, Deploy keys)"; return 0; }
+  gh auth status >/dev/null 2>&1 || { echo "gh on this machine is not signed in. Sign in (gh auth login), then run this same command again — the key on the box is kept." >&2; exit 1; }
+  ids=$(gh api "repos/$repo/keys" --paginate --jq '.[] | "\(.id)\t\(.read_only)\t\(.title)\t\(.key)"') || die "github-key: could not read $repo's deploy keys (does your gh sign-in administer it?)"
+  have=$(printf '%s\n' "$ids" | awk -F'\t' -v k="$pub" -v ro="$( [ "$write" = 1 ] && echo false || echo true )" 'index($4, k) == 1 && $2 == ro { print $1 }' | head -1)
+  if [ -n "$have" ]; then log "$repo already has this key ($( [ "$write" = 1 ] && echo "read and write" || echo "read-only" )) — done"; return 0; fi
+  {
+    echo "On GitHub, with your gh sign-in on this machine:"
+    echo "  add deploy key '$title' to $repo: $( [ "$write" = 1 ] && echo "read and WRITE" || echo "read-only" ), for that one repository"
+    printf '%s\n' "$ids" | awk -F'\t' -v t="$title" '$3 == t { print "  and take away the key of that name it has now" }'
+    printf "Go on? Type yes: "
+  } >&2
+  [ -t 0 ] || die "github-key: changing the repository is confirmed at a terminal"
+  read -r answer || true
+  [ "$answer" = yes ] || die "not done — the repository is as it was"
+  printf '%s\n' "$ids" | awk -F'\t' -v t="$title" '$3 == t { print $1 }' | while read -r id; do
+    gh api -X DELETE "repos/$repo/keys/$id" >/dev/null && log "took away the earlier key of that name"
+  done
+  gh api -X POST "repos/$repo/keys" -f title="$title" -f key="$pub" -F read_only="$( [ "$write" = 1 ] && echo false || echo true )" >/dev/null \
+    || die "github-key: could not add the key (does your gh sign-in administer $repo, and does the organisation allow deploy keys?)"
+  log "done — $project $env ($level) reaches $repo with its own key"
+}
+
 # devbox deploy ssh-key <project> <env> <read|full> [renew] [host=<server>[:port] ...]
 # An SSH key for that project, env and level. Like azure-key: the private half is made on the
 # box, as root, and stays there; what is printed is the public half, which goes into the
@@ -481,6 +551,7 @@ cmd_deploy() {
     credential) shift; secrets_need_open; deploy_credential "$@"; return ;;
     azure-key)  shift; deploy_azure_key "$@"; return ;;
     ssh-key)    shift; deploy_ssh_key "$@"; return ;;
+    github-key) shift; deploy_github_key "$@"; return ;;
     log)        shift; vault_log "$@"; return ;;
   esac
   for a in "$@"; do case "$a" in -*|*[!A-Za-z0-9._/@+:=-]*) die "deploy: bad argument '$a'" ;; esac; done
