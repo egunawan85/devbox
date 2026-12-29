@@ -730,7 +730,10 @@ def cmd_output(actor, args):
 def main():
     args = sys.argv[1:]
     cmd = args[0] if args else ""
-    if cmd == "check-list":           # operator side: validate a list file, change nothing
+    # Validate a list file, change nothing: for the operator's machine and the installer,
+    # which run a copy of this file. Never as the installed command: through the sudo rule
+    # it would open a file of the caller's choosing as root.
+    if cmd == "check-list" and os.path.realpath(sys.argv[0]) != SELF and len(args) == 2:
         with open(args[1]) as f:
             P, errs = parse_list(f.read())
         for e in errs:
