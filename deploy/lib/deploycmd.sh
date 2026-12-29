@@ -411,6 +411,11 @@ deploy_azure_key() {
   grep -q 'END CERTIFICATE' "$cert" || { rm -f "$cert"; die "azure-key: the box did not print the public half"; }
   rc=0; ids=$(deploy_azure_apply "$project" "$env" "$level" "$cert" "$prune") || rc=$?
   rm -f "$cert"
+  # Not signed in, but this key was given to Azure before and is not new: nothing is owed.
+  if [ "$rc" = 4 ] && [ "$renew" = 0 ] && printf '%s\n' "$out" | grep -q '^  ids:  *app:' && ! printf '%s\n' "$out" | grep -q 'made a new Azure sign-in key'; then
+    warn "Azure was set up for this key before; it was not looked at again (sign in with az and run this again to check its rights against the list)"
+    return 0
+  fi
   case "$rc" in 0) ;; 3) return 0 ;; *) exit 1 ;; esac
   ids=$(printf '%s\n' "$ids" | tail -1)
   set -- $ids
