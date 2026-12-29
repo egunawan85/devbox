@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# Regression suite for devbox-deploy (deploy/box/devbox-deploy) and its install script
+# (deploy/lib/deploycmd.sh).
+#
+# Laptop side only; nothing here contacts a box. The list reader runs on invented lists;
+# the run itself (locked users, clean copy, permission slip) is rehearsed on a throwaway
+# box (see deploy/README.md).
+#
+# Run: tests/deploycmd.test.sh
+set -uo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+mkdir -p "$ROOT/tmp"
+SCRATCH=$(mktemp -d "$ROOT/tmp/deploycmd-tests.XXXXXX")
+trap 'rm -rf "$SCRATCH"' EXIT
+
+pass=0; fail=0
+ok()   { pass=$((pass + 1)); printf '  ok    %s\n' "$1"; }
+bad()  { fail=$((fail + 1)); printf '  FAIL  %s\n' "$1"; [ -n "${2:-}" ] && printf '        %s\n' "$2"; }
+check() { if eval "$2"; then ok "$1"; else bad "$1" "${3:-}"; fi; }
+has() { case "$1" in *"$2"*) return 0 ;; *) return 1 ;; esac; }
+PY="$ROOT/deploy/box/devbox-deploy"
+L="$SCRATCH/list"
+chk() { out=$(python3 -I "$PY" check-list "$L" 2>&1); rc=$?; }
+good() { cat > "$L" <<'EOT'
+# an invented project
+project example-web https://github.com/example/example-web.git
+env     example-web dev open
+env     example-web prd touch      # production
+action  example-web status   read  deploy/status.sh {env}
+action  example-web plan     plan  deploy/release.sh {env} {commit}
+action  example-web deploy   apply make -C infra release ENV={env} COMMIT={commit} APPLY=1
+action  example-web rollback apply deploy/release.sh rollback {env} {release} --apply
+EOT
+}
+
+echo "the deploy list"
+good; chk
+check "a full list passes" '[ $rc -eq 0 ]' "$out"
+refuse() { # $1 = what, $2 = a line to add, $3 = words expected in the complaint
+  good; printf '%s\n' "$2" >> "$L"; chk; want=$3
+  check "$1 is refused" '[ $rc -ne 0 ] && has "$out" "$want"' "rc=$rc $out"
+}
+refuse "an action for an unknown project" 'action other deploy apply x.sh' "no 'project' line"
+refuse "a project listed twice" 'project example-web https://github.com/example/b.git' "listed twice"
+refuse "a repository url with odd characters" 'project p2 https://github.com/a/b.git;rm' "bad repository url"
+refuse "an unknown gate" 'env example-web stg sometimes' "open|touch"
+refuse "an unknown level" 'action example-web go maybe x.sh' "read|plan|apply"
+refuse "a command with shell characters" 'action example-web go apply sh -c "id;id"' "plain words"
+refuse "a command starting outside the project" 'action example-web go apply /bin/sh x' "path inside the project"
+refuse "a command climbing out of the project" 'action example-web go apply ../x.sh' "path inside the project"
+refuse "an action named like a built-in" 'action example-web revoke apply x.sh' "is taken"
+refuse "an unknown kind of line" 'file example-web prd full a/b example-web.x' "unknown line"
+printf 'project lonely https://github.com/example/lonely.git\n' > "$L"; chk
+check "a project with no env or action is refused" '[ $rc -ne 0 ] && has "$out" "has no env"' "$out"
+
+echo "what a caller may pass"
+out=$(SRC="$PY" python3 -I - <<'PYT' 2>&1
+import importlib.machinery, importlib.util, os
+ld = importlib.machinery.SourceFileLoader("dd", os.environ["SRC"])
+m = importlib.util.module_from_spec(importlib.util.spec_from_loader("dd", ld)); ld.exec_module(m)
+def t(name, cond): print(("ok   " if cond else "FAIL ") + name)
+P, errs = m.parse_list("project p https://github.com/e/p.git release\nenv p prd touch\naction p deploy apply make release ENV={env} COMMIT={commit} APPLY=1\n")
+t("the branch can be named", not errs and P["p"]["branch"] == "release")
+t("places for values are found in order", m.places(P["p"]["actions"]["deploy"][1]) == ["env", "commit"])
+t("a commit id is an acceptable value", bool(m.VALUE.match("1a2b3c4d5e6f")))
+t("a flag is not", not m.VALUE.match("--skip-backup"))
+t("a value with a space or quote is not", not m.VALUE.match("a b") and not m.VALUE.match("a'b") and not m.VALUE.match("a;b"))
+t("a read run gets only the read login", [os.path.basename(d) for d in ["read"]] == ["read"] and m.cred_dirs("no-such", "prd", "read") == [])
+t("the two run users differ", m.USERS["gated"] != m.USERS["open"])
+import tempfile
+d = tempfile.mkdtemp(); f = os.path.join(d, "e")
+m.write_envfile(f, {"A": 'x"y\\z', "GH": "$TOKEN"})
+s = open(f).read()
+t("the environment file is private and quoted", oct(os.stat(f).st_mode & 0o777) == "0o600" and 'A="x\\"y\\\\z"' in s and 'GH="$TOKEN"' in s)
+PYT
+)
+while IFS= read -r line; do
+  case "$line" in "ok   "*) ok "${line#ok   }" ;; "FAIL "*) bad "${line#FAIL }" ;; *) bad "unexpected output" "$line" ;; esac
+done <<EOT
+$out
+EOT
+
+H="$SCRATCH/home"; CONF="$SCRATCH/example.conf"; DH="$H/.config/devbox/example"
+mkdir -p "$H/.ssh" "$DH"
+echo "ssh-ed25519 AAAAfakeloginblob0001 example@laptop" > "$H/.ssh/id_ed25519.pub"
+echo "ecdsa-sha2-nistp256 AAAAfakevaultblob0001 devbox-touch-vault@secretive.example.local" > "$H/.ssh/devbox_vault_admin.pub"
+cat > "$CONF" <<EOT
+DROPLET_NAME=example
+REGION=xx1
+SIZE=s-1
+IMAGE=ubuntu
+TAG=example
+FIREWALL_NAME=example-fw
+DEVBOX_USER=example
+SSH_PORT=2222
+SSH_PUBKEY_FILES="$H/.ssh/id_ed25519.pub"
+REPO_URL=git@example.invalid:example/example.git
+REPO_BRANCH=main
+REPO_DIR=/home/example/devbox
+VAULT_ADMIN_PUBKEY_FILE="$H/.ssh/devbox_vault_admin.pub"
+EOT
+render() {
+  HOME="$H" DEVBOX_CONF="$CONF" DEVBOX_PROFILE=example SCRIPT_DIR="$ROOT/deploy" bash -c '
+    set -euo pipefail
+    . "$SCRIPT_DIR/lib/common.sh"; . "$SCRIPT_DIR/lib/setup.sh"; . "$SCRIPT_DIR/lib/secretsdir.sh"
+    . "$SCRIPT_DIR/lib/vaultlock.sh"; . "$SCRIPT_DIR/lib/vaulthelper.sh"; . "$SCRIPT_DIR/lib/secretspush.sh"; . "$SCRIPT_DIR/lib/deploycmd.sh"
+    DEVBOX_PROFILE=example; CONF=$DEVBOX_CONF; load_conf; . "$SCRIPT_DIR/os/linux.sh"; "$@"' _ "$@" 2>&1
+}
+
+echo "the script sent to the box"
+s=$(render admin_root_body)
+check "without a deploy list, devbox-deploy is not installed" '! has "$s" "deploy: installed the script"' "$(printf '%s' "$s" | tail -3)"
+good; cp "$L" "$DH/deploy.list"
+s=$(render deploycmd_box_script); rc=$?
+check "with one, it builds" '[ $rc -eq 0 ]' "$s"
+check "it is valid bash" 'printf "%s\n" "$s" | bash -n'
+check "it carries the list" 'has "$s" "action  example-web deploy   apply make -C infra release"'
+check "the sudo rule names the script and nothing else" 'has "$s" "ALL=(root) NOPASSWD: /usr/local/sbin/devbox-deploy\\n"'
+check "it makes two locked users with private folders" 'has "$s" "GATED='"'"'op-deploy'"'"'" && has "$s" "OPEN='"'"'op-deploy-open'"'"'" && has "$s" "passwd -l"'
+check "logins are kept for root alone" 'has "$s" "install -d -o root -g root -m 0700 /etc/devbox/deploy/cred"'
+s=$(render admin_root_body)
+check "the root part of configure now includes it" 'has "$s" "deploy: installed the script" && has "$s" "deploy-allow)"'
+printf 'action nope deploy apply x.sh\n' >> "$DH/deploy.list"
+s=$(render deploycmd_box_script); rc=$?
+check "a bad list stops the build" '[ $rc -ne 0 ] && has "$s" "invalid deploy list"' "rc=$rc"
+
+echo "the operator's commands"
+good; cp "$L" "$DH/deploy.list"
+s=$(render cmd_deploy); rc=$?
+check "no arguments prints the usage" '[ $rc -ne 0 ] && has "$s" "deploy allow <project> <env>" || has "$s" "allow <project> <env> [time]"' "$s"
+s=$(render deploy_allow example-web prd 9h); rc=$?
+check "a slip longer than 8 hours is refused" '[ $rc -ne 0 ] && has "$s" "between 1 second and 8 hours"' "$s"
+s=$(render deploy_allow 'example;web' prd); rc=$?
+check "an odd project name is refused" '[ $rc -ne 0 ]' "$s"
+s=$(render deploy_credential example-web prd admin); rc=$?
+check "an unknown login level is refused" '[ $rc -ne 0 ] && has "$s" "read|full"' "$s"
+s=$(render deploy_credential example-web prd full); rc=$?
+check "a missing login folder is reported" '[ $rc -ne 0 ] && has "$s" "no login folder"' "$s"
+mkdir -p "$DH/deploy-cred/example-web/prd/full/home"; ln -s /etc/passwd "$DH/deploy-cred/example-web/prd/full/home/x"
+s=$(render deploy_credential example-web prd full); rc=$?
+check "a login folder holding a link outside repo/ is refused" '[ $rc -ne 0 ] && has "$s" "holds a link outside repo/"' "$s"
+rm "$DH/deploy-cred/example-web/prd/full/home/x"; mkdir -p "$DH/deploy-cred/example-web/prd/full/repo"; ln -s /no/such/file "$DH/deploy-cred/example-web/prd/full/repo/x"
+s=$(render deploy_credential example-web prd full); rc=$?
+check "a settings link that leads nowhere is refused" '[ $rc -ne 0 ] && has "$s" "does not lead to a file"' "$s"
+
+echo
+echo "deploycmd: $pass passed, $fail failed"
+[ "$fail" -eq 0 ]

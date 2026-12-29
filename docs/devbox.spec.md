@@ -156,6 +156,16 @@ Each requirement is observable — you can check whether a given box satisfies i
   (`DOCKER_HOST`, from a root-owned file), so tests that start containers run without
   the docker group. `devbox setup` offers that setting, once, to a profile that has the
   admin user, and then offers to run `devbox toolchain` against the box.
+- **A17** _Optional, with A11._ **`devbox-deploy <project> <env> <action>`.** One
+  root-owned command the login user may start (one sudo rule) and cannot change. It runs
+  only actions named in a list delivered by `configure --admin`; takes its own copy of
+  the project at a commit on the project's branch; hands the run only the logins of its
+  project, env and level, which are root-only on the box; and runs it as a locked user in
+  a unit of its own. In a `touch` env, `plan` and `apply` actions need a live permission
+  slip (`devbox deploy allow`, vault admin key): one project and env, at most 8 hours, one
+  successful apply. Slip-covered runs and all other runs use two different locked users.
+  A caller passes named values only: no flags, no environment. Every run, refusal and
+  slip is a line in the action log.
 - **A13** _Operator-started._ **Final lock-out.** `devbox admin lockout`, run as the
   admin user, removes the login user's root-equivalent groups and its unrestricted sudo
   rule (keeping the rules for `devbox-vault` and `secrets-push`), removes the linked

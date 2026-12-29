@@ -1,0 +1,210 @@
+# deploycmd.sh — `devbox-deploy` on the box, and `devbox deploy …` on the operator machine.
+# Sourced by the `devbox` entrypoint after secretspush.sh. Spec A17.
+#
+# A project's deploy needs logins that can change production (a cloud login, a repository
+# token, an SSH key to a server). While those sit in the login user's home, every session
+# of that user — an AI session included — holds them. `devbox-deploy`
+# (deploy/box/devbox-deploy) moves them out of reach: it is root-owned, the login user may
+# start it through one sudo rule, and it runs a project's own deploy command
+#   - from its own copy of the project, fetched at a commit on the project's branch,
+#   - as a locked user (op-deploy, or op-deploy-open for runs that need no go-ahead),
+#   - with only the logins of that project, env and level.
+#
+# The list's master is on the operator machine — DEPLOY_LIST, by default
+# ~/.config/devbox/<profile>/deploy.list — is delivered by `configure --admin`, and is
+# never committed:
+#
+#   project example-web https://github.com/example/example-web.git        # [branch], default main
+#   env     example-web dev open          # anyone the sudo rule lets in may run every action
+#   env     example-web prd touch         # plan and apply need `devbox deploy allow` first
+#   action  example-web status   read  deploy/status.sh {env}
+#   action  example-web plan     plan  deploy/release.sh {env} {commit}
+#   action  example-web deploy   apply deploy/release.sh {env} {commit} --apply
+#   action  example-web rollback apply deploy/release.sh rollback {env} {release} --apply
+#
+# Logins live on the operator machine under ~/.config/devbox/<profile>/deploy-cred/
+# <project>/<env>/<read|full>/ and are delivered with
+# `devbox deploy credential <project> <env> <level>`. A login folder may hold
+#   env     NAME=value lines for the run's environment (e.g. GH_TOKEN)
+#   home/   files for the run's home (e.g. home/.ssh/id_ed25519)
+#   repo/   settings files placed in the project copy before the action runs (e.g.
+#           repo/deploy/config/.env.provision.prd). Here a link to the master file in
+#           the secrets folder is followed, so there is one master copy.
+# On the box they are root-only and do not depend on the vault being unsealed; a run is
+# handed a copy of just its own.
+#
+# NOT A BARRIER YET while the login user has sudo or docker, or still holds logins of its
+# own that reach the same places. See vaultlock.sh.
+
+DEPLOY_USER=op-deploy
+DEPLOY_OPEN_USER=op-deploy-open
+
+deploy_list_file() { printf '%s' "${DEPLOY_LIST:-$DEVBOX_HOME/deploy.list}"; }
+deploy_cred_root() { printf '%s' "${DEPLOY_CRED_DIR:-$DEVBOX_HOME/deploy-cred}"; }
+deploycmd_enabled() { vaulthelper_enabled && [ -f "$(deploy_list_file)" ]; }
+
+# The list, checked by the same code that reads it on the box.
+deploy_list() {
+  local f py="$SCRIPT_DIR/box/devbox-deploy"; f=$(deploy_list_file)
+  command -v python3 >/dev/null 2>&1 || die "checking the deploy list needs python3 on this machine"
+  python3 -I "$py" check-list "$f" || return 1
+  ! grep -qx 'DEVBOX_DEPLOY_LIST' "$f" || die "$f contains the line that ends its own copy"
+  cat "$f"
+}
+
+deploycmd_box_script() {
+  local list py="$SCRIPT_DIR/box/devbox-deploy"
+  list=$(deploy_list) || die "invalid deploy list (see above)"
+  [ -f "$py" ] || die "missing $py"
+  ! grep -qx 'DEVBOX_DEPLOY_PY' "$py" || die "$py contains the line that ends its own copy"
+  printf "LOGIN='%s'\nOP='%s'\nGATED='%s'\nOPEN='%s'\n" "$DEVBOX_USER" "$VAULTOP_USER" "$DEPLOY_USER" "$DEPLOY_OPEN_USER"
+  printf "LIST=\$(cat <<'DEVBOX_DEPLOY_LIST'\n%s\nDEVBOX_DEPLOY_LIST\n)\n" "$list"
+  printf "PY=\$(mktemp)\ncat > \"\$PY\" <<'DEVBOX_DEPLOY_PY'\n"
+  cat "$py"
+  printf 'DEVBOX_DEPLOY_PY\n'
+  cat <<'EOF2'
+set -eu
+[ "$(id -u)" = 0 ] || { echo "deploy: this must run as root" >&2; exit 1; }
+umask 022
+trap 'rm -f "$PY"' EXIT
+put() { # $1 = path, $2 = mode, stdin = wanted content; true when the file was (re)written
+  local t; t=$(mktemp); cat > "$t"
+  if cmp -s "$t" "$1"; then rm -f "$t"; return 1; fi
+  install -o root -g root -m "$2" "$t" "$1"; rm -f "$t"; return 0
+}
+[ -f /etc/devbox/vault-helper.json ] || { echo "deploy: the vault helper comes first" >&2; exit 1; }
+id "$OP" >/dev/null 2>&1 || { echo "deploy: user $OP is missing (the locked vault comes first)" >&2; exit 1; }
+command -v git >/dev/null || { echo "deploy: git is not installed on this box" >&2; exit 1; }
+
+# -- the two locked users: one for runs under a permission slip, one for the rest ------
+install -d -o root -g root -m 0755 /var/lib/devbox-deploy
+for pair in "$GATED:gated" "$OPEN:open"; do
+  u=${pair%%:*}; d=/var/lib/devbox-deploy/${pair##*:}
+  if ! id "$u" >/dev/null 2>&1; then
+    useradd --system --no-create-home --home-dir "$d" --shell /usr/sbin/nologin "$u"
+    echo "deploy: created user $u (runs deploys; no login)"
+  fi
+  passwd -l "$u" >/dev/null
+  install -d -o "$u" -g "$u" -m 0700 "$d"
+done
+
+install -d -o root -g root -m 0755 /etc/devbox/deploy /var/log/devbox-deploy
+install -d -o root -g root -m 0700 /etc/devbox/deploy/cred
+if put /etc/tmpfiles.d/devbox-deploy.conf 0644 <<TMPF
+# Managed by devbox configure. Do not edit.
+d /run/devbox-deploy 0755 root root -
+d /run/devbox-deploy/allow 0700 $OP $OP -
+d /run/devbox-deploy/env 0700 root root -
+d /run/devbox-deploy/lock 0700 root root -
+TMPF
+then echo "deploy: installed the permission-slip folder rule"; fi
+systemd-tmpfiles --create /etc/tmpfiles.d/devbox-deploy.conf
+
+python3 -I -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "$PY" || { echo "deploy: the script does not parse -- nothing installed" >&2; exit 1; }
+printf '%s\n' "$LIST" > "$PY.list"
+python3 -I "$PY" check-list "$PY.list" || { rm -f "$PY.list"; echo "deploy: the list does not pass -- nothing installed" >&2; exit 1; }
+rm -f "$PY.list"
+if put /usr/local/sbin/devbox-deploy 0755 < "$PY"; then echo "deploy: installed the script"; fi
+[ "$(readlink /usr/local/bin/devbox-deploy 2>/dev/null)" = /usr/local/sbin/devbox-deploy ] || {
+  rm -f /usr/local/bin/devbox-deploy; ln -s /usr/local/sbin/devbox-deploy /usr/local/bin/devbox-deploy
+  echo "deploy: installed the devbox-deploy command"
+}
+if printf '{"login":"%s","op":"%s"}\n' "$LOGIN" "$OP" | put /etc/devbox/deploy/conf.json 0644; then
+  echo "deploy: installed its settings"
+fi
+if printf '%s\n' "$LIST" | put /etc/devbox/deploy/list 0644; then
+  echo "deploy: installed the list ($(printf '%s\n' "$LIST" | awk '$1 == "project"' | grep -c . || true) project(s))"
+fi
+t=$(mktemp); printf '%s ALL=(root) NOPASSWD: /usr/local/sbin/devbox-deploy\n' "$LOGIN" > "$t"
+visudo -cf "$t" >/dev/null || { rm -f "$t"; echo "deploy: sudo rule failed visudo's check" >&2; exit 1; }
+if put /etc/sudoers.d/95-devbox-deploy 0440 < "$t"; then echo "deploy: installed its sudo rule"; fi
+rm -f "$t"
+
+bad=0
+check() { if eval "$2" >/dev/null 2>&1; then echo "  ok    $1"; else echo "  FAIL  $1"; bad=$((bad+1)); fi; }
+check "users $GATED and $OPEN exist, no login, password locked" \
+  'for u in "$GATED" "$OPEN"; do [ "$(passwd -S "$u" | cut -d" " -f2)" = L ] && [ "$(getent passwd "$u" | cut -d: -f7)" = /usr/sbin/nologin ] || exit 1; done'
+check "each keeps its files from the other and from $LOGIN" \
+  '[ "$(stat -c %U:%a /var/lib/devbox-deploy/gated)" = "$GATED:700" ] && [ "$(stat -c %U:%a /var/lib/devbox-deploy/open)" = "$OPEN:700" ]'
+check "script, list and settings root-owned, not writable by others" \
+  'for f in /usr/local/sbin/devbox-deploy /etc/devbox/deploy/list /etc/devbox/deploy/conf.json /etc/devbox/deploy; do [ "$(stat -c %U:%G "$f")" = root:root ] && [ "$(( 0$(stat -c %a "$f") & 022 ))" = 0 ] || exit 1; done'
+check "logins readable by root alone"       '[ "$(stat -c %U:%a /etc/devbox/deploy/cred)" = root:700 ]'
+check "sudo rule valid and root-owned"      'visudo -cf /etc/sudoers.d/95-devbox-deploy && [ "$(stat -c %U:%G:%a /etc/sudoers.d/95-devbox-deploy)" = root:root:440 ]'
+check "permission slips closed to $LOGIN"   '[ "$(stat -c %U:%a /run/devbox-deploy/allow)" = "$OP:700" ]'
+check "$LOGIN is neither deploy user's group" '! id -nG "$LOGIN" | tr " " "\n" | grep -qxE "$GATED|$OPEN"'
+[ "$bad" -eq 0 ] || { echo "deploy: $bad check(s) FAILED" >&2; exit 1; }
+EOF2
+}
+
+# ---- operator side -----------------------------------------------------------------
+deploy_name_ok() { case "$1" in ''|-*|*[!A-Za-z0-9._-]*) return 1 ;; esac; }
+
+# devbox deploy allow <project> <env> [time] — time is 90s, 15m or 2h; default 2h, most 8h.
+deploy_allow() {
+  local project=${1:-} env=${2:-} t=${3:-2h} secs n unit host until
+  deploy_name_ok "$project" && deploy_name_ok "$env" || die "usage: $(basename "$0") deploy allow <project> <env> [time, e.g. 30m or 2h]"
+  n=${t%[smh]}; unit=${t#"$n"}
+  case "$n" in ''|*[!0-9]*) die "allow: bad time '$t' (use 90s, 15m or 2h)" ;; esac
+  case "$unit" in s) secs=$n ;; m) secs=$((n * 60)) ;; h) secs=$((n * 3600)) ;; *) die "allow: bad time '$t' (use 90s, 15m or 2h)" ;; esac
+  [ "$secs" -ge 1 ] && [ "$secs" -le 28800 ] || die "allow: the time must be between 1 second and 8 hours"
+  host=$(vaulthelper_host) || exit 1
+  until=$(date -v "+${secs}S" '+%H:%M' 2>/dev/null || date -d "+${secs} seconds" '+%H:%M' 2>/dev/null || echo "?")
+  {
+    echo "Request, for box '$DROPLET_NAME' ($host):"
+    echo "  let '$DEVBOX_USER' run ONE deploy of '$project' to '$env'"
+    echo "  within $t (until about $until), or until the box restarts or you revoke it"
+    echo "Confirm with the vault admin key (Touch ID)…"
+  } >&2
+  VAULT_ADMIN_FRESH=1 vault_admin "$host" deploy-allow "$project" "$env" "$secs" </dev/null || die "allow failed (see above) — nothing was allowed"
+}
+
+# devbox deploy credential <project> <env> <read|full> — deliver that login folder to the
+# box, readable by root alone. It travels inside the root script; never a command line.
+deploy_credential() {
+  local project=${1:-} env=${2:-} level=${3:-} dir host blob
+  deploy_name_ok "$project" && deploy_name_ok "$env" || die "usage: $(basename "$0") deploy credential <project> <env> <read|full>"
+  case "$level" in read|full) ;; *) die "usage: $(basename "$0") deploy credential <project> <env> <read|full>" ;; esac
+  dir="$(deploy_cred_root)/$project/$env/$level"
+  [ -d "$dir" ] || die "no login folder at $dir — put an 'env' file (NAME=value lines), a 'home/' tree and/or a 'repo/' tree there"
+  [ -f "$dir/env" ] || [ -d "$dir/home" ] || [ -d "$dir/repo" ] || die "$dir holds none of: an 'env' file, a 'home' folder, a 'repo' folder"
+  # Links are followed under repo/ only (to the master settings files); each must lead to a file.
+  [ -z "$(find "$dir" -type l ! -path "$dir/repo/*" -print -quit)" ] || die "$dir holds a link outside repo/ — only plain files and folders are delivered"
+  [ -z "$(find "$dir" -type l ! -exec test -f {} \; -print -quit)" ] || die "$dir/repo holds a link that does not lead to a file"
+  blob=$(cd "$dir" && COPYFILE_DISABLE=1 tar -chf - $( [ -f env ] && echo env ) $( [ -d home ] && echo home ) $( [ -d repo ] && echo repo ) 2>/dev/null | base64 | tr -d '\n') || die "could not pack $dir"
+  [ -n "$blob" ] || die "could not pack $dir"
+  host=$(vaulthelper_host) || exit 1
+  log "delivering the '$level' login of $project $env to $host"
+  {
+    printf "set -eu\numask 077\nP='%s'; E='%s'; L='%s'\n" "$project" "$env" "$level"
+    printf "[ -d /etc/devbox/deploy/cred ] || { echo 'devbox-deploy is not installed on this box -- run: devbox configure --admin' >&2; exit 1; }\n"
+    printf "t=\$(mktemp -d)\ntrap 'rm -rf \"\$t\"' EXIT\nbase64 -d > \"\$t/in.tar\" <<'DEVBOX_DEPLOY_CRED'\n%s\nDEVBOX_DEPLOY_CRED\n" "$blob"
+    cat <<'EOF2'
+# Only plain files and folders, only `env`, `home/...` and `repo/...`, nothing that climbs out.
+tar -tvf "$t/in.tar" | awk '{ n = $NF } substr($1,1,1) !~ /[-d]/ || n ~ /(^|\/)\.\.(\/|$)/ || n ~ /^\// || (n != "env" && n !~ /^(home|repo)(\/|$)/) || n ~ /^repo\/\.git(\/|$)/ { bad = 1 } END { exit bad }' \
+  || { echo "deploy: that login folder holds something unexpected -- nothing installed" >&2; exit 1; }
+mkdir "$t/out"; tar -xf "$t/in.tar" -C "$t/out" --no-same-owner --no-same-permissions
+find "$t/out" -name '._*' -delete
+chown -R root:root "$t/out"; chmod -R go-rwx "$t/out"
+d=/etc/devbox/deploy/cred/$P/$E/$L
+install -d -o root -g root -m 0700 "/etc/devbox/deploy/cred/$P" "/etc/devbox/deploy/cred/$P/$E"
+rm -rf "$d"; mv "$t/out" "$d"; chmod 0700 "$d"
+echo "deploy: installed the '$L' login of $P $E ($(find "$d" -type f | wc -l | tr -d ' ') file(s), readable by root alone)"
+grep -q "^env[[:space:]]\+$P[[:space:]]\+$E[[:space:]]" /etc/devbox/deploy/list 2>/dev/null || echo "deploy: note -- $P $E is not in the deploy list on this box yet"
+EOF2
+  } | box_root "$host" || die "could not deliver the login (see above)"
+}
+
+# devbox deploy allow | revoke | allowed | list | log | output | credential | <project> <env> <action> [name=value...]
+cmd_deploy() {
+  load_conf
+  local sub=${1:-} host a
+  case "$sub" in
+    ''|-*|help) die "usage: $(basename "$0") deploy <project> <env> <action> [name=value ...] | allow <project> <env> [time] | revoke [project [env]] | allowed | list | log [lines] | output [run] | credential <project> <env> <read|full>" ;;
+    allow)      shift; deploy_allow "$@"; return ;;
+    credential) shift; secrets_need_open; deploy_credential "$@"; return ;;
+    log)        shift; vault_log "$@"; return ;;
+  esac
+  for a in "$@"; do case "$a" in -*|*[!A-Za-z0-9._/@+:=-]*) die "deploy: bad argument '$a'" ;; esac; done
+  host=$(vaulthelper_host) || exit 1
+  ssh_box "$host" "sudo -n /usr/local/sbin/devbox-deploy $*" </dev/null
+}

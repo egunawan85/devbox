@@ -32,6 +32,10 @@
 #   devbox [-p PROFILE] vault revoke [entry] | allowed | log [lines]  close what is allowed; show it; show the action log
 #   devbox [-p PROFILE] push <project> <env> [--confirm]  copy a listed project's values from the box's vault to its Azure Key Vault (plan first)
 #   devbox [-p PROFILE] push credential   deliver the Azure login that secrets-push uses
+#   devbox [-p PROFILE] deploy <project> <env> <action> [name=value ...]  run a listed action (deploy, rollback, status …) on the box, as its locked deploy user
+#   devbox [-p PROFILE] deploy allow <project> <env> [time]  let ONE deploy to a touch env go ahead (default 2h; Touch ID)
+#   devbox [-p PROFILE] deploy revoke [project [env]] | allowed | list | log [lines] | output [run]
+#   devbox [-p PROFILE] deploy credential <project> <env> <read|full>  deliver that login folder to the box (root-only there)
 #   devbox secrets init | open | close | status   the password-protected folder that holds the master copies (macOS)
 #   devbox [-p PROFILE] down [--yes]      destroy the box + firewall
 #
@@ -58,6 +62,7 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd)
 . "$SCRIPT_DIR/lib/vaultlock.sh" # the locked vault: OpenBao out of the login user's reach
 . "$SCRIPT_DIR/lib/vaulthelper.sh" # devbox-vault on the box; vault allow/revoke/allowed/log
 . "$SCRIPT_DIR/lib/secretspush.sh" # secrets-push on the box; devbox push
+. "$SCRIPT_DIR/lib/deploycmd.sh"  # devbox-deploy on the box; devbox deploy
 . "$SCRIPT_DIR/lib/lockout.sh"   # admin lockout: the final step, started by the operator
 . "$SCRIPT_DIR/lib/loginlock.sh" # admin login-lock: only the Touch ID key logs in as the login user
 

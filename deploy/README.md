@@ -599,6 +599,116 @@ Azure as that user. `expires` is the date the secret runs out: `devbox vault sta
 Not yet tried against real Azure: the rehearsal used a stand-in for Azure's login and
 Key Vault on a throwaway box. Run the first real one without `--confirm`.
 
+## `devbox-deploy` — deploying with logins the login user cannot read
+
+A project's deploy needs logins that can change production: a cloud login, a repository
+token, an SSH key to a server. While those sit in the login user's home, every session of
+that user holds them, an AI session included, and can use them without going near a deploy
+script. Removing sudo and docker from the login user does not change that.
+
+`devbox-deploy` moves those logins out of reach. It is root-owned; the login user may
+start it through one sudo rule (`95-devbox-deploy`) and cannot change it, its list or its
+logins.
+
+```
+devbox-deploy list                                   what can run
+devbox-deploy example-web dev deploy commit=1a2b3c4  run a listed action
+devbox-deploy example-web prd status
+devbox-deploy allowed                                live permission slips
+devbox-deploy output [run]                           recent runs, or one run's output
+```
+
+What a run does:
+
+1. Looks the project, env and action up in the list. A caller supplies only the named
+   values the action's command has a place for (`commit=…`, `release=…`). No flags, no
+   environment variables: a caller cannot pass `--skip-backup` or `DEPLOY_PREFLIGHT=…`.
+2. Takes its **own copy** of the project from the project's repository, at a commit that is
+   on the project's branch. It never runs a file from the login user's checkout.
+3. Places the run's logins: environment values, files for the run's home (an SSH key),
+   settings files in the copy. Only those of this project, env and level.
+4. Runs the action as a locked user, in a unit of its own, so everything it started is
+   gone when it ends. The run goes on if the caller's connection drops; its output is kept
+   (`devbox-deploy output`).
+5. Removes the run's home, its environment file and the settings files. Writes the start
+   and the end to the action log (`devbox deploy log`).
+
+### Open and touch envs, and the permission slip
+
+Each env is `open` or `touch`, and each action has a level:
+
+| Level | Meant for | Logins it gets | In a touch env |
+|---|---|---|---|
+| `read` | status, logs | `read` | runs without asking |
+| `plan` | a plan that already needs real logins | `read` + `full` | needs a live slip; does not use it up |
+| `apply` | deploy, rollback | `read` + `full` | needs a live slip; a successful run uses it up |
+
+A slip is made on your machine, with the vault admin key (a touch):
+
+```
+devbox deploy allow example-web prd        one deploy of example-web to prd, within 2 hours
+devbox deploy allow example-web prd 30m
+devbox deploy allowed | revoke [project [env]]
+```
+
+One slip covers one project and env, a limited time (at most 8 hours), and one successful
+apply. A failed apply leaves it in place, up to three starts. A reboot removes every slip.
+Because the slip is made ahead of time, you can give the go-ahead and walk away.
+
+Two locked users run the actions: `op-deploy` for runs under a slip, `op-deploy-open` for
+everything else. Neither can read the other's files or processes, so a run that needed no
+slip (a dev deploy, a prd status) cannot reach what a slip-covered run was given, even if
+the two overlap.
+
+### The list
+
+Master on your machine: `~/.config/devbox/<profile>/deploy.list` (`DEPLOY_LIST`),
+delivered by `devbox configure --admin`, never committed.
+
+```
+project example-web https://github.com/example/example-web.git        # [branch], default main
+env     example-web dev open
+env     example-web prd touch
+action  example-web status   read  deploy/status.sh {env}
+action  example-web plan     plan  deploy/release.sh {env} {commit}
+action  example-web deploy   apply deploy/release.sh {env} {commit} --apply
+action  example-web rollback apply deploy/release.sh rollback {env} {release} --apply
+```
+
+A command is plain words, starts with a program name or a path inside the project, and is
+run without a shell. `{env}`, `{project}`, `{commit}` and any other `{name}` are filled in;
+`commit` defaults to the head of the branch and also selects the copy.
+
+### The logins
+
+Master on your machine, in the protected folder:
+`~/.config/devbox/<profile>/deploy-cred/<project>/<env>/<read|full>/`, holding any of
+
+| | |
+|---|---|
+| `env` | `NAME=value` lines for the run's environment. `GH_TOKEN` also becomes git's password for https remotes. |
+| `home/` | files for the run's home, e.g. `home/.ssh/id_ed25519`, `home/.ssh/known_hosts` |
+| `repo/` | settings files placed in the project copy, e.g. `repo/deploy/config/.env.provision.prd`. A link to the master file in the secrets folder is followed, so there is one master copy. |
+
+Deliver a folder with `devbox deploy credential <project> <env> <read|full>`. On the box
+it is readable by root alone (`/etc/devbox/deploy/cred`) and does not depend on the vault
+being unsealed.
+
+### What it does not prevent
+
+- **The command comes from the project's branch.** Whoever can put code on that branch
+  decides what runs with these logins: at once in an open env, inside a slip's window in a
+  touch env. Keep an env `touch` when that matters, and give its `read` login only what
+  reading needs.
+- **It is no barrier while the login user still holds logins of its own** that reach the
+  same places (a cloud sign-in, a repository token, an SSH key), or has sudo or docker.
+  Moving a project here is finished when those are gone.
+- A run inside a slip's window deploys whatever is on the branch then; the slip does not
+  name a commit.
+
+Rehearsed on a throwaway box with a made-up project and fake logins. Not built yet: a
+Docker daemon for the two deploy users (builds), and the Azure sign-in step.
+
 ## The protected secrets folder (macOS)
 
 `~/.config/devbox` holds the master copies: every profile's secret files, `secrets.map`

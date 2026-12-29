@@ -1137,6 +1137,7 @@ main() {
     toolchain) cmd_toolchain "$@" ;;
     vault)     cmd_vault "$@" ;;
     push)      cmd_push "$@" ;;
+    deploy)    cmd_deploy "$@" ;;
     down)      cmd_down "$@" ;;
     help|-h|--help) usage ;;
     *) usage; die "unknown command: $sub" ;;

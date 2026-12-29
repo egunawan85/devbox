@@ -267,6 +267,10 @@ case "$cmd" in
   allow)   exec /usr/local/sbin/devbox-vault op-allow "$@" ;;
   revoke)  exec /usr/local/sbin/devbox-vault op-revoke "$@" ;;
   allowed) exec /usr/local/sbin/devbox-vault op-status ;;
+  # Permission slips for deploys to a touch env (see devbox-deploy).
+  deploy-allow)   exec /usr/local/sbin/devbox-deploy op-allow "$@" ;;
+  deploy-revoke)  exec /usr/local/sbin/devbox-deploy op-revoke "$@" ;;
+  deploy-allowed) exec /usr/local/sbin/devbox-deploy op-status ;;
   *) echo "devbox-vault-admin: status | unseal | seal | mint | renew | load <mount> <project> | allow <entry> <seconds> [key...] | revoke [entry] | allowed" >&2; exit 2 ;;
 esac
 HELPER

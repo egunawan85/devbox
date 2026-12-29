@@ -1,0 +1,636 @@
+#!/usr/bin/python3 -I
+# Managed by devbox configure. Do not edit.
+"""devbox-deploy <project> <env> <action> [name=value ...]
+devbox-deploy list | allowed | revoke [project [env]] | output [run id]
+
+Runs one of a project's listed actions (deploy, rollback, status, ...) with logins the
+login user cannot read. Root-owned; the login user may start it (one sudo rule) but cannot
+change it, its list or its logins.
+
+  - Only what the list (/etc/devbox/deploy/list) names can run: a project, an env, an
+    action with a fixed command. A caller supplies only the named values the command has
+    a place for ({commit}, {release}); no flags, no environment.
+  - The command runs from this program's own copy of the project, fetched from the
+    project's repository at a commit on its branch -- never from the login user's files.
+  - An env is `open` or `touch`. In a touch env, `plan` and `apply` actions need a live
+    permission slip made by the operator (`devbox deploy allow`, a touch). A slip is for
+    one project and env, a limited time, and one successful apply.
+  - Actions run as a locked user: op-deploy for slip-covered runs, op-deploy-open for
+    everything else. The two cannot read each other's files or processes, so a run that
+    needed no slip cannot reach what a slip-covered run was given.
+  - A run gets only the logins of its own project, env and level (read, or read + full):
+    environment values, files for its home, and settings files placed in the copy.
+  - Every run, refusal and slip is a line in the action log.
+
+WHAT IT CANNOT PREVENT: the command comes from the project's branch. Whoever can put code
+on that branch decides what runs with these logins -- at once in an open env, inside a
+slip's window in a touch env.
+"""
+import fcntl, json, os, pwd, re, secrets as _secrets, shutil, signal, subprocess, sys, time
+
+CONF = "/etc/devbox/deploy/conf.json"
+LIST = "/etc/devbox/deploy/list"
+CRED = "/etc/devbox/deploy/cred"
+STATE = "/var/lib/devbox-deploy"
+RUN = "/run/devbox-deploy"
+ALLOW_DIR = RUN + "/allow"
+OUT_DIR = "/var/log/devbox-deploy"
+LOG = "/var/log/devbox-vault/actions.log"
+SELF = "/usr/local/sbin/devbox-deploy"
+USERS = {"gated": "op-deploy", "open": "op-deploy-open"}
+MAX_ALLOW = 8 * 3600
+MAX_STARTS = 3                # applies one slip may start before it is used up regardless
+PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+ENVNAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
+VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/@+:-]{0,127}\Z")
+BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}\Z")
+URL = re.compile(r"(https://[A-Za-z0-9.-]+/[A-Za-z0-9._/-]+|git@[A-Za-z0-9.-]+:[A-Za-z0-9._/-]+|file:///[A-Za-z0-9._/-]+)\Z")
+WORD = re.compile(r"[A-Za-z0-9_.,:/=@%+{}-]+\Z")
+RELPATH = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._/-]{0,255}\Z")
+PLACE = re.compile(r"\{([a-z][a-z0-9_]*)\}")
+LEVELS = ("read", "plan", "apply")
+
+
+def die(msg, code=2):
+    sys.stderr.write("devbox-deploy: %s\n" % msg)
+    sys.exit(code)
+
+
+# ---- the list ----------------------------------------------------------------------
+def parse_list(text):
+    """-> (projects, errors). projects[name] = {url, branch, envs{env: gate},
+    actions{name: (level, [words])}}"""
+    P, errs = {}, []
+
+    def err(n, m):
+        errs.append("line %d: %s" % (n, m))
+
+    for n, raw in enumerate(text.splitlines(), 1):
+        line = raw.split(" #")[0].strip()
+        if not line or line.startswith("#"):
+            continue
+        w = line.split()
+        kind, a = w[0], w[1:]
+        if kind == "project":
+            if len(a) not in (2, 3) or not NAME.match(a[0]):
+                err(n, "needs: project <name> <repository url> [branch]"); continue
+            if a[0] in P:
+                err(n, "project %s is listed twice" % a[0]); continue
+            br = a[2] if len(a) == 3 else "main"
+            if not URL.match(a[1]) or ".." in a[1]:
+                err(n, "bad repository url"); continue
+            if not BRANCH.match(br) or ".." in br:
+                err(n, "bad branch name"); continue
+            P[a[0]] = {"url": a[1], "branch": br, "envs": {}, "actions": {}}
+            continue
+        if kind not in ("env", "action"):
+            err(n, "unknown line (project | env | action)"); continue
+        if not a or a[0] not in P:
+            err(n, "names a project that has no 'project' line above it"); continue
+        p = P[a[0]]
+        if kind == "env":
+            if len(a) != 3 or not NAME.match(a[1]) or a[2] not in ("open", "touch"):
+                err(n, "needs: env <project> <env> open|touch"); continue
+            if a[1] in p["envs"]:
+                err(n, "env %s is listed twice" % a[1]); continue
+            p["envs"][a[1]] = a[2]
+        else:
+            if len(a) < 4 or not NAME.match(a[1]) or a[2] not in LEVELS:
+                err(n, "needs: action <project> <name> read|plan|apply <command ...>"); continue
+            if a[1] in p["actions"] or a[1] in RESERVED:
+                err(n, "action name %s is taken" % a[1]); continue
+            words = a[3:]
+            if not all(WORD.match(x) for x in words):
+                err(n, "the command may hold only plain words (letters, digits and _.,:/=@%+-{})"); continue
+            if words[0].startswith(("/", "-", "{")) or ".." in words[0]:
+                err(n, "the command must start with a program name or a path inside the project"); continue
+            if any(PLACE.sub("", x).count("{") + PLACE.sub("", x).count("}") for x in words):
+                err(n, "a place for a value is written {name}"); continue
+            p["actions"][a[1]] = (a[2], words)
+    for name, p in sorted(P.items()):
+        if not p["envs"]:
+            errs.append("project %s has no env" % name)
+        if not p["actions"]:
+            errs.append("project %s has no action" % name)
+    return P, errs
+
+
+RESERVED = ("list", "allowed", "revoke", "output", "op-allow", "op-revoke", "op-status", "check-list")
+
+
+def load_list():
+    try:
+        with open(LIST) as f:
+            text = f.read()
+    except OSError:
+        die("no deploy list on this box -- run: devbox configure --admin", 1)
+    P, errs = parse_list(text)
+    if errs:
+        die("the deploy list is damaged (%s) -- run: devbox configure --admin" % errs[0], 1)
+    return P
+
+
+def places(words):
+    out = []
+    for x in words:
+        for m in PLACE.finditer(x):
+            if m.group(1) not in out:
+                out.append(m.group(1))
+    return out
+
+
+# ---- who is asking, and the log ------------------------------------------------------
+def load_conf():
+    try:
+        with open(CONF) as f:
+            c = json.load(f)
+        return c["login"], c["op"]
+    except Exception:
+        die("not set up on this box -- run: devbox configure --admin", 1)
+
+
+def who(login, op):
+    euid = os.geteuid()
+    if euid == 0:
+        su = os.environ.get("SUDO_UID", "")
+        if su.isdigit() and int(su) != 0:
+            if int(su) != pwd.getpwnam(login).pw_uid:
+                die("only %s may use this" % login)
+            return "login", login
+        return "root", "root"
+    if euid == pwd.getpwnam(op).pw_uid:
+        return "op", "operator"
+    if euid == pwd.getpwnam(login).pw_uid:
+        os.execv("/usr/bin/sudo", ["sudo", "-n", SELF] + sys.argv[1:])
+    die("only %s may use this" % login)
+
+
+def log(actor, act, what="", detail="", result=""):
+    """One line per action, in the shared action log. No log, no action."""
+    line = json.dumps({"t": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "who": actor,
+                       "act": act, "entry": what, "key": detail, "result": result},
+                      separators=(",", ":")) + "\n"
+    try:
+        fd = os.open(LOG, os.O_WRONLY | os.O_APPEND)
+        try:
+            os.write(fd, line.encode())
+        finally:
+            os.close(fd)
+    except OSError:
+        die("cannot write the log (%s) -- refusing to go on" % LOG, 1)
+
+
+# ---- permission slips ----------------------------------------------------------------
+def boot_id():
+    with open("/proc/sys/kernel/random/boot_id") as f:
+        return f.read().strip()
+
+
+def slips():
+    out, now, boot = [], time.time(), boot_id()
+    try:
+        names = os.listdir(ALLOW_DIR)
+    except OSError:
+        return out
+    for n in names:
+        if n.startswith("."):
+            continue
+        p = os.path.join(ALLOW_DIR, n)
+        try:
+            with open(p) as f:
+                a = json.load(f)
+            if a["boot"] != boot or a["expires"] <= now or a["starts"] >= MAX_STARTS \
+                    or not NAME.match(a["project"]) or not NAME.match(a["env"]):
+                raise ValueError
+            a["path"] = p
+            out.append(a)
+        except Exception:
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+    return sorted(out, key=lambda a: (a["project"], a["env"], a["expires"]))
+
+
+def slip_for(project, env):
+    best = None
+    for a in slips():
+        if a["project"] == project and a["env"] == env and (best is None or a["expires"] < best["expires"]):
+            best = a
+    return best
+
+
+def slip_write(a):
+    path = a.pop("path")
+    tmp = os.path.join(os.path.dirname(path), "." + os.path.basename(path))
+    st = os.stat(path)
+    with open(tmp, "w") as f:
+        json.dump(a, f)
+    os.chown(tmp, st.st_uid, st.st_gid) if os.geteuid() == 0 else None
+    os.rename(tmp, path)
+    a["path"] = path
+
+
+def show_slips():
+    now, rows = time.time(), slips()
+    if not rows:
+        print("no permission slips: plan and apply actions in a touch env will be refused")
+    for a in rows:
+        left = int(a["expires"] - now)
+        print("%s %s: one apply, %dm%02ds left%s" % (a["project"], a["env"], left // 60, left % 60,
+                                                     ", %d start(s) used of %d" % (a["starts"], MAX_STARTS) if a["starts"] else ""))
+    return 0
+
+
+def op_allow(actor, args):
+    if len(args) != 3 or not args[2].isdigit():
+        die("usage: deploy-allow <project> <env> <seconds>")
+    project, env, secs = args[0], args[1], int(args[2])
+    P = load_list()
+    if project not in P or env not in P[project]["envs"]:
+        log(actor, "deploy-allow", "%s/%s" % (project[:64], env[:64]), "", "refused: not in the list")
+        die("not in the deploy list: %s %s" % (project, env), 1)
+    if not 1 <= secs <= MAX_ALLOW:
+        die("the time must be between 1 second and 8 hours")
+    if P[project]["envs"][env] != "touch":
+        print("note: %s %s is an open env -- it needs no slip" % (project, env))
+    now = int(time.time())
+    a = {"project": project, "env": env, "expires": now + secs, "boot": boot_id(), "made": now, "starts": 0}
+    name = "%d-%s" % (now, _secrets.token_hex(4))
+    tmp = os.path.join(ALLOW_DIR, "." + name)
+    with open(tmp, "w") as f:
+        json.dump(a, f)
+    os.rename(tmp, os.path.join(ALLOW_DIR, name))
+    log(actor, "deploy-allow", "%s/%s" % (project, env), "", "%ds" % secs)
+    print("allowed: one apply of %s %s within %ds" % (project, env, secs))
+    return 0
+
+
+def do_revoke(actor, args):
+    if len(args) > 2 or not all(NAME.match(x) for x in args):
+        die("usage: revoke [project [env]]")
+    n = 0
+    for a in slips():
+        if (not args or a["project"] == args[0]) and (len(args) < 2 or a["env"] == args[1]):
+            try:
+                os.unlink(a["path"]); n += 1
+            except OSError:
+                pass
+    log(actor, "deploy-revoke", "/".join(args) or "*", "", "%d" % n)
+    print("revoked %d permission slip(s)" % n)
+    return 0
+
+
+# ---- logins ----------------------------------------------------------------------------
+def cred_dirs(project, env, level):
+    """The login folders a run of this level gets, least first (later ones win)."""
+    want = ["read"] if level == "read" else ["read", "full"]
+    return [d for d in (os.path.join(CRED, project, env, x) for x in want) if os.path.isdir(d)]
+
+
+def cred_env(dirs):
+    env = {}
+    for d in dirs:
+        try:
+            with open(os.path.join(d, "env")) as f:
+                lines = f.read().splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            k, sep, v = line.partition("=")
+            if not sep or not ENVNAME.match(k.strip()) or "\n" in v or "\0" in v:
+                die("a login file is damaged -- deliver it again: devbox deploy credential", 1)
+            env[k.strip()] = v
+    return env
+
+
+def as_user(name):
+    pw = pwd.getpwnam(name)
+
+    def drop():
+        os.setsid()
+        os.initgroups(name, pw.pw_gid)
+        os.setgid(pw.pw_gid)
+        os.setuid(pw.pw_uid)
+        os.umask(0o077)
+    return pw, drop
+
+
+def copy_home(dirs, home, pw):
+    """Copy each login folder's home/ tree into the run's home, owned by the run's user."""
+    for d in dirs:
+        src = os.path.join(d, "home")
+        if not os.path.isdir(src):
+            continue
+        for root, sub, files in os.walk(src):
+            rel = os.path.relpath(root, src)
+            dst = home if rel == "." else os.path.join(home, rel)
+            os.makedirs(dst, mode=0o700, exist_ok=True)
+            os.chown(dst, pw.pw_uid, pw.pw_gid)
+            for f in files:
+                s = os.path.join(root, f)
+                if os.path.islink(s) or not os.path.isfile(s):
+                    continue
+                t = os.path.join(dst, f)
+                shutil.copyfile(s, t)
+                os.chmod(t, 0o600)
+                os.chown(t, pw.pw_uid, pw.pw_gid)
+
+
+# ---- a run -----------------------------------------------------------------------------
+CHECKOUT = r'''
+set -eu
+if [ ! -d "$D/.git" ]; then rm -rf "$D"; git clone -q --no-checkout "$URL" "$D"; fi
+cd "$D"
+git remote set-url origin "$URL"
+git fetch -q --prune --tags --force origin "+refs/heads/$BR:refs/remotes/origin/$BR"
+c=$(git rev-parse --verify -q "${COMMIT:-origin/$BR}^{commit}") || { echo "no such commit: ${COMMIT:-origin/$BR}" >&2; exit 3; }
+git merge-base --is-ancestor "$c" "origin/$BR" || { echo "commit $c is not on $BR" >&2; exit 3; }
+git checkout -q -f -B "$BR" "$c"
+git reset -q --hard "$c"
+git clean -q -fdx
+git branch -q --set-upstream-to="origin/$BR" >/dev/null 2>&1 || true
+git rev-parse HEAD
+'''
+GIT_HELPER = '!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f'
+
+
+class Out:
+    """The run's output: to the caller while it listens, and always to the run's file."""
+
+    def __init__(self, path):
+        self.f = open(path, "ab", buffering=0)
+        os.chmod(path, 0o644)
+        self.tty = True
+
+    def write(self, data):
+        self.f.write(data)
+        if self.tty:
+            try:
+                os.write(1, data)
+            except OSError:
+                self.tty = False   # the caller went away: the run goes on
+
+    def say(self, msg):
+        self.write(("devbox-deploy: %s\n" % msg).encode())
+
+
+def run_unit(unit, user, cwd, envfile, argv, out, stdin=None):
+    """Run argv as `user` in a transient systemd unit, so that everything it started is
+    gone when it ends. -> exit status."""
+    cmd = ["/usr/bin/systemd-run", "--quiet", "--wait", "--collect", "--pipe", "--unit", unit,
+           "-p", "User=" + user, "-p", "Group=" + user, "-p", "WorkingDirectory=" + cwd,
+           "-p", "EnvironmentFile=" + envfile, "-p", "UMask=0077", "-p", "KillMode=control-group",
+           "-p", "NoNewPrivileges=yes", "--"] + argv
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+    stop = {"n": 0}
+
+    def on_sig(signum, frame):
+        stop["n"] += 1
+        subprocess.call(["/usr/bin/systemctl", "kill" if stop["n"] > 1 else "stop", "--no-block", unit],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    old = [signal.signal(s, on_sig) for s in (signal.SIGINT, signal.SIGTERM)]
+    try:
+        if stdin is not None:
+            try:
+                p.stdin.write(stdin)
+                p.stdin.close()
+            except OSError:
+                pass
+        captured = b""
+        while True:
+            try:
+                data = os.read(p.stdout.fileno(), 65536)
+            except InterruptedError:
+                continue
+            if not data:
+                break
+            if out is None:
+                captured += data
+            else:
+                out.write(data)
+        rc = p.wait()
+    finally:
+        signal.signal(signal.SIGINT, old[0]); signal.signal(signal.SIGTERM, old[1])
+    return (rc, captured) if out is None else rc
+
+
+def write_envfile(path, env):
+    def q(v):
+        return '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        for k in sorted(env):
+            f.write("%s=%s\n" % (k, q(env[k])))
+
+
+def cmd_run(actor, args):
+    P = load_list()
+    if len(args) < 3:
+        die("usage: devbox-deploy <project> <env> <action> [name=value ...]   (see: devbox-deploy list)")
+    project, envn, action = args[0], args[1], args[2]
+    what = "%s/%s" % (project[:64], envn[:64])
+    if project not in P or envn not in P[project]["envs"] or action not in P[project]["actions"]:
+        log(actor, "deploy", what, action[:64], "refused: not in the list")
+        die("not in the deploy list: %s %s %s   (see: devbox-deploy list)" % (project, envn, action), 1)
+    p = P[project]
+    level, words = p["actions"][action]
+    gate = p["envs"][envn]
+    given = {}
+    for x in args[3:]:
+        k, sep, v = x.partition("=")
+        if not sep or not re.match(r"[a-z][a-z0-9_]*\Z", k) or not VALUE.match(v) or ".." in v or k in given:
+            die("bad value '%s' -- write name=value, e.g. commit=1a2b3c4" % x[:80])
+        given[k] = v
+    given.update({"env": envn, "project": project})
+    need = places(words)
+    missing = [k for k in need if k not in given and k != "commit"]
+    extra = [k for k in given if k not in need and k not in ("env", "project", "commit")]
+    if missing or extra:
+        die("%s %s takes: %s" % (project, action, " ".join("%s=..." % k for k in need if k not in ("env", "project")) or "no values"))
+    gated = gate == "touch" and level in ("plan", "apply")
+    slip = None
+    if gated:
+        slip = slip_for(project, envn)
+        if slip is None:
+            log(actor, "deploy:" + action, what, given.get("commit", ""), "refused: no permission slip")
+            die("%s %s is a touch env: '%s' needs the operator's go-ahead first.\n"
+                "  On the operator's machine:  devbox deploy allow %s %s" % (project, envn, action, project, envn), 1)
+    kind = "gated" if gated else "open"
+    user = USERS[kind]
+    pw, drop = as_user(user)
+    base = os.path.join(STATE, kind)
+    src = os.path.join(base, "src", project)
+    rid = "%s-%s" % (time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()), _secrets.token_hex(3))
+    home = os.path.join(base, "run", rid)
+    envfile = os.path.join(RUN, "env", rid)
+    unit = "devbox-deploy-%s" % rid
+
+    os.makedirs(os.path.join(RUN, "lock"), mode=0o700, exist_ok=True)
+    lockf = open(os.path.join(RUN, "lock", "%s.%s" % (project, envn)), "w")
+    try:
+        fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        die("another run for %s %s is going on -- see: devbox-deploy output" % (project, envn), 1)
+
+    out = Out(os.path.join(OUT_DIR, rid + ".log"))
+    log(actor, "deploy:" + action, what, given.get("commit", ""), "started %s as %s" % (rid, user))
+    out.say("run %s: %s %s %s (as %s%s)" % (rid, project, envn, action, user, ", under a permission slip" if gated else ""))
+    rc, head = 1, ""
+    try:
+        for d in (os.path.join(base, "src"), os.path.join(base, "run"), home):
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            os.chown(d, pw.pw_uid, pw.pw_gid)
+        os.makedirs(os.path.join(RUN, "env"), mode=0o700, exist_ok=True)
+        dirs = cred_dirs(project, envn, level)
+        copy_home(dirs, home, pw)
+        env = {"HOME": home, "USER": user, "LOGNAME": user, "PATH": PATH, "LANG": "C.UTF-8",
+               "DEVBOX_DEPLOY": "1", "DEVBOX_DEPLOY_RUN": rid, "GIT_TERMINAL_PROMPT": "0"}
+        rt = "/run/user/%d" % pw.pw_uid
+        if os.path.isdir(rt):
+            env["XDG_RUNTIME_DIR"] = rt
+            if os.path.exists(rt + "/docker.sock"):
+                env["DOCKER_HOST"] = "unix://%s/docker.sock" % rt
+        env.update(cred_env(dirs))
+        if "GH_TOKEN" in env:
+            env.update({"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "credential.helper", "GIT_CONFIG_VALUE_0": GIT_HELPER})
+        write_envfile(envfile, env)
+
+        # 1. this program's own copy of the project, at a commit on its branch
+        co = dict(D=src, URL=p["url"], BR=p["branch"], COMMIT=given.get("commit", ""))
+        script = "".join("%s='%s'\n" % (k, v) for k, v in co.items()) + CHECKOUT
+        st, got = run_unit(unit + "-src", user, home, envfile, ["/bin/bash", "-s"], None, stdin=script.encode())
+        lines = got.decode("utf-8", "replace").strip().splitlines()
+        if st != 0 or not lines or not re.match(r"[0-9a-f]{40}\Z", lines[-1]):
+            out.write(got)
+            raise RuntimeError("could not take a clean copy of %s (see above)" % project)
+        head = lines[-1]
+        given["commit"] = head
+        out.say("source: %s at %s (branch %s)" % (p["url"], head[:12], p["branch"]))
+
+        # 2. the settings files this run's logins bring (their repo/ tree), written into
+        #    the copy by the run's user -- so a link planted in the project leads nowhere
+        #    that user could not already write.
+        n = 0
+        for d in dirs:
+            top = os.path.join(d, "repo")
+            for root, sub, files in os.walk(top):
+                for f in sorted(files):
+                    full = os.path.join(root, f)
+                    path = os.path.relpath(full, top)
+                    if os.path.islink(full) or not RELPATH.match(path) or ".." in path.split("/") or path.split("/")[0] == ".git":
+                        raise RuntimeError("a settings file has an unexpected name -- deliver the login again")
+                    with open(full, "rb") as fh:
+                        data = fh.read()
+                    wr = 'set -eu; umask 077; mkdir -p "$(dirname "$1")"; rm -f "$1"; cat > "$1"'
+                    st, got = run_unit("%s-file%d" % (unit, n), user, src, envfile, ["/bin/bash", "-c", wr, "write", path], None, stdin=data)
+                    n += 1
+                    if st != 0:
+                        out.write(got)
+                        raise RuntimeError("could not write settings file %s" % path)
+                    out.say("settings file: %s" % path)
+
+        # 3. the action
+        argv = [PLACE.sub(lambda m: given[m.group(1)], x) for x in words]
+        if "/" in argv[0]:
+            argv[0] = os.path.join(src, argv[0])
+        if level == "apply" and slip is not None:
+            slip["starts"] += 1
+            slip_write(slip)
+        out.say("running: %s" % " ".join(argv))
+        rc = run_unit(unit, user, src, envfile, argv, out)
+    except RuntimeError as e:
+        out.say(str(e))
+        rc = 1
+    finally:
+        for path in (envfile,):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        shutil.rmtree(home, ignore_errors=True)
+        subprocess.call(["/bin/bash", "-c", 'cd "$1" 2>/dev/null && git clean -q -fdx', "clean", src],
+                        preexec_fn=drop, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={"PATH": PATH, "HOME": "/nonexistent"})
+    if level == "apply" and slip is not None and rc == 0:
+        try:
+            os.unlink(slip["path"])
+        except OSError:
+            pass
+    log(actor, "deploy:" + action, what, head[:12], "ended %s: %d" % (rid, rc))
+    out.say("run %s ended: %s" % (rid, "ok" if rc == 0 else "FAILED (%d)" % rc))
+    return rc if 0 <= rc < 256 else 1
+
+
+# ---- the small commands ------------------------------------------------------------------
+def cmd_list(actor, args):
+    P = load_list()
+    for name in sorted(P):
+        p = P[name]
+        print("%s   (%s, branch %s)" % (name, p["url"], p["branch"]))
+        print("  envs:    %s" % "  ".join("%s (%s)" % (e, "needs a permission slip" if g == "touch" else "open") for e, g in sorted(p["envs"].items())))
+        for a in sorted(p["actions"]):
+            level, words = p["actions"][a]
+            vals = " ".join("%s=..." % k for k in places(words) if k not in ("env", "project"))
+            print("  action:  %-10s %-5s  devbox-deploy %s <env> %s %s" % (a, level, name, a, vals))
+    return 0
+
+
+def cmd_output(actor, args):
+    try:
+        names = sorted(n for n in os.listdir(OUT_DIR) if n.endswith(".log"))
+    except OSError:
+        names = []
+    if not args:
+        for n in names[-15:]:
+            print(n[:-4])
+        return 0
+    rid = args[0]
+    if not re.match(r"[0-9TZ]{16}-[0-9a-f]{6}\Z", rid) or rid + ".log" not in names:
+        die("no such run: %s" % rid[:40], 1)
+    with open(os.path.join(OUT_DIR, rid + ".log"), "rb") as f:
+        shutil.copyfileobj(f, sys.stdout.buffer)
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    cmd = args[0] if args else ""
+    if cmd == "check-list":           # operator side: validate a list file, change nothing
+        with open(args[1]) as f:
+            P, errs = parse_list(f.read())
+        for e in errs:
+            sys.stderr.write("%s: %s\n" % (args[1], e))
+        return 1 if errs else 0
+    login, op = load_conf()
+    role, actor = who(login, op)
+    os.umask(0o077)
+    if role == "op":
+        table = {"op-allow": op_allow, "op-revoke": do_revoke, "op-status": lambda a, b: show_slips()}
+        if cmd in table:
+            return table[cmd](actor, args[1:])
+        sys.stderr.write("deploy-allow <project> <env> <seconds> | deploy-revoke [project [env]] | deploy-allowed\n")
+        return 2
+    if cmd in ("", "-h", "--help", "help"):
+        sys.stderr.write(__doc__.split("\n\n")[0] + "\n")
+        return 2
+    if cmd == "list":
+        return cmd_list(actor, args[1:])
+    if cmd == "allowed":
+        return show_slips()
+    if cmd == "revoke":
+        return do_revoke(actor, args[1:])
+    if cmd == "output":
+        return cmd_output(actor, args[1:])
+    return cmd_run(actor, args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

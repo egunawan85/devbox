@@ -112,7 +112,7 @@ verify() {
   check "$LOGIN cannot reach the vault's socket"        '! as_login curl -s --max-time 3 --unix-socket /run/devbox-bao/bao.sock http://bao/v1/sys/seal-status'
   check "nothing listens on the old vault port"         '! ss -ltn | grep -q ":8200 "'
   for f in /usr/local/sbin/devbox-vault /usr/local/sbin/devbox-secrets-push /usr/local/sbin/devbox-vault-admin \
-           /etc/devbox/vault-rules /etc/devbox/push/list /etc/devbox /etc/sudoers.d /etc/ssh/authorized_keys.d \
+           /usr/local/sbin/devbox-deploy /etc/devbox/deploy/list /etc/devbox/vault-rules /etc/devbox/push/list /etc/devbox /etc/sudoers.d /etc/ssh/authorized_keys.d \
            /var/log/devbox-vault/actions.log; do
     [ -e "$f" ] || continue
     check "$LOGIN cannot change $f" '! as_login test -w "$f"'
@@ -219,7 +219,7 @@ for g in $ROOTGROUPS; do
 done
 for f in /etc/sudoers.d/*; do
   [ -f "$f" ] || continue
-  case "$(basename "$f")" in 92-devbox-vault|93-devbox-secrets-push) continue ;; esac
+  case "$(basename "$f")" in 92-devbox-vault|93-devbox-secrets-push|95-devbox-deploy) continue ;; esac
   grep -Eq "^[[:space:]]*$LOGIN[[:space:]]" "$f" || continue
   cp -p "$f" "$B/sudoers.d/"
   t=$(mktemp); grep -Ev "^[[:space:]]*$LOGIN[[:space:]]" "$f" > "$t" || true
