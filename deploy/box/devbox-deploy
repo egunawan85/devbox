@@ -10,8 +10,9 @@ change it, its list or its logins.
   - Only what the list (/etc/devbox/deploy/list) names can run: a project, an env, an
     action with a fixed command. A caller supplies only the named values the command has
     a place for ({commit}, {release}); no flags, no environment.
-  - The command runs from this program's own copy of the project, fetched from the
-    project's repository at a commit on its branch -- never from the login user's files.
+  - The command runs from this program's own copy of the project: its branch as the
+    repository has it now -- never the login user's files. A {commit} must be on that
+    branch; it is handed to the command, which decides what to do with an earlier one.
   - An env is `open` or `touch`. In a touch env, `plan` and `apply` actions need a live
     permission slip made by the operator (`devbox deploy allow`, a touch). A slip is for
     one project and env, a limited time, and one successful apply.
@@ -393,13 +394,18 @@ git remote set-url origin "$URL"
 git fetch -q --prune --tags --force origin "+refs/heads/$BR:refs/remotes/origin/$BR"
 c=$(git rev-parse --verify -q "${COMMIT:-origin/$BR}^{commit}") || { echo "no such commit: ${COMMIT:-origin/$BR}" >&2; exit 3; }
 git merge-base --is-ancestor "$c" "origin/$BR" || { echo "commit $c is not on $BR" >&2; exit 3; }
-git checkout -q -f -B "$BR" "$c"
-git reset -q --hard "$c"
+git checkout -q -f -B "$BR" "origin/$BR"
+git reset -q --hard "origin/$BR"
 git clean -q -fdx
 git branch -q --set-upstream-to="origin/$BR" >/dev/null 2>&1 || true
 git rev-parse HEAD
+echo "$c"
 '''
-GIT_HELPER = '!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f'
+# In the run's own ~/.gitconfig, not in GIT_CONFIG_* variables: a project's deploy script
+# may set or clear those for its own use (the orca kit does).
+GITCONFIG = '''[credential]
+\thelper = "!f() { echo username=x-access-token; echo \\"password=$GH_TOKEN\\"; }; f"
+'''
 
 
 class Out:
@@ -533,13 +539,19 @@ def cmd_run(actor, args):
         dirs = cred_dirs(project, envn, level)
         copy_home(dirs, home, pw)
         env = {"HOME": home, "USER": user, "LOGNAME": user, "PATH": PATH, "LANG": "C.UTF-8",
-               "DEVBOX_DEPLOY": "1", "DEVBOX_DEPLOY_RUN": rid, "GIT_TERMINAL_PROMPT": "0"}
+               "DEVBOX_DEPLOY": "1", "DEVBOX_DEPLOY_RUN": rid, "GIT_TERMINAL_PROMPT": "0",
+               "GIT_AUTHOR_NAME": "devbox-deploy", "GIT_AUTHOR_EMAIL": "devbox-deploy@devbox.invalid",
+               "GIT_COMMITTER_NAME": "devbox-deploy", "GIT_COMMITTER_EMAIL": "devbox-deploy@devbox.invalid"}
         sock = docker_up(kind)
         if sock:
             env["DOCKER_HOST"] = "unix://" + sock
         env.update(cred_env(dirs))
-        if "GH_TOKEN" in env:
-            env.update({"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "credential.helper", "GIT_CONFIG_VALUE_0": GIT_HELPER})
+        if "GH_TOKEN" in env and not os.path.exists(os.path.join(home, ".gitconfig")):
+            t = os.path.join(home, ".gitconfig")
+            with open(t, "w") as f:
+                f.write(GITCONFIG)
+            os.chmod(t, 0o600)
+            os.chown(t, pw.pw_uid, pw.pw_gid)
         write_envfile(envfile, env)
 
         # 1. this program's own copy of the project, at a commit on its branch
@@ -547,12 +559,14 @@ def cmd_run(actor, args):
         script = "".join("%s='%s'\n" % (k, v) for k, v in co.items()) + CHECKOUT
         st, got = run_unit(unit + "-src", user, home, envfile, ["/bin/bash", "-s"], None, stdin=script.encode())
         lines = got.decode("utf-8", "replace").strip().splitlines()
-        if st != 0 or not lines or not re.match(r"[0-9a-f]{40}\Z", lines[-1]):
+        if st != 0 or len(lines) < 2 or not all(re.match(r"[0-9a-f]{40}\Z", x) for x in lines[-2:]):
             out.write(got)
             raise RuntimeError("could not take a clean copy of %s (see above)" % project)
-        head = lines[-1]
+        tip, head = lines[-2], lines[-1]
         given["commit"] = head
-        out.say("source: %s at %s (branch %s)" % (p["url"], head[:12], p["branch"]))
+        out.say("source: %s, branch %s as origin has it now (%s)" % (p["url"], p["branch"], tip[:12]))
+        if head != tip:
+            out.say("commit asked for: %s (an earlier one on %s)" % (head[:12], p["branch"]))
 
         # 2. the settings files this run's logins bring (their repo/ tree), written into
         #    the copy by the run's user -- so a link planted in the project leads nowhere
