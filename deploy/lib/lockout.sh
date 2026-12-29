@@ -100,8 +100,9 @@ verify() {
   done
   rules=$(sudo -l -U "$LOGIN" 2>/dev/null | sed -n 's/^ *(\(.*\)$/(\1/p' \
           | grep -vx '(root) NOPASSWD: /usr/local/sbin/devbox-vault' \
-          | grep -vx '(root) NOPASSWD: /usr/local/sbin/devbox-secrets-push' || true)
-  if [ -z "$rules" ]; then ok "$LOGIN's only sudo rules are devbox-vault and secrets-push"; else no "$LOGIN has other sudo rules: $(echo $rules)"; fi
+          | grep -vx '(root) NOPASSWD: /usr/local/sbin/devbox-secrets-push' \
+          | grep -vx '(root) NOPASSWD: /usr/local/sbin/devbox-deploy' || true)
+  if [ -z "$rules" ]; then ok "$LOGIN's only sudo rules are devbox-vault, secrets-push and devbox-deploy"; else no "$LOGIN has other sudo rules: $(echo $rules)"; fi
   check "$LOGIN cannot become root with sudo"          '! as_login sudo -n true'
   check "$LOGIN cannot use the system docker daemon"   '! command -v docker || ! as_login env -u DOCKER_HOST docker -H unix:///var/run/docker.sock ps'
   for f in /var/lib/devbox-vaultop/app-token /var/lib/devbox-bao/data /var/log/devbox-bao/audit.log \
