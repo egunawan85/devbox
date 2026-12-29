@@ -345,7 +345,9 @@ devbox vault migrate --undo     # stop the new OpenBao, start the old one; the m
 ```
 
 Not yet supported on a locked vault: `AUTOSEAL_TTL` (it stays unsealed until the box
-restarts) and `vault init` (a new box is initialized the old way, then migrated).
+restarts) and `vault init`. A new box needs no separate step: `devbox up` (or `vault up`) creates the
+vault the old way and, while it is still empty, moves it to the locked layout at once
+(rehearsed on a throwaway box).
 
 ### Sealing
 
