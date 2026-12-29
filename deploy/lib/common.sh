@@ -787,7 +787,16 @@ vault_bringup() {
   # initialized only if exactly "true"; sealed unless exactly "false".
   inited=$(printf '%s' "$status" | jq -r '.initialized' 2>/dev/null || echo false)
   sealed=$(printf '%s' "$status" | jq -r '.sealed'      2>/dev/null || echo true)
-  if   [ "$inited" != "true"  ]; then vault_init
+  if   [ "$inited" != "true"  ]; then
+    vault_init
+    # A new box goes straight to the locked layout: the vault was created a moment ago
+    # and is still empty, so the move has nothing to lose. (An existing unlocked vault is
+    # moved only when asked: `vault migrate`.)
+    if vaultlock_enabled && ssh_box "$host" 'test -x /usr/local/sbin/devbox-vault-admin' </dev/null 2>/dev/null; then
+      log "new vault: moving it to its own locked user now, before anything is loaded"
+      vault_migrate
+      return
+    fi
   elif [ "$sealed" != "false" ]; then vault_unseal
   else
     log "vault already initialized + unsealed."
