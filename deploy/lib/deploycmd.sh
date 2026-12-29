@@ -86,6 +86,16 @@ for pair in "$GATED:gated" "$OPEN:open"; do
   fi
   passwd -l "$u" >/dev/null
   install -d -o "$u" -g "$u" -m 0700 "$d"
+  # ssh looks for its files in the user's home as the system has it, not in $HOME. This
+  # points it at the run's own home, where a run's key and known servers are put.
+  install -d -o root -g root -m 0755 "$d/.ssh"
+  put "$d/.ssh/config" 0644 <<'SSHCONF' || true
+# Managed by devbox configure. Do not edit.
+Host *
+  IdentityFile ${HOME}/.ssh/id_ed25519
+  UserKnownHostsFile ${HOME}/.ssh/known_hosts
+  IdentitiesOnly yes
+SSHCONF
 done
 
 
@@ -169,6 +179,8 @@ if [ -f /etc/systemd/system/devbox-deploy-docker-gated.service ]; then
   check "their container id ranges do not overlap anyone's" \
     '[ -z "$(sort -t: -k2,2n /etc/subuid | awk -F: "\$2 < e { print } { e = \$2 + \$3 }")" ]'
 fi
+check "ssh is pointed at each run's own home" \
+  'for k in gated open; do [ "$(stat -c %U:%a /var/lib/devbox-deploy/$k/.ssh/config)" = root:644 ] || exit 1; done'
 check "logins readable by root alone"       '[ "$(stat -c %U:%a /etc/devbox/deploy/cred)" = root:700 ] && [ "$(stat -c %U:%a /etc/devbox/deploy/key)" = root:700 ]'
 check "sudo rule valid and root-owned"      'visudo -cf /etc/sudoers.d/95-devbox-deploy && [ "$(stat -c %U:%G:%a /etc/sudoers.d/95-devbox-deploy)" = root:root:440 ]'
 check "permission slips closed to $LOGIN"   '[ "$(stat -c %U:%a /run/devbox-deploy/allow)" = "$OP:700" ]'
@@ -291,15 +303,72 @@ EOF2
   } | box_root "$host" || die "azure-key failed (see above)"
 }
 
+# devbox deploy ssh-key <project> <env> <read|full> [renew] [host=<server>[:port] ...]
+# An SSH key for that project, env and level. Like azure-key: the private half is made on the
+# box, as root, and stays there; what is printed is the public half, which goes into the
+# server's authorized_keys. host= asks that server for its own key now and records it, so a
+# run knows the server it reaches is the one seen today (compare the printed fingerprint
+# with the server's, once).
+deploy_ssh_key() {
+  local project=${1:-} env=${2:-} level=${3:-} renew=0 hosts= a host
+  local use="usage: $(basename "$0") deploy ssh-key <project> <env> <read|full> [renew] [host=<server>[:port] ...]"
+  deploy_name_ok "$project" && deploy_name_ok "$env" || die "$use"
+  case "$level" in read|full) ;; *) die "$use" ;; esac
+  shift 3
+  for a in "$@"; do
+    case "$a" in
+      renew) renew=1 ;;
+      host=*) printf '%s' "${a#host=}" | grep -qE '^[A-Za-z0-9][A-Za-z0-9.-]{0,252}(:[0-9]{1,5})?$' || die "ssh-key: bad server '${a#host=}' (a name or address, optionally :port)"
+              hosts="$hosts ${a#host=}" ;;
+      *) die "$use" ;;
+    esac
+  done
+  host=$(vaulthelper_host) || exit 1
+  {
+    printf "set -eu
+umask 077
+P='%s'; E='%s'; L='%s'; RENEW='%s'; HOSTS='%s'
+" "$project" "$env" "$level" "$renew" "${hosts# }"
+    cat <<'EOF2'
+[ -d /etc/devbox/deploy/cred ] || { echo 'devbox-deploy is not installed on this box -- run: devbox configure --admin' >&2; exit 1; }
+d=/etc/devbox/deploy/key/$P/$E/$L
+install -d -o root -g root -m 0700 /etc/devbox/deploy/key "/etc/devbox/deploy/key/$P" "/etc/devbox/deploy/key/$P/$E" "$d"
+if [ ! -f "$d/ssh" ] || [ "$RENEW" = 1 ]; then
+  rm -f "$d/ssh" "$d/ssh.pub"
+  ssh-keygen -q -t ed25519 -N '' -C "devbox-deploy-$P-$E-$L" -f "$d/ssh" || { echo "deploy: could not make a key" >&2; exit 1; }
+  echo "deploy: made a new SSH key for $P $E ($L); the private half stays on this box, readable by root alone"
+  [ "$RENEW" != 1 ] || echo "deploy: the old key is gone -- put the new public half on the server before the next run"
+fi
+for h in $HOSTS; do
+  name=${h%%:*}; port=22; case "$h" in *:*) port=${h##*:} ;; esac
+  t=$(mktemp)
+  ssh-keyscan -T 10 -p "$port" -t ed25519,ecdsa,rsa "$name" > "$t" 2>/dev/null || true
+  [ -s "$t" ] || { rm -f "$t"; echo "deploy: $h did not answer with a key -- not recorded" >&2; exit 1; }
+  touch "$d/known_hosts"
+  ssh-keygen -q -R "$( [ "$port" = 22 ] && echo "$name" || echo "[$name]:$port" )" -f "$d/known_hosts" >/dev/null 2>&1 || true
+  cat "$t" >> "$d/known_hosts"; rm -f "$t" "$d/known_hosts.old"
+  echo "deploy: recorded the key(s) of $h"
+done
+chmod 0600 "$d"/*
+echo "SSH key for $P $E ($L):"
+if [ -s "$d/known_hosts" ]; then echo "  servers it knows (compare each fingerprint with the server's own, once):"; ssh-keygen -l -f "$d/known_hosts" | awk '{ print "    " $3 "  " $2 "  " $NF }'
+else echo "  servers it knows: none yet (host=<server>)"; fi
+echo "  public half (add this line to the server's authorized_keys; it is not a secret):"
+cat "$d/ssh.pub"
+EOF2
+  } | box_root "$host" || die "ssh-key failed (see above)"
+}
+
 # devbox deploy allow | revoke | allowed | list | log | output | credential | <project> <env> <action> [name=value...]
 cmd_deploy() {
   load_conf
   local sub=${1:-} host a
   case "$sub" in
-    ''|-*|help) die "usage: $(basename "$0") deploy <project> <env> <action> [name=value ...] | allow <project> <env> [time] | revoke [project [env]] | allowed | list | log [lines] | output [run] | credential <project> <env> <read|full> | azure-key <project> <env> <read|full> [renew] [app=<id> tenant=<id> [subscription=<id>]]" ;;
+    ''|-*|help) die "usage: $(basename "$0") deploy <project> <env> <action> [name=value ...] | allow <project> <env> [time] | revoke [project [env]] | allowed | list | log [lines] | output [run] | stop [run] | credential <project> <env> <read|full> | azure-key <project> <env> <read|full> [renew] [app=<id> tenant=<id> [subscription=<id>]] | ssh-key <project> <env> <read|full> [renew] [host=<server>[:port] ...]" ;;
     allow)      shift; deploy_allow "$@"; return ;;
     credential) shift; secrets_need_open; deploy_credential "$@"; return ;;
     azure-key)  shift; deploy_azure_key "$@"; return ;;
+    ssh-key)    shift; deploy_ssh_key "$@"; return ;;
     log)        shift; vault_log "$@"; return ;;
   esac
   for a in "$@"; do case "$a" in -*|*[!A-Za-z0-9._/@+:=-]*) die "deploy: bad argument '$a'" ;; esac; done

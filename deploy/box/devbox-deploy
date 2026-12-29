@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 # Managed by devbox configure. Do not edit.
 """devbox-deploy <project> <env> <action> [name=value ...]
-devbox-deploy list | allowed | revoke [project [env]] | output [run id]
+devbox-deploy list | allowed | revoke [project [env]] | output [run id] | stop [run id]
 
 Runs one of a project's listed actions (deploy, rollback, status, ...) with logins the
 login user cannot read. Root-owned; the login user may start it (one sudo rule) but cannot
@@ -120,7 +120,7 @@ def parse_list(text):
     return P, errs
 
 
-RESERVED = ("list", "allowed", "revoke", "output", "op-allow", "op-revoke", "op-status", "check-list")
+RESERVED = ("list", "allowed", "revoke", "output", "stop", "op-allow", "op-revoke", "op-status", "check-list")
 
 
 def load_list():
@@ -365,6 +365,28 @@ def azure_for(project, env, level):
     return found
 
 
+def ssh_into_home(project, env, level, home, pw):
+    """An SSH key made on this box for this project, env and level (the highest level
+    present wins), with the server keys recorded beside it, into the run's ~/.ssh.
+    -> the level used, or None."""
+    used = None
+    for x in (["read"] if level == "read" else ["read", "full"]):
+        d = os.path.join(KEY, project, env, x)
+        if not os.path.isfile(os.path.join(d, "ssh")):
+            continue
+        dot = os.path.join(home, ".ssh")
+        os.makedirs(dot, mode=0o700, exist_ok=True)
+        os.chown(dot, pw.pw_uid, pw.pw_gid)
+        for src, dst in (("ssh", "id_ed25519"), ("ssh.pub", "id_ed25519.pub"), ("known_hosts", "known_hosts")):
+            if os.path.isfile(os.path.join(d, src)):
+                t = os.path.join(dot, dst)
+                shutil.copyfile(os.path.join(d, src), t)
+                os.chmod(t, 0o600)
+                os.chown(t, pw.pw_uid, pw.pw_gid)
+        used = x
+    return used
+
+
 AZ_LOGIN = ('set -eu; az login --service-principal --username "$1" --tenant "$2" '
             '--certificate "$HOME/.devbox-azure.pem" --allow-no-subscriptions --output none; '
             '[ -z "$3" ] || az account set --subscription "$3" --output none')
@@ -466,6 +488,8 @@ def run_unit(unit, user, cwd, envfile, argv, out, stdin=None):
         rc = p.wait()
     finally:
         signal.signal(signal.SIGINT, old[0]); signal.signal(signal.SIGTERM, old[1])
+    if stop["n"] and rc == 0:
+        rc = 130                  # stopped by the caller: never a success
     return (rc, captured) if out is None else rc
 
 
@@ -538,6 +562,9 @@ def cmd_run(actor, args):
         os.makedirs(os.path.join(RUN, "env"), mode=0o700, exist_ok=True)
         dirs = cred_dirs(project, envn, level)
         copy_home(dirs, home, pw)
+        lvl = ssh_into_home(project, envn, level, home, pw)
+        if lvl:
+            out.say("ssh key: the %s %s %s login" % (project, envn, lvl))
         env = {"HOME": home, "USER": user, "LOGNAME": user, "PATH": PATH, "LANG": "C.UTF-8",
                "DEVBOX_DEPLOY": "1", "DEVBOX_DEPLOY_RUN": rid, "GIT_TERMINAL_PROMPT": "0",
                "GIT_AUTHOR_NAME": "devbox-deploy", "GIT_AUTHOR_EMAIL": "devbox-deploy@devbox.invalid",
@@ -624,6 +651,11 @@ def cmd_run(actor, args):
         out.say(str(e))
         rc = 1
     finally:
+        mark = os.path.join(RUN, "lock", rid + ".stopped")
+        if os.path.exists(mark):
+            os.unlink(mark)
+            out.say("stopped on request (devbox-deploy stop)")
+            rc = rc or 143        # a stopped run is never a success
         for path in (envfile,):
             try:
                 os.unlink(path)
@@ -653,6 +685,28 @@ def cmd_list(actor, args):
             level, words = p["actions"][a]
             vals = " ".join("%s=..." % k for k in places(words) if k not in ("env", "project"))
             print("  action:  %-10s %-5s  devbox-deploy %s <env> %s %s" % (a, level, name, a, vals))
+    return 0
+
+
+def cmd_stop(actor, args):
+    """Stop a run that is going on: everything it started is ended with it."""
+    got = subprocess.run(["/usr/bin/systemctl", "list-units", "--plain", "--no-legend", "--state=active,activating",
+                          "devbox-deploy-2*"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode()
+    going = sorted({m.group(1) for m in re.finditer(r"devbox-deploy-([0-9TZ]{16}-[0-9a-f]{6})", got)})
+    if not args:
+        for r in going:
+            print(r)
+        if not going:
+            print("no run is going on")
+        return 0
+    rid = args[0]
+    if len(args) != 1 or not re.match(r"[0-9TZ]{16}-[0-9a-f]{6}\Z", rid) or rid not in going:
+        die("no such run going on: %s   (see: devbox-deploy stop)" % rid[:40], 1)
+    log(actor, "deploy-stop", rid, "", "")
+    with open(os.path.join(RUN, "lock", rid + ".stopped"), "w"):
+        pass
+    subprocess.call(["/usr/bin/systemctl", "stop", "devbox-deploy-%s*" % rid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    print("stopped run %s" % rid)
     return 0
 
 
@@ -702,6 +756,8 @@ def main():
         return do_revoke(actor, args[1:])
     if cmd == "output":
         return cmd_output(actor, args[1:])
+    if cmd == "stop":
+        return cmd_stop(actor, args[1:])
     return cmd_run(actor, args)
 
 
