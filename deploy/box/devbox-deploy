@@ -44,7 +44,9 @@ USERS_DIR = STATE + "/u"       # one locked user for each project, env and kind 
 MAX_ALLOW = 8 * 3600
 MAX_STARTS = 3                # applies one slip may start before it is used up regardless
 SLIP_GRACE = 60                # seconds: an apply that ran longer has used its slip, however it ended
-PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# The last folder holds links, made by configure, to tools the box has only as snaps
+# (pwsh): a snap's own starter needs to gain privileges, which a run may not.
+PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/lib/devbox-deploy/bin"
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 ENVNAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}\Z")

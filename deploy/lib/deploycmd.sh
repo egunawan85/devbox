@@ -154,6 +154,19 @@ else
   echo "deploy: no Docker for the deploy users (run 'devbox toolchain' first if a project builds in containers)"
 fi
 
+# -- tools the box has only as snaps, for runs: a snap's starter (snap-confine) has to gain
+#    privileges and a run may not, so a run is given the program itself. PowerShell's snap
+#    is unconfined ("classic"), so its program runs the same without the starter.
+install -d -o root -g root -m 0755 /usr/local/lib/devbox-deploy /usr/local/lib/devbox-deploy/bin
+if [ -x /snap/powershell/current/opt/powershell/pwsh ]; then
+  [ "$(readlink /usr/local/lib/devbox-deploy/bin/pwsh 2>/dev/null)" = /snap/powershell/current/opt/powershell/pwsh ] || {
+    ln -sfn /snap/powershell/current/opt/powershell/pwsh /usr/local/lib/devbox-deploy/bin/pwsh
+    echo "deploy: runs can use PowerShell (the snap's program, without its starter)"
+  }
+else
+  rm -f /usr/local/lib/devbox-deploy/bin/pwsh
+fi
+
 install -d -o root -g root -m 0755 /etc/devbox/deploy /var/log/devbox-deploy
 install -d -o root -g root -m 0700 /etc/devbox/deploy/cred /etc/devbox/deploy/key
 if put /etc/tmpfiles.d/devbox-deploy.conf 0644 <<TMPF
@@ -371,6 +384,7 @@ deploy_azure_apply() { # project env level certfile [prune]
 $rights
 EOF2
   have=$(az role assignment list --assignee "$oid" --all --subscription "$sub" --query '[].[roleDefinitionName,scope,id]' -o tsv | tr -d '\r')
+  log "Azure lists $(printf '%s\n' "$have" | grep -c .) right(s) for it in all"
   extra=$(printf '%s\n' "$have" | while IFS=$'\t' read -r role scope id; do
     [ -n "$role" ] || continue
     printf '%s\n' "$rights" | grep -qixF "$role"$'\t'"$scope" || printf '%s\t%s\t%s\n' "$role" "$scope" "$id"
