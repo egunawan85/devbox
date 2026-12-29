@@ -344,10 +344,9 @@ The old data is copied, never moved, so the way back is one command:
 devbox vault migrate --undo     # stop the new OpenBao, start the old one; the moved copy is set aside
 ```
 
-Not yet supported on a locked vault: `AUTOSEAL_TTL` (it stays unsealed until the box
-restarts) and `vault init`. A new box needs no separate step: `devbox up` (or `vault up`) creates the
-vault the old way and, while it is still empty, moves it to the locked layout at once
-(rehearsed on a throwaway box).
+A new box needs no separate step: `devbox up` (or `vault up`) creates the vault the old
+way and, while it is still empty, moves it to the locked layout at once (rehearsed on a
+throwaway box). `AUTOSEAL_TTL` works on a locked vault too (see sealing, below).
 
 ### Sealing
 
