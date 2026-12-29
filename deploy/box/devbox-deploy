@@ -16,9 +16,10 @@ change it, its list or its logins.
   - An env is `open` or `touch`. In a touch env, `plan` and `apply` actions need a live
     permission slip made by the operator (`devbox deploy allow`, a touch). A slip is for
     one project and env, a limited time, and one successful apply.
-  - Actions run as a locked user: op-deploy for slip-covered runs, op-deploy-open for
-    everything else. The two cannot read each other's files or processes, so a run that
-    needed no slip cannot reach what a slip-covered run was given.
+  - Actions run as a locked user of their own for each project, env and kind of run
+    (under a slip, or not). None can read another's files or processes, so one
+    project's code cannot reach another's logins, and a run that needed no slip cannot
+    reach what a slip-covered run was given.
   - A run gets only the logins of its own project, env and level (read, or read + full):
     environment values, files for its home, and settings files placed in the copy.
   - Every run, refusal and slip is a line in the action log.
@@ -27,7 +28,7 @@ WHAT IT CANNOT PREVENT: the command comes from the project's branch. Whoever can
 on that branch decides what runs with these logins -- at once in an open env, inside a
 slip's window in a touch env.
 """
-import fcntl, json, os, pwd, re, secrets as _secrets, shutil, signal, subprocess, sys, time
+import fcntl, hashlib, json, os, pwd, re, secrets as _secrets, shutil, signal, subprocess, sys, time
 
 CONF = "/etc/devbox/deploy/conf.json"
 LIST = "/etc/devbox/deploy/list"
@@ -39,9 +40,10 @@ ALLOW_DIR = RUN + "/allow"
 OUT_DIR = "/var/log/devbox-deploy"
 LOG = "/var/log/devbox-vault/actions.log"
 SELF = "/usr/local/sbin/devbox-deploy"
-USERS = {"gated": "op-deploy", "open": "op-deploy-open"}
+USERS_DIR = STATE + "/u"       # one locked user for each project, env and kind of run
 MAX_ALLOW = 8 * 3600
 MAX_STARTS = 3                # applies one slip may start before it is used up regardless
+SLIP_GRACE = 60                # seconds: an apply that ran longer has used its slip, however it ended
 PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
@@ -120,7 +122,7 @@ def parse_list(text):
     return P, errs
 
 
-RESERVED = ("list", "allowed", "revoke", "output", "stop", "op-allow", "op-revoke", "op-status", "check-list")
+RESERVED = ("list", "allowed", "revoke", "output", "stop", "op-allow", "op-revoke", "op-status", "check-list", "users")
 
 
 def load_list():
@@ -133,6 +135,27 @@ def load_list():
     if errs:
         die("the deploy list is damaged (%s) -- run: devbox configure --admin" % errs[0], 1)
     return P
+
+
+def run_user(project, env, kind):
+    """The locked user that runs this project and env's actions of this kind: `gated` for
+    runs under a permission slip, `open` for the rest. One user for each, so that what one
+    project, env or kind leaves behind or has running is out of every other's reach."""
+    return "opd-" + hashlib.sha256(("%s/%s/%s" % (project, env, kind)).encode()).hexdigest()[:12]
+
+
+def list_users(P):
+    """-> [(user, project, env, kind)] for everything the list can run."""
+    out = []
+    for name in sorted(P):
+        for env, gate in sorted(P[name]["envs"].items()):
+            kinds = ["open"]
+            if gate == "touch" and any(lv in ("plan", "apply") for lv, _ in P[name]["actions"].values()):
+                kinds.append("gated")
+            if gate == "touch" and not any(lv == "read" for lv, _ in P[name]["actions"].values()):
+                kinds.remove("open")
+            out += [(run_user(name, env, k), name, env, k) for k in kinds]
+    return out
 
 
 def places(words):
@@ -228,7 +251,10 @@ def slip_for(project, env):
 def slip_write(a):
     path = a.pop("path")
     tmp = os.path.join(os.path.dirname(path), "." + os.path.basename(path))
-    st = os.stat(path)
+    try:
+        st = os.stat(path)
+    except OSError:
+        raise RuntimeError("the permission slip is gone (used, revoked or run out)")
     with open(tmp, "w") as f:
         json.dump(a, f)
     os.chown(tmp, st.st_uid, st.st_gid) if os.geteuid() == 0 else None
@@ -311,20 +337,15 @@ def cred_env(dirs):
     return env
 
 
-def as_user(name):
-    pw = pwd.getpwnam(name)
-
-    def drop():
-        os.setsid()
-        os.initgroups(name, pw.pw_gid)
-        os.setgid(pw.pw_gid)
-        os.setuid(pw.pw_uid)
-        os.umask(0o077)
-    return pw, drop
+def put_file(src, dst):
+    """A copy only root can have made: into a folder that is still root's alone."""
+    fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as out, open(src, "rb") as f:
+        shutil.copyfileobj(f, out)
 
 
-def copy_home(dirs, home, pw):
-    """Copy each login folder's home/ tree into the run's home, owned by the run's user."""
+def copy_home(dirs, home):
+    """Each login folder's home/ tree into the run's home (later folders win)."""
     for d in dirs:
         src = os.path.join(d, "home")
         if not os.path.isdir(src):
@@ -333,15 +354,21 @@ def copy_home(dirs, home, pw):
             rel = os.path.relpath(root, src)
             dst = home if rel == "." else os.path.join(home, rel)
             os.makedirs(dst, mode=0o700, exist_ok=True)
-            os.chown(dst, pw.pw_uid, pw.pw_gid)
             for f in files:
-                s = os.path.join(root, f)
-                if os.path.islink(s) or not os.path.isfile(s):
+                a = os.path.join(root, f)
+                if os.path.islink(a) or not os.path.isfile(a):
                     continue
                 t = os.path.join(dst, f)
-                shutil.copyfile(s, t)
-                os.chmod(t, 0o600)
-                os.chown(t, pw.pw_uid, pw.pw_gid)
+                if os.path.lexists(t):
+                    os.unlink(t)
+                put_file(a, t)
+
+
+def give_tree(top, pw):
+    """Hand the run's home, which root alone has written so far, to the run's user."""
+    for root, sub, files in os.walk(top):
+        for n in [root] + [os.path.join(root, f) for f in files]:
+            os.lchown(n, pw.pw_uid, pw.pw_gid)
 
 
 def azure_for(project, env, level):
@@ -365,7 +392,7 @@ def azure_for(project, env, level):
     return found
 
 
-def ssh_into_home(project, env, level, home, pw):
+def ssh_into_home(project, env, level, home):
     """An SSH key made on this box for this project, env and level (the highest level
     present wins), with the server keys recorded beside it, into the run's ~/.ssh.
     -> the level used, or None."""
@@ -376,13 +403,12 @@ def ssh_into_home(project, env, level, home, pw):
             continue
         dot = os.path.join(home, ".ssh")
         os.makedirs(dot, mode=0o700, exist_ok=True)
-        os.chown(dot, pw.pw_uid, pw.pw_gid)
         for src, dst in (("ssh", "id_ed25519"), ("ssh.pub", "id_ed25519.pub"), ("known_hosts", "known_hosts")):
             if os.path.isfile(os.path.join(d, src)):
                 t = os.path.join(dot, dst)
-                shutil.copyfile(os.path.join(d, src), t)
-                os.chmod(t, 0o600)
-                os.chown(t, pw.pw_uid, pw.pw_gid)
+                if os.path.lexists(t):
+                    os.unlink(t)
+                put_file(os.path.join(d, src), t)
         used = x
     return used
 
@@ -392,19 +418,24 @@ AZ_LOGIN = ('set -eu; az login --service-principal --username "$1" --tenant "$2"
             '[ -z "$3" ] || az account set --subscription "$3" --output none')
 
 
-def docker_up(kind):
-    """Start this kind's own Docker daemon (no root; the run user's) if the box has one,
-    and wait for it. -> its socket path, or None."""
-    unit = "devbox-deploy-docker-%s.service" % kind
-    if not os.path.exists("/etc/systemd/system/" + unit):
+def docker_up(user):
+    """Start this user's own Docker daemon (no root) if the box has one, and wait for it.
+    -> its socket path, or None."""
+    if not os.path.exists("/etc/systemd/system/devbox-deploy-docker@.service"):
         return None
-    sock = "/run/devbox-deploy-docker-%s/docker.sock" % kind
+    unit = "devbox-deploy-docker@%s.service" % user
+    sock = "/run/devbox-deploy-docker-%s/docker.sock" % user
     subprocess.call(["/usr/bin/systemctl", "start", unit], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(60):
         if os.path.exists(sock):
             return sock
         time.sleep(0.5)
     raise RuntimeError("the deploy user's Docker did not start -- see: journalctl -u %s" % unit)
+
+
+def docker_down(user):
+    subprocess.call(["/usr/bin/systemctl", "stop", "devbox-deploy-docker@%s.service" % user],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 # ---- a run -----------------------------------------------------------------------------
@@ -424,10 +455,18 @@ git rev-parse HEAD
 echo "$c"
 '''
 # In the run's own ~/.gitconfig, not in GIT_CONFIG_* variables: a project's deploy script
-# may set or clear those for its own use (the orca kit does).
-GITCONFIG = '''[credential]
-\thelper = "!f() { echo username=x-access-token; echo \\"password=$GH_TOKEN\\"; }; f"
-'''
+# may set or clear those for its own use (the orca kit does). For the repository's own
+# host alone: no other host is handed the token.
+def gitconfig_for(url):
+    m = re.match(r"https://([A-Za-z0-9.-]+)/", url)
+    if not m:
+        return None
+    return ('[credential "https://%s"]\n\thelper = "!f() { echo username=x-access-token; '
+            'echo \\"password=$GH_TOKEN\\"; }; f"\n' % m.group(1))
+
+
+CLEAN = ('cd "$1" 2>/dev/null || exit 0; git clean -q -fdx; '
+         'rm -rf .git/orca-release-* .git/orca-taken-err-* .git/orca-receipt-err-*')
 
 
 class Out:
@@ -530,6 +569,31 @@ def cmd_run(actor, args):
     if missing or extra:
         die("%s %s takes: %s" % (project, action, " ".join("%s=..." % k for k in need if k not in ("env", "project")) or "no values"))
     gated = gate == "touch" and level in ("plan", "apply")
+    kind = "gated" if gated else "open"
+    user = run_user(project, envn, kind)
+    base = os.path.join(USERS_DIR, user)
+    try:
+        pw = pwd.getpwnam(user)
+        ok = all(os.lstat(os.path.join(base, d)).st_uid == u and not os.path.islink(os.path.join(base, d))
+                 for d, u in (("", 0), ("run", 0), ("work", pw.pw_uid)))
+    except (KeyError, OSError):
+        ok = False
+    if not ok:
+        die("this box is not set up to run %s %s -- run: devbox configure --admin" % (project, envn), 1)
+    src = os.path.join(base, "work", "src")
+    rid = "%s-%s" % (time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()), _secrets.token_hex(3))
+    home = os.path.join(base, "run", rid)
+    envfile = os.path.join(RUN, "env", rid)
+    unit = "devbox-deploy-%s" % rid
+
+    # One run for a project and env at a time; and the slip is looked at under that lock,
+    # so two runs cannot both go by one slip.
+    os.makedirs(os.path.join(RUN, "lock"), mode=0o700, exist_ok=True)
+    lockf = open(os.path.join(RUN, "lock", "%s.%s" % (project, envn)), "w")
+    try:
+        fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        die("another run for %s %s is going on -- see: devbox-deploy stop" % (project, envn), 1)
     slip = None
     if gated:
         slip = slip_for(project, envn)
@@ -537,54 +601,49 @@ def cmd_run(actor, args):
             log(actor, "deploy:" + action, what, given.get("commit", ""), "refused: no permission slip")
             die("%s %s is a touch env: '%s' needs the operator's go-ahead first.\n"
                 "  On the operator's machine:  devbox deploy allow %s %s" % (project, envn, action, project, envn), 1)
-    kind = "gated" if gated else "open"
-    user = USERS[kind]
-    pw, drop = as_user(user)
-    base = os.path.join(STATE, kind)
-    src = os.path.join(base, "src", project)
-    rid = "%s-%s" % (time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()), _secrets.token_hex(3))
-    home = os.path.join(base, "run", rid)
-    envfile = os.path.join(RUN, "env", rid)
-    unit = "devbox-deploy-%s" % rid
-
-    os.makedirs(os.path.join(RUN, "lock"), mode=0o700, exist_ok=True)
-    lockf = open(os.path.join(RUN, "lock", "%s.%s" % (project, envn)), "w")
-    try:
-        fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        die("another run for %s %s is going on -- see: devbox-deploy output" % (project, envn), 1)
 
     out = Out(os.path.join(OUT_DIR, rid + ".log"))
     log(actor, "deploy:" + action, what, given.get("commit", ""), "started %s as %s" % (rid, user))
     out.say("run %s: %s %s %s (as %s%s)" % (rid, project, envn, action, user, ", under a permission slip" if gated else ""))
-    rc, head = 1, ""
+    rc, head, began, sock = 1, "", None, None
     try:
-        for d in (os.path.join(base, "src"), os.path.join(base, "run"), home):
-            os.makedirs(d, mode=0o700, exist_ok=True)
-            os.chown(d, pw.pw_uid, pw.pw_gid)
+        # The run's home: made and filled by root while it is root's alone, then handed
+        # over. Its parent is root's, so nothing can be put in its place.
+        os.mkdir(home, 0o700)
         os.makedirs(os.path.join(RUN, "env"), mode=0o700, exist_ok=True)
         dirs = cred_dirs(project, envn, level)
-        copy_home(dirs, home, pw)
-        lvl = ssh_into_home(project, envn, level, home, pw)
+        copy_home(dirs, home)
+        lvl = ssh_into_home(project, envn, level, home)
         if lvl:
             out.say("ssh key: the %s %s %s login" % (project, envn, lvl))
         env = {"HOME": home, "USER": user, "LOGNAME": user, "PATH": PATH, "LANG": "C.UTF-8",
                "DEVBOX_DEPLOY": "1", "DEVBOX_DEPLOY_RUN": rid, "GIT_TERMINAL_PROMPT": "0",
                "GIT_AUTHOR_NAME": "devbox-deploy", "GIT_AUTHOR_EMAIL": "devbox-deploy@devbox.invalid",
                "GIT_COMMITTER_NAME": "devbox-deploy", "GIT_COMMITTER_EMAIL": "devbox-deploy@devbox.invalid"}
-        sock = docker_up(kind)
+        env.update(cred_env(dirs))
+        gc = gitconfig_for(p["url"])
+        if "GH_TOKEN" in env and gc and not os.path.lexists(os.path.join(home, ".gitconfig")):
+            with open(os.path.join(home, ".gitconfig"), "x") as f:
+                f.write(gc)
+        az = azure_for(project, envn, level)
+        if az:
+            pem, ids, azlvl = az
+            def ends(secs):
+                return subprocess.call(["/usr/bin/openssl", "x509", "-noout", "-checkend", str(secs), "-in", pem],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) != 0
+            renew = "renew it: devbox deploy azure-key %s %s %s renew" % (project, envn, azlvl)
+            if ends(0):
+                raise RuntimeError("the Azure sign-in key for %s %s has run out -- %s" % (project, envn, renew))
+            if ends(30 * 86400):
+                out.say("WARNING: the Azure sign-in key for %s %s runs out within 30 days -- %s" % (project, envn, renew))
+            put_file(pem, os.path.join(home, ".devbox-azure.pem"))
+        give_tree(home, pw)
+        sock = docker_up(user)
         if sock:
             env["DOCKER_HOST"] = "unix://" + sock
-        env.update(cred_env(dirs))
-        if "GH_TOKEN" in env and not os.path.exists(os.path.join(home, ".gitconfig")):
-            t = os.path.join(home, ".gitconfig")
-            with open(t, "w") as f:
-                f.write(GITCONFIG)
-            os.chmod(t, 0o600)
-            os.chown(t, pw.pw_uid, pw.pw_gid)
         write_envfile(envfile, env)
 
-        # 1. this program's own copy of the project, at a commit on its branch
+        # 1. this user's own copy of the project: its branch as the repository has it now
         co = dict(D=src, URL=p["url"], BR=p["branch"], COMMIT=given.get("commit", ""))
         script = "".join("%s='%s'\n" % (k, v) for k, v in co.items()) + CHECKOUT
         st, got = run_unit(unit + "-src", user, home, envfile, ["/bin/bash", "-s"], None, stdin=script.encode())
@@ -622,24 +681,13 @@ def cmd_run(actor, args):
 
         # 3. the Azure sign-in, if this project, env and level has a key: into the run's
         #    own home, which is removed when the run ends
-        az = azure_for(project, envn, level)
         if az:
-            pem, ids, lvl = az
-            end = subprocess.call(["/usr/bin/openssl", "x509", "-noout", "-checkend", "0", "-in", pem], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if end != 0:
-                raise RuntimeError("the Azure sign-in key for %s %s has run out -- renew it: devbox deploy azure-key %s %s %s renew" % (project, envn, project, envn, lvl))
-            if subprocess.call(["/usr/bin/openssl", "x509", "-noout", "-checkend", str(30 * 86400), "-in", pem], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) != 0:
-                out.say("WARNING: the Azure sign-in key for %s %s runs out within 30 days -- renew it: devbox deploy azure-key %s %s %s renew" % (project, envn, project, envn, lvl))
-            t = os.path.join(home, ".devbox-azure.pem")
-            shutil.copyfile(pem, t)
-            os.chmod(t, 0o600)
-            os.chown(t, pw.pw_uid, pw.pw_gid)
             st, got = run_unit(unit + "-az", user, home, envfile,
                                ["/bin/bash", "-c", AZ_LOGIN, "az", ids["app"], ids["tenant"], ids.get("subscription", "")], None)
             if st != 0:
                 out.write(got)
                 raise RuntimeError("could not sign in to Azure (see above)")
-            out.say("signed in to Azure as the %s %s %s login" % (project, envn, lvl))
+            out.say("signed in to Azure as the %s %s %s login" % (project, envn, azlvl))
 
         # 4. the action
         argv = [PLACE.sub(lambda m: given[m.group(1)], x) for x in words]
@@ -649,6 +697,7 @@ def cmd_run(actor, args):
             slip["starts"] += 1
             slip_write(slip)
         out.say("running: %s" % " ".join(argv))
+        began = time.time()
         rc = run_unit(unit, user, src, envfile, argv, out)
     except RuntimeError as e:
         out.say(str(e))
@@ -659,21 +708,26 @@ def cmd_run(actor, args):
             os.unlink(mark)
             out.say("stopped on request (devbox-deploy stop)")
             rc = rc or 143        # a stopped run is never a success
-        for path in (envfile,):
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+        # What the run left in its copy, removed by its own user in a unit of its own; with
+        # it what the orca kit keeps in .git while it works (settings and secret values).
+        if os.path.exists(envfile):
+            run_unit(unit + "-clean", user, os.path.join(base, "work"), envfile, ["/bin/bash", "-c", CLEAN, "clean", src], None)
+        if sock:
+            docker_down(user)
+        try:
+            os.unlink(envfile)
+        except OSError:
+            pass
         shutil.rmtree(home, ignore_errors=True)
-        # Also what the orca kit keeps in .git while it works (settings and secret values
-        # of the run), which a run that was killed could not remove itself.
-        subprocess.call(["/bin/bash", "-c", 'cd "$1" 2>/dev/null && git clean -q -fdx; rm -rf "$1"/.git/orca-release-*', "clean", src],
-                        preexec_fn=drop, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={"PATH": PATH, "HOME": "/nonexistent"})
-    if level == "apply" and slip is not None and rc == 0:
+    # A slip is for one apply. It is used up by one that succeeded, and by one that ran for
+    # a while before it failed or was stopped: that one may have changed things already.
+    if level == "apply" and slip is not None and began is not None and (rc == 0 or time.time() - began >= SLIP_GRACE):
         try:
             os.unlink(slip["path"])
         except OSError:
             pass
+        if rc != 0:
+            out.say("the permission slip is used up: this apply ran for more than %d seconds before it ended" % SLIP_GRACE)
     log(actor, "deploy:" + action, what, head[:12], "ended %s: %d" % (rid, rc))
     out.say("run %s ended: %s" % (rid, "ok" if rc == 0 else "FAILED (%d)" % rc))
     return rc if 0 <= rc < 256 else 1
@@ -738,11 +792,14 @@ def main():
     # Validate a list file, change nothing: for the operator's machine and the installer,
     # which run a copy of this file. Never as the installed command: through the sudo rule
     # it would open a file of the caller's choosing as root.
-    if cmd == "check-list" and os.path.realpath(sys.argv[0]) != SELF and len(args) == 2:
+    if cmd in ("check-list", "users") and os.path.realpath(sys.argv[0]) != SELF and len(args) == 2:
         with open(args[1]) as f:
             P, errs = parse_list(f.read())
         for e in errs:
             sys.stderr.write("%s: %s\n" % (args[1], e))
+        if cmd == "users" and not errs:
+            for row in list_users(P):
+                print(" ".join(row))
         return 1 if errs else 0
     login, op = load_conf()
     role, actor = who(login, op)

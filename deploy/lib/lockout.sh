@@ -106,7 +106,8 @@ verify() {
   check "$LOGIN cannot become root with sudo"          '! as_login sudo -n true'
   check "$LOGIN cannot use the system docker daemon"   '! command -v docker || ! as_login env -u DOCKER_HOST docker -H unix:///var/run/docker.sock ps'
   for f in /var/lib/devbox-vaultop/app-token /var/lib/devbox-bao/data /var/log/devbox-bao/audit.log \
-           /etc/devbox/push/credential.json /var/lib/devbox-vault /var/backups/devbox-bao /var/backups/devbox-lockout /run/devbox-vault/allow /etc/shadow; do
+           /etc/devbox/push/credential.json /var/lib/devbox-vault /var/backups/devbox-bao /var/backups/devbox-lockout /run/devbox-vault/allow /etc/shadow \
+           /etc/devbox/deploy/cred /etc/devbox/deploy/key /run/devbox-deploy/allow /run/devbox-deploy/env /run/devbox-deploy/lock; do
     [ -e "$f" ] || continue
     check "$LOGIN cannot read $f" '! as_login test -r "$f"'
   done
@@ -118,6 +119,12 @@ verify() {
     [ -e "$f" ] || continue
     check "$LOGIN cannot change $f" '! as_login test -w "$f"'
   done
+  if [ -d /var/lib/devbox-deploy/u ]; then
+    check "$LOGIN can read no deploy user's files" \
+      'for d in /var/lib/devbox-deploy/u/*/work /var/lib/devbox-deploy/u/*/run/*; do [ -e "$d" ] || continue; ! as_login test -r "$d" || exit 1; done'
+    check "every deploy user's home is root's, and no deploy user can change the deploy command" \
+      'for d in /var/lib/devbox-deploy/u/*; do [ -d "$d" ] && [ ! -L "$d" ] && [ "$(stat -c %U "$d")" = root ] && [ "$(stat -c %U "$d/run")" = root ] || exit 1; done; [ "$(stat -c %U:%a /usr/local/sbin)" = root:755 ] && [ "$(stat -c %U /etc/devbox/deploy/cred)" = root ]'
+  fi
   f=$(editable_by_login | sort -u)
   if [ -z "$f" ]; then ok "nothing that root runs is a file $LOGIN can edit"; else no "root runs or obeys files $LOGIN can edit:"; printf '%s\n' "$f" | sed 's/^/          /'; fi
   check "the linked secret files are gone"              '[ ! -e /dev/shm/devbox-secrets ] && [ ! -e /etc/sudoers.d/91-devbox-secrets-get ]'

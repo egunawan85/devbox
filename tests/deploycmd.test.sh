@@ -56,7 +56,7 @@ check "a project with no env or action is refused" '[ $rc -ne 0 ] && has "$out" 
 
 echo "what a caller may pass"
 out=$(SRC="$PY" python3 -I - <<'PYT' 2>&1
-import importlib.machinery, importlib.util, os
+import importlib.machinery, importlib.util, os, re
 ld = importlib.machinery.SourceFileLoader("dd", os.environ["SRC"])
 m = importlib.util.module_from_spec(importlib.util.spec_from_loader("dd", ld)); ld.exec_module(m)
 def t(name, cond): print(("ok   " if cond else "FAIL ") + name)
@@ -67,7 +67,10 @@ t("a commit id is an acceptable value", bool(m.VALUE.match("1a2b3c4d5e6f")))
 t("a flag is not", not m.VALUE.match("--skip-backup"))
 t("a value with a space or quote is not", not m.VALUE.match("a b") and not m.VALUE.match("a'b") and not m.VALUE.match("a;b"))
 t("a read run gets only the read login", [os.path.basename(d) for d in ["read"]] == ["read"] and m.cred_dirs("no-such", "prd", "read") == [])
-t("the two run users differ", m.USERS["gated"] != m.USERS["open"])
+us = {m.run_user(*x) for x in (("p", "prd", "gated"), ("p", "prd", "open"), ("p", "dev", "open"), ("q", "prd", "gated"))}
+t("each project, env and kind of run has its own user", len(us) == 4 and all(re.match(r"opd-[0-9a-f]{12}$", u) for u in us))
+t("a touch env with plan or apply actions gets a user for slip-covered runs", [r[1:] for r in m.list_users(P)] == [("p", "prd", "gated")])
+t("the token is given to the repository's own host alone", 'credential "https://github.com"' in m.gitconfig_for("https://github.com/e/p.git") and m.gitconfig_for("git@github.com:e/p.git") is None)
 import tempfile
 d = tempfile.mkdtemp(); f = os.path.join(d, "e")
 m.write_envfile(f, {"A": 'x"y\\z', "GH": "$TOKEN"})
@@ -117,7 +120,7 @@ check "with one, it builds" '[ $rc -eq 0 ]' "$s"
 check "it is valid bash" 'printf "%s\n" "$s" | bash -n'
 check "it carries the list" 'has "$s" "action  example-web deploy   apply make -C infra release"'
 check "the sudo rule names the script and nothing else" 'has "$s" "ALL=(root) NOPASSWD: /usr/local/sbin/devbox-deploy\\n"'
-check "it makes two locked users with private folders" 'has "$s" "GATED='"'"'op-deploy'"'"'" && has "$s" "OPEN='"'"'op-deploy-open'"'"'" && has "$s" "passwd -l"'
+check "it makes a locked user for each project and env, whose home is root's" 'has "$s" "opd-" && has "$s" "passwd -l" && has "$s" "install -d -o root -g root -m 0711 \"\$d\" \"\$d/run\""'
 check "logins are kept for root alone" 'has "$s" "install -d -o root -g root -m 0700 /etc/devbox/deploy/cred"'
 s=$(render admin_root_body)
 check "the root part of configure now includes it" 'has "$s" "deploy: installed the script" && has "$s" "deploy-allow)"'

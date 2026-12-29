@@ -659,13 +659,19 @@ devbox deploy allowed | revoke [project [env]]
 ```
 
 One slip covers one project and env, a limited time (at most 8 hours), and one successful
-apply. A failed apply leaves it in place, up to three starts. A reboot removes every slip.
+apply. An apply that fails within its first minute leaves it in place, up to three starts;
+one that ran longer has used it, however it ended (it may have changed things already). A
+reboot removes every slip.
 Because the slip is made ahead of time, you can give the go-ahead and walk away.
 
-Two locked users run the actions: `op-deploy` for runs under a slip, `op-deploy-open` for
-everything else. Neither can read the other's files or processes, so a run that needed no
-slip (a dev deploy, a prd status) cannot reach what a slip-covered run was given, even if
-the two overlap.
+Each project and env has a locked user of its own (`opd-…`; `devbox configure --admin`
+names them), and a touch env has two: one for runs under a slip, one for the rest. None
+can read another's files or processes. So one project's code cannot reach another
+project's logins, dev code cannot reach prd's, and a run that needed no slip (a prd status)
+cannot reach what a slip-covered run was given. What a user keeps between runs — its copy
+of the project, its Docker images — is seen only by later runs of the same project, env and
+kind. Each user's home belongs to root; the user writes only in `work/` there, where root
+never writes.
 
 ### The list
 
@@ -753,10 +759,9 @@ users have no use of the login user's home.
 
 ### Builds
 
-Where the toolchain installed Docker's rootless start script, each of the two deploy users
-gets a Docker daemon of its own, without root (`devbox-deploy-docker-gated.service`,
-`-open.service`). A run starts its user's daemon if it is not running and gets
-`DOCKER_HOST` set to it; it is not started at boot. Inside its containers "root" is the
+Where the toolchain installed Docker's rootless start script, each deploy user can have a
+Docker daemon of its own, without root (`devbox-deploy-docker@<user>.service`). A run
+starts its user's daemon, gets `DOCKER_HOST` set to it, and stops it when the run ends. Inside its containers "root" is the
 deploy user, so a build must not ask for another user id (`--user 1000:1000` cannot write
 to a mounted folder). There is no user session behind these daemons, so container
 resource limits (`--memory`) are not applied.

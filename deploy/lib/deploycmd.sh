@@ -7,7 +7,7 @@
 # (deploy/box/devbox-deploy) moves them out of reach: it is root-owned, the login user may
 # start it through one sudo rule, and it runs a project's own deploy command
 #   - from its own copy of the project, fetched at a commit on the project's branch,
-#   - as a locked user (op-deploy, or op-deploy-open for runs that need no go-ahead),
+#   - as a locked user of its own for each project, env and kind of run (opd-…),
 #   - with only the logins of that project, env and level.
 #
 # The list's master is on the operator machine — DEPLOY_LIST, by default
@@ -36,8 +36,6 @@
 # NOT A BARRIER YET while the login user has sudo or docker, or still holds logins of its
 # own that reach the same places. See vaultlock.sh.
 
-DEPLOY_USER=op-deploy
-DEPLOY_OPEN_USER=op-deploy-open
 
 deploy_list_file() { printf '%s' "${DEPLOY_LIST:-$DEVBOX_HOME/deploy.list}"; }
 deploy_cred_root() { printf '%s' "${DEPLOY_CRED_DIR:-$DEVBOX_HOME/deploy-cred}"; }
@@ -53,11 +51,13 @@ deploy_list() {
 }
 
 deploycmd_box_script() {
-  local list py="$SCRIPT_DIR/box/devbox-deploy"
+  local list users py="$SCRIPT_DIR/box/devbox-deploy"
   list=$(deploy_list) || die "invalid deploy list (see above)"
   [ -f "$py" ] || die "missing $py"
   ! grep -qx 'DEVBOX_DEPLOY_PY' "$py" || die "$py contains the line that ends its own copy"
-  printf "LOGIN='%s'\nOP='%s'\nGATED='%s'\nOPEN='%s'\n" "$DEVBOX_USER" "$VAULTOP_USER" "$DEPLOY_USER" "$DEPLOY_OPEN_USER"
+  users=$(python3 -I "$py" users "$(deploy_list_file)") || die "invalid deploy list (see above)"
+  printf "LOGIN='%s'\nOP='%s'\n" "$DEVBOX_USER" "$VAULTOP_USER"
+  printf "USERS=\$(cat <<'DEVBOX_DEPLOY_USERS'\n%s\nDEVBOX_DEPLOY_USERS\n)\n" "$users"
   printf "LIST=\$(cat <<'DEVBOX_DEPLOY_LIST'\n%s\nDEVBOX_DEPLOY_LIST\n)\n" "$list"
   printf "PY=\$(mktemp)\ncat > \"\$PY\" <<'DEVBOX_DEPLOY_PY'\n"
   cat "$py"
@@ -76,19 +76,38 @@ put() { # $1 = path, $2 = mode, stdin = wanted content; true when the file was (
 id "$OP" >/dev/null 2>&1 || { echo "deploy: user $OP is missing (the locked vault comes first)" >&2; exit 1; }
 command -v git >/dev/null || { echo "deploy: git is not installed on this box" >&2; exit 1; }
 
-# -- the two locked users: one for runs under a permission slip, one for the rest ------
+# -- what an earlier version of this made: two users shared by every project
+for u in op-deploy op-deploy-open; do
+  id "$u" >/dev/null 2>&1 || continue
+  systemctl stop "devbox-deploy-docker-gated.service" "devbox-deploy-docker-open.service" 2>/dev/null || true
+  pkill -KILL -u "$u" 2>/dev/null || true
+  userdel "$u" 2>/dev/null || true
+  echo "deploy: removed the shared user $u (each project and env now has its own)"
+done
+rm -f /etc/systemd/system/devbox-deploy-docker-gated.service /etc/systemd/system/devbox-deploy-docker-open.service
+rm -rf /var/lib/devbox-deploy/gated /var/lib/devbox-deploy/open
+
+# -- a locked user for each project, env and kind of run. Its home is root's: root writes
+#    there (ssh's settings; each run's home, under run/), and the user only in work/, where
+#    root never writes. So nothing the user leaves can send a write of root's elsewhere.
 install -d -o root -g root -m 0755 /var/lib/devbox-deploy
-for pair in "$GATED:gated" "$OPEN:open"; do
-  u=${pair%%:*}; d=/var/lib/devbox-deploy/${pair##*:}
+install -d -o root -g root -m 0711 /var/lib/devbox-deploy/u
+DOCKER=0; [ -x /usr/local/bin/dockerd-rootless.sh ] && DOCKER=1
+while read -r u p e k; do
+  [ -n "$u" ] || continue
+  d=/var/lib/devbox-deploy/u/$u
   if ! id "$u" >/dev/null 2>&1; then
-    useradd --system --no-create-home --home-dir "$d" --shell /usr/sbin/nologin "$u"
-    echo "deploy: created user $u (runs deploys; no login)"
+    useradd --system --no-create-home --home-dir "$d" --shell /usr/sbin/nologin -c "devbox-deploy $p $e $k" "$u"
+    echo "deploy: created user $u (runs $p $e, $k; no login)"
   fi
   passwd -l "$u" >/dev/null
-  install -d -o "$u" -g "$u" -m 0700 "$d"
+  [ ! -L "$d" ] || rm -f "$d"
+  install -d -o root -g root -m 0711 "$d" "$d/run"
+  for sub in .ssh work; do [ ! -L "$d/$sub" ] || rm -f "$d/$sub"; done
+  install -d -o root -g root -m 0755 "$d/.ssh"
+  install -d -o "$u" -g "$u" -m 0700 "$d/work"
   # ssh looks for its files in the user's home as the system has it, not in $HOME. This
   # points it at the run's own home, where a run's key and known servers are put.
-  install -d -o root -g root -m 0755 "$d/.ssh"
   put "$d/.ssh/config" 0644 <<'SSHCONF' || true
 # Managed by devbox configure. Do not edit.
 Host *
@@ -96,39 +115,36 @@ Host *
   UserKnownHostsFile ${HOME}/.ssh/known_hosts
   IdentitiesOnly yes
 SSHCONF
-done
+  if [ "$DOCKER" = 1 ] && { ! grep -q "^$u:" /etc/subuid || ! grep -q "^$u:" /etc/subgid; }; then
+    next=$(awk -F: 'BEGIN { m = 100000 } { e = $2 + $3; if (e > m) m = e } END { print m }' /etc/subuid /etc/subgid)
+    usermod --add-subuids "$next-$((next + 65535))" --add-subgids "$next-$((next + 65535))" "$u"
+  fi
+done <<USERS_END
+$USERS
+USERS_END
 
-
-# -- a Docker daemon of its own for each of the two, without root (builds). Present only
+# -- a Docker daemon of its own for each of them, without root (builds). Present only
 #    where the toolchain installed Docker's rootless start script. Started by a run that
-#    needs it, never at boot. No user session behind it, so no resource limits.
-if [ -x /usr/local/bin/dockerd-rootless.sh ]; then
-  for pair in "$GATED:gated" "$OPEN:open"; do
-    u=${pair%%:*}; k=${pair##*:}
-    if ! grep -q "^$u:" /etc/subuid || ! grep -q "^$u:" /etc/subgid; then
-      next=$(awk -F: 'BEGIN { m = 100000 } { e = $2 + $3; if (e > m) m = e } END { print m }' /etc/subuid /etc/subgid)
-      usermod --add-subuids "$next-$((next + 65535))" --add-subgids "$next-$((next + 65535))" "$u"
-      echo "deploy: gave $u a range of ids for containers"
-    fi
-    if put "/etc/systemd/system/devbox-deploy-docker-$k.service" 0644 <<UNIT
+#    needs it and stopped when that run ends. No user session behind it, so no resource
+#    limits.
+if [ "$DOCKER" = 1 ]; then
+  if put /etc/systemd/system/devbox-deploy-docker@.service 0644 <<'UNIT'
 # Managed by devbox configure. Do not edit.
 [Unit]
-Description=Docker for devbox-deploy runs as $u (no root)
+Description=Docker for devbox-deploy runs as %i (no root)
 
 [Service]
-User=$u
-Group=$u
-RuntimeDirectory=devbox-deploy-docker-$k
+User=%i
+Group=%i
+RuntimeDirectory=devbox-deploy-docker-%i
 RuntimeDirectoryMode=0700
-Environment=XDG_RUNTIME_DIR=/run/devbox-deploy-docker-$k
-Environment=HOME=/var/lib/devbox-deploy/$k
+Environment=XDG_RUNTIME_DIR=/run/devbox-deploy-docker-%i
+Environment=HOME=/var/lib/devbox-deploy/u/%i/work
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=/usr/local/bin/dockerd-rootless.sh --exec-opt native.cgroupdriver=cgroupfs
 Delegate=yes
-Restart=on-failure
 UNIT
-    then systemctl daemon-reload; systemctl try-restart "devbox-deploy-docker-$k.service" || true; echo "deploy: installed Docker for $u"; fi
-  done
+  then systemctl daemon-reload; echo "deploy: installed Docker for the deploy users"; fi
 else
   echo "deploy: no Docker for the deploy users (run 'devbox toolchain' first if a project builds in containers)"
 fi
@@ -146,9 +162,10 @@ then echo "deploy: installed the permission-slip folder rule"; fi
 systemd-tmpfiles --create /etc/tmpfiles.d/devbox-deploy.conf
 
 python3 -I -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "$PY" || { echo "deploy: the script does not parse -- nothing installed" >&2; exit 1; }
-printf '%s\n' "$LIST" > "$PY.list"
-python3 -I "$PY" check-list "$PY.list" || { rm -f "$PY.list"; echo "deploy: the list does not pass -- nothing installed" >&2; exit 1; }
-rm -f "$PY.list"
+LT=$(mktemp); printf '%s\n' "$LIST" > "$LT"
+python3 -I "$PY" check-list "$LT" || { rm -f "$LT"; echo "deploy: the list does not pass -- nothing installed" >&2; exit 1; }
+[ "$(python3 -I "$PY" users "$LT")" = "$USERS" ] || { rm -f "$LT"; echo "deploy: the users sent do not match the list -- nothing installed" >&2; exit 1; }
+rm -f "$LT"
 if put /usr/local/sbin/devbox-deploy 0755 < "$PY"; then echo "deploy: installed the script"; fi
 [ "$(readlink /usr/local/bin/devbox-deploy 2>/dev/null)" = /usr/local/sbin/devbox-deploy ] || {
   rm -f /usr/local/bin/devbox-deploy; ln -s /usr/local/sbin/devbox-deploy /usr/local/bin/devbox-deploy
@@ -167,30 +184,31 @@ rm -f "$t"
 
 bad=0
 check() { if eval "$2" >/dev/null 2>&1; then echo "  ok    $1"; else echo "  FAIL  $1"; bad=$((bad+1)); fi; }
-check "users $GATED and $OPEN exist, no login, password locked" \
-  'for u in "$GATED" "$OPEN"; do [ "$(passwd -S "$u" | cut -d" " -f2)" = L ] && [ "$(getent passwd "$u" | cut -d: -f7)" = /usr/sbin/nologin ] || exit 1; done'
-check "each keeps its files from the other and from $LOGIN" \
-  '[ "$(stat -c %U:%a /var/lib/devbox-deploy/gated)" = "$GATED:700" ] && [ "$(stat -c %U:%a /var/lib/devbox-deploy/open)" = "$OPEN:700" ]'
+each() { local u p e k; while read -r u p e k; do [ -n "$u" ] || continue; ( eval "$1" ) || return 1; done <<< "$USERS"; }
+check "each project and env has its own run user: no login, password locked" \
+  'each '"'"'[ "$(passwd -S "$u" | cut -d" " -f2)" = L ] && [ "$(getent passwd "$u" | cut -d: -f7)" = /usr/sbin/nologin ]'"'"
+check "their homes are root's; each writes only in its own work folder" \
+  'each '"'"'d=/var/lib/devbox-deploy/u/$u; [ "$(stat -c %U:%a "$d")" = root:711 ] && [ "$(stat -c %U:%a "$d/run")" = root:711 ] && [ "$(stat -c %U:%a "$d/work")" = "$u:700" ] && [ "$(stat -c %U:%a "$d/.ssh")" = root:755 ]'"'"
 check "script, list and settings root-owned, not writable by others" \
   'for f in /usr/local/sbin/devbox-deploy /etc/devbox/deploy/list /etc/devbox/deploy/conf.json /etc/devbox/deploy; do [ "$(stat -c %U:%G "$f")" = root:root ] && [ "$(( 0$(stat -c %a "$f") & 022 ))" = 0 ] || exit 1; done'
-if [ -f /etc/systemd/system/devbox-deploy-docker-gated.service ]; then
-  check "the deploy users' Docker units are root-owned and not started at boot" \
-    '( for k in gated open; do f=/etc/systemd/system/devbox-deploy-docker-$k.service; [ "$(stat -c %U:%a "$f")" = root:644 ] && [ "$(systemctl is-enabled "devbox-deploy-docker-$k.service" 2>/dev/null)" = static ] || exit 1; done )'
+if [ "$DOCKER" = 1 ]; then
+  check "the deploy users' Docker unit is root-owned and not started at boot" \
+    '[ "$(stat -c %U:%a /etc/systemd/system/devbox-deploy-docker@.service)" = root:644 ]'
   check "their container id ranges do not overlap anyone's" \
     '[ -z "$(sort -t: -k2,2n /etc/subuid | awk -F: "\$2 < e { print } { e = \$2 + \$3 }")" ]'
 fi
 check "ssh is pointed at each run's own home" \
-  'for k in gated open; do [ "$(stat -c %U:%a /var/lib/devbox-deploy/$k/.ssh/config)" = root:644 ] || exit 1; done'
+  'each '"'"'[ "$(stat -c %U:%a /var/lib/devbox-deploy/u/$u/.ssh/config)" = root:644 ]'"'"
 check "logins readable by root alone"       '[ "$(stat -c %U:%a /etc/devbox/deploy/cred)" = root:700 ] && [ "$(stat -c %U:%a /etc/devbox/deploy/key)" = root:700 ]'
 check "sudo rule valid and root-owned"      'visudo -cf /etc/sudoers.d/95-devbox-deploy && [ "$(stat -c %U:%G:%a /etc/sudoers.d/95-devbox-deploy)" = root:root:440 ]'
 check "permission slips closed to $LOGIN"   '[ "$(stat -c %U:%a /run/devbox-deploy/allow)" = "$OP:700" ]'
-check "$LOGIN is neither deploy user's group" '! id -nG "$LOGIN" | tr " " "\n" | grep -qxE "$GATED|$OPEN"'
+check "$LOGIN is in no deploy user's group" '! id -nG "$LOGIN" | tr " " "\n" | grep -q "^opd-"'
 [ "$bad" -eq 0 ] || { echo "deploy: $bad check(s) FAILED" >&2; exit 1; }
 EOF2
 }
 
 # ---- operator side -----------------------------------------------------------------
-deploy_name_ok() { case "$1" in ''|-*|*[!A-Za-z0-9._-]*) return 1 ;; esac; }
+deploy_name_ok() { case "$1" in ''|[!A-Za-z0-9]*|*[!A-Za-z0-9._-]*) return 1 ;; esac; }
 
 # devbox deploy allow <project> <env> [time] — time is 90s, 15m or 2h; default 2h, most 8h.
 deploy_allow() {
