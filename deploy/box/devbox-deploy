@@ -31,6 +31,7 @@ import fcntl, json, os, pwd, re, secrets as _secrets, shutil, signal, subprocess
 CONF = "/etc/devbox/deploy/conf.json"
 LIST = "/etc/devbox/deploy/list"
 CRED = "/etc/devbox/deploy/cred"
+KEY = "/etc/devbox/deploy/key"      # sign-in keys made on this box (devbox deploy azure-key)
 STATE = "/var/lib/devbox-deploy"
 RUN = "/run/devbox-deploy"
 ALLOW_DIR = RUN + "/allow"
@@ -48,6 +49,7 @@ VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/@+:-]{0,127}\Z")
 BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}\Z")
 URL = re.compile(r"(https://[A-Za-z0-9.-]+/[A-Za-z0-9._/-]+|git@[A-Za-z0-9.-]+:[A-Za-z0-9._/-]+|file:///[A-Za-z0-9._/-]+)\Z")
 WORD = re.compile(r"[A-Za-z0-9_.,:/=@%+{}-]+\Z")
+GUID = re.compile(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\Z")
 RELPATH = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._/-]{0,255}\Z")
 PLACE = re.compile(r"\{([a-z][a-z0-9_]*)\}")
 LEVELS = ("read", "plan", "apply")
@@ -341,6 +343,32 @@ def copy_home(dirs, home, pw):
                 os.chown(t, pw.pw_uid, pw.pw_gid)
 
 
+def azure_for(project, env, level):
+    """The Azure sign-in of a run of this level: (key file, ids), or None. The key was
+    made on this box and never left it; the highest level present wins."""
+    found = None
+    for x in (["read"] if level == "read" else ["read", "full"]):
+        d = os.path.join(KEY, project, env, x)
+        pem, ids = os.path.join(d, "azure.pem"), os.path.join(d, "azure.json")
+        if not os.path.isfile(pem):
+            continue
+        try:
+            with open(ids) as f:
+                j = json.load(f)
+            if not GUID.match(j["app"]) or not GUID.match(j["tenant"]) or not (j.get("subscription", "") == "" or GUID.match(j["subscription"])):
+                raise ValueError
+        except Exception:
+            raise RuntimeError("the Azure sign-in key for %s %s (%s) has no app and tenant id yet -- "
+                               "set them: devbox deploy azure-key %s %s %s app=... tenant=..." % (project, env, x, project, env, x))
+        found = (pem, j, x)
+    return found
+
+
+AZ_LOGIN = ('set -eu; az login --service-principal --username "$1" --tenant "$2" '
+            '--certificate "$HOME/.devbox-azure.pem" --allow-no-subscriptions --output none; '
+            '[ -z "$3" ] || az account set --subscription "$3" --output none')
+
+
 def docker_up(kind):
     """Start this kind's own Docker daemon (no root; the run user's) if the box has one,
     and wait for it. -> its socket path, or None."""
@@ -548,7 +576,28 @@ def cmd_run(actor, args):
                         raise RuntimeError("could not write settings file %s" % path)
                     out.say("settings file: %s" % path)
 
-        # 3. the action
+        # 3. the Azure sign-in, if this project, env and level has a key: into the run's
+        #    own home, which is removed when the run ends
+        az = azure_for(project, envn, level)
+        if az:
+            pem, ids, lvl = az
+            end = subprocess.call(["/usr/bin/openssl", "x509", "-noout", "-checkend", "0", "-in", pem], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if end != 0:
+                raise RuntimeError("the Azure sign-in key for %s %s has run out -- renew it: devbox deploy azure-key %s %s %s renew" % (project, envn, project, envn, lvl))
+            if subprocess.call(["/usr/bin/openssl", "x509", "-noout", "-checkend", str(30 * 86400), "-in", pem], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) != 0:
+                out.say("WARNING: the Azure sign-in key for %s %s runs out within 30 days -- renew it: devbox deploy azure-key %s %s %s renew" % (project, envn, project, envn, lvl))
+            t = os.path.join(home, ".devbox-azure.pem")
+            shutil.copyfile(pem, t)
+            os.chmod(t, 0o600)
+            os.chown(t, pw.pw_uid, pw.pw_gid)
+            st, got = run_unit(unit + "-az", user, home, envfile,
+                               ["/bin/bash", "-c", AZ_LOGIN, "az", ids["app"], ids["tenant"], ids.get("subscription", "")], None)
+            if st != 0:
+                out.write(got)
+                raise RuntimeError("could not sign in to Azure (see above)")
+            out.say("signed in to Azure as the %s %s %s login" % (project, envn, lvl))
+
+        # 4. the action
         argv = [PLACE.sub(lambda m: given[m.group(1)], x) for x in words]
         if "/" in argv[0]:
             argv[0] = os.path.join(src, argv[0])

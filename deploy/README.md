@@ -718,7 +718,17 @@ resource limits (`--memory`) are not applied.
 
 Rehearsed on a throwaway box with a made-up project and fake logins: open and
 slip-covered runs, refusals, a build in a container, and a run that finished after its
-caller's connection was cut. Not built yet: the Azure sign-in step for a run.
+caller's connection was cut.
+
+**Azure sign-in for a run.** `devbox deploy azure-key <project> <env> <read|full>` makes a
+certificate on the box, as root; its private half stays in `/etc/devbox/deploy/key/`
+(root alone) and is never printed or copied to the operator machine. The command prints the
+public half, which is what the Azure app is given, and when it runs out (180 days; a run
+warns in the last 30). `… app=<id> tenant=<id> [subscription=<id>]` records which app it
+signs in as; `… renew` makes a new key. A run of that project, env and level then signs in
+with `az login --service-principal … --certificate` into its own home, which is removed when
+the run ends; the run can read the key while it runs. Rehearsed against a stand-in `az`
+and, for the refusal, the real one; not yet against a real Azure app.
 
 ## The protected secrets folder (macOS)
 

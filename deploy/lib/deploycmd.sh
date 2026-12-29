@@ -124,7 +124,7 @@ else
 fi
 
 install -d -o root -g root -m 0755 /etc/devbox/deploy /var/log/devbox-deploy
-install -d -o root -g root -m 0700 /etc/devbox/deploy/cred
+install -d -o root -g root -m 0700 /etc/devbox/deploy/cred /etc/devbox/deploy/key
 if put /etc/tmpfiles.d/devbox-deploy.conf 0644 <<TMPF
 # Managed by devbox configure. Do not edit.
 d /run/devbox-deploy 0755 root root -
@@ -169,7 +169,7 @@ if [ -f /etc/systemd/system/devbox-deploy-docker-gated.service ]; then
   check "their container id ranges do not overlap anyone's" \
     '[ -z "$(sort -t: -k2,2n /etc/subuid | awk -F: "\$2 < e { print } { e = \$2 + \$3 }")" ]'
 fi
-check "logins readable by root alone"       '[ "$(stat -c %U:%a /etc/devbox/deploy/cred)" = root:700 ]'
+check "logins readable by root alone"       '[ "$(stat -c %U:%a /etc/devbox/deploy/cred)" = root:700 ] && [ "$(stat -c %U:%a /etc/devbox/deploy/key)" = root:700 ]'
 check "sudo rule valid and root-owned"      'visudo -cf /etc/sudoers.d/95-devbox-deploy && [ "$(stat -c %U:%G:%a /etc/sudoers.d/95-devbox-deploy)" = root:root:440 ]'
 check "permission slips closed to $LOGIN"   '[ "$(stat -c %U:%a /run/devbox-deploy/allow)" = "$OP:700" ]'
 check "$LOGIN is neither deploy user's group" '! id -nG "$LOGIN" | tr " " "\n" | grep -qxE "$GATED|$OPEN"'
@@ -235,14 +235,71 @@ EOF2
   } | box_root "$host" || die "could not deliver the login (see above)"
 }
 
+# devbox deploy azure-key <project> <env> <read|full> [renew] [app=<id> tenant=<id> [subscription=<id>]]
+# An Azure sign-in for that project, env and level, by certificate. The private key is made
+# on the box, as root, and never leaves it; what is printed is the public half, which is
+# what Azure is given (not a secret). `renew` makes a new key: Azure must then be given the
+# new public half before the next run. The ids say which Azure app the key signs in as.
+deploy_azure_key() {
+  local project=${1:-} env=${2:-} level=${3:-} renew=0 app= tenant= sub= a host
+  local use="usage: $(basename "$0") deploy azure-key <project> <env> <read|full> [renew] [app=<id> tenant=<id> [subscription=<id>]]"
+  deploy_name_ok "$project" && deploy_name_ok "$env" || die "$use"
+  case "$level" in read|full) ;; *) die "$use" ;; esac
+  shift 3
+  for a in "$@"; do
+    case "$a" in
+      renew) renew=1 ;;
+      app=*|tenant=*|subscription=*)
+        printf '%s' "${a#*=}" | grep -qiE '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' || die "azure-key: '${a%%=*}' must be an id like 1a2b3c4d-0000-0000-0000-1a2b3c4d5e6f"
+        case "$a" in app=*) app=${a#*=} ;; tenant=*) tenant=${a#*=} ;; *) sub=${a#*=} ;; esac ;;
+      *) die "$use" ;;
+    esac
+  done
+  if [ -n "$app$tenant$sub" ]; then [ -n "$app" ] && [ -n "$tenant" ] || die "azure-key: give app= and tenant= together"; fi
+  host=$(vaulthelper_host) || exit 1
+  {
+    printf "set -eu
+umask 077
+P='%s'; E='%s'; L='%s'; RENEW='%s'; APP='%s'; TENANT='%s'; SUB='%s'
+" "$project" "$env" "$level" "$renew" "$app" "$tenant" "$sub"
+    cat <<'EOF2'
+[ -d /etc/devbox/deploy/cred ] || { echo 'devbox-deploy is not installed on this box -- run: devbox configure --admin' >&2; exit 1; }
+command -v openssl >/dev/null || { echo "deploy: openssl is not installed on this box" >&2; exit 1; }
+d=/etc/devbox/deploy/key/$P/$E/$L
+install -d -o root -g root -m 0700 /etc/devbox/deploy/key "/etc/devbox/deploy/key/$P" "/etc/devbox/deploy/key/$P/$E" "$d"
+if [ ! -f "$d/azure.pem" ] || [ "$RENEW" = 1 ]; then
+  t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+  openssl req -x509 -newkey rsa:2048 -nodes -days 180 -subj "/CN=devbox-deploy-$P-$E-$L" -keyout "$t/k" -out "$t/c" 2>/dev/null     || { echo "deploy: could not make a key" >&2; exit 1; }
+  cat "$t/k" "$t/c" > "$t/pem"
+  install -o root -g root -m 0600 "$t/pem" "$d/azure.pem"
+  install -o root -g root -m 0600 "$t/c" "$d/azure.crt"
+  echo "deploy: made a new Azure sign-in key for $P $E ($L); the private half stays on this box, readable by root alone"
+  [ "$RENEW" != 1 ] || echo "deploy: the old key is gone -- give Azure the new public half below before the next run"
+fi
+if [ -n "$APP" ]; then
+  printf '{"app":"%s","tenant":"%s","subscription":"%s"}
+' "$APP" "$TENANT" "$SUB" > "$d/azure.json"
+  chmod 0600 "$d/azure.json"
+  echo "deploy: recorded the app, tenant and subscription ids"
+fi
+echo "Azure sign-in key for $P $E ($L):"
+echo "  runs out:  $(openssl x509 -noout -enddate -in "$d/azure.crt" | cut -d= -f2)"
+if [ -f "$d/azure.json" ]; then echo "  ids:       $(tr -d '{}"' < "$d/azure.json")"; else echo "  ids:       not set yet (app=... tenant=...)"; fi
+echo "  public half (give this to Azure; it is not a secret):"
+cat "$d/azure.crt"
+EOF2
+  } | box_root "$host" || die "azure-key failed (see above)"
+}
+
 # devbox deploy allow | revoke | allowed | list | log | output | credential | <project> <env> <action> [name=value...]
 cmd_deploy() {
   load_conf
   local sub=${1:-} host a
   case "$sub" in
-    ''|-*|help) die "usage: $(basename "$0") deploy <project> <env> <action> [name=value ...] | allow <project> <env> [time] | revoke [project [env]] | allowed | list | log [lines] | output [run] | credential <project> <env> <read|full>" ;;
+    ''|-*|help) die "usage: $(basename "$0") deploy <project> <env> <action> [name=value ...] | allow <project> <env> [time] | revoke [project [env]] | allowed | list | log [lines] | output [run] | credential <project> <env> <read|full> | azure-key <project> <env> <read|full> [renew] [app=<id> tenant=<id> [subscription=<id>]]" ;;
     allow)      shift; deploy_allow "$@"; return ;;
     credential) shift; secrets_need_open; deploy_credential "$@"; return ;;
+    azure-key)  shift; deploy_azure_key "$@"; return ;;
     log)        shift; vault_log "$@"; return ;;
   esac
   for a in "$@"; do case "$a" in -*|*[!A-Za-z0-9._/@+:=-]*) die "deploy: bad argument '$a'" ;; esac; done
