@@ -58,7 +58,7 @@ deploycmd_box_script() {
   [ -f "$py" ] || die "missing $py"
   ! grep -qx 'DEVBOX_DEPLOY_PY' "$py" || die "$py contains the line that ends its own copy"
   users=$(python3 -I "$py" users "$(deploy_list_file)") || die "invalid deploy list (see above)"
-  printf "LOGIN='%s'\nOP='%s'\n" "$DEVBOX_USER" "$VAULTOP_USER"
+  printf "LOGIN='%s'\nOP='%s'\nMOUNT='%s'\n" "$DEVBOX_USER" "$VAULTOP_USER" "$VAULT_MOUNT"
   printf "USERS=\$(cat <<'DEVBOX_DEPLOY_USERS'\n%s\nDEVBOX_DEPLOY_USERS\n)\n" "$users"
   printf "LIST=\$(cat <<'DEVBOX_DEPLOY_LIST'\n%s\nDEVBOX_DEPLOY_LIST\n)\n" "$list"
   printf "PY=\$(mktemp)\ncat > \"\$PY\" <<'DEVBOX_DEPLOY_PY'\n"
@@ -197,7 +197,7 @@ if put /usr/local/sbin/devbox-deploy 0755 < "$PY"; then echo "deploy: installed 
   rm -f /usr/local/bin/devbox-deploy; ln -s /usr/local/sbin/devbox-deploy /usr/local/bin/devbox-deploy
   echo "deploy: installed the devbox-deploy command"
 }
-if printf '{"login":"%s","op":"%s"}\n' "$LOGIN" "$OP" | put /etc/devbox/deploy/conf.json 0644; then
+if printf '{"login":"%s","op":"%s","mount":"%s"}\n' "$LOGIN" "$OP" "$MOUNT" | put /etc/devbox/deploy/conf.json 0644; then
   echo "deploy: installed its settings"
 fi
 if printf '%s\n' "$LIST" | put /etc/devbox/deploy/list 0644; then
@@ -324,6 +324,8 @@ deploy_allow() {
     [ -n "$action" ] || echo "  this covers every listed action that takes a commit, for that commit; a deploy that"
     [ -n "$action" ] || echo "  fails may be tried once more, and one that succeeds ends this permission"
     echo "  it also covers the listed plan actions that take no commit, any number of times"
+    echo "  (but not an action that is given files of secrets: only a permission that names one"
+    echo "  of those covers them, its plan too -- and such a run's code is handed those files)"
     echo "  a run that fails in its first minute does not count, three times at most"
     echo "  an earlier permission of this kind for '$project' '$env' is replaced"
     echo "  within $t (until about $until), or until the box restarts or you revoke it"
@@ -434,7 +436,7 @@ EOF2
 # <subscription>" as its last line. Nothing here is secret.
 DEPLOY_PUSH_ROLE="Devbox Secrets Push"
 deploy_azure_apply() { # project env level certfile [prune]
-  local project=$1 env=$2 level=$3 cert=$4 prune=${5:-0} rights sub tenant name was= app oid role scope have extra answer err n=0
+  local project=$1 env=$2 level=$3 cert=$4 prune=${5:-0} rights sub tenant name was= app oid role scope have extra answer err n=0 want is
   rights=$(python3 -I "$SCRIPT_DIR/box/devbox-deploy" azure "$(deploy_list_file)" | awk -F'\t' -v p="$project" -v e="$env" -v l="$level" '$1 == p && $2 == e && $3 == l { print $4 "\t" $5 }') || return 1
   [ -n "$rights" ] || { log "the deploy list has no 'azure' lines for $project $env $level — Azure is left as it is (give it the public half above yourself, then: app=… tenant=…)"; return 3; }
   command -v az >/dev/null 2>&1 || { warn "az is not installed on this machine — Azure is left as it is"; return 3; }
@@ -464,7 +466,7 @@ deploy_azure_apply() { # project env level certfile [prune]
     else echo "  make app '$name', whose one credential is the public half above"; fi
     printf '%s\n' "$rights" | while IFS=$'\t' read -r role scope; do echo "  give it: $role  on  ${scope##*/providers/}"; done
     ! printf '%s\n' "$rights" | grep -q "^$DEPLOY_PUSH_ROLE	" \
-      || echo "  ('$DEPLOY_PUSH_ROLE' reads and sets a vault's secrets and cannot delete one; it is made in the subscription if it is not there yet)"
+      || echo "  ('$DEPLOY_PUSH_ROLE' reads a vault's secrets and sets them, a new value over an old one included; it cannot delete one. It is made in the subscription if it is not there yet)"
     printf "Go on? Type yes: "
   } >&2
   [ -t 0 ] || die "azure-key: changing Azure is confirmed at a terminal"
@@ -486,10 +488,16 @@ deploy_azure_apply() { # project env level certfile [prune]
   # The one role that is not Azure's own: read and set a vault's secrets, and nothing
   # that takes one away. Made in the subscription the first time a list names it.
   if printf '%s\n' "$rights" | grep -q "^$DEPLOY_PUSH_ROLE	"; then
-    if [ -z "$(az role definition list --custom-role-only true --name "$DEPLOY_PUSH_ROLE" --subscription "$sub" --query '[0].name' -o tsv 2>/dev/null | tr -d '\r')" ]; then
+    want='["Microsoft.KeyVault/vaults/read"] ["Microsoft.KeyVault/vaults/secrets/getSecret/action","Microsoft.KeyVault/vaults/secrets/readMetadata/action","Microsoft.KeyVault/vaults/secrets/setSecret/action"]'
+    is=$(az role definition list --custom-role-only true --name "$DEPLOY_PUSH_ROLE" --subscription "$sub" -o json 2>/dev/null \
+         | jq -r 'if length == 0 then "" else .[0].permissions | [(map(.actions // []) | add | sort | tojson), (map(.dataActions // []) | add | sort | tojson), (map((.notActions // []) + (.notDataActions // [])) | add | length | tostring)] | join(" ") end' 2>/dev/null) || is=
+    if [ -z "$is" ]; then
       az role definition create --subscription "$sub" -o none --role-definition "$(printf '{"Name":"%s","Description":"Read and set Key Vault secrets. No delete, no purge, no recover.","Actions":["Microsoft.KeyVault/vaults/read"],"NotActions":[],"DataActions":["Microsoft.KeyVault/vaults/secrets/getSecret/action","Microsoft.KeyVault/vaults/secrets/setSecret/action","Microsoft.KeyVault/vaults/secrets/readMetadata/action"],"NotDataActions":[],"AssignableScopes":["/subscriptions/%s"]}' "$DEPLOY_PUSH_ROLE" "$sub")" \
-        || die "azure-key: could not make the role '$DEPLOY_PUSH_ROLE' (does your sign-in have the right to make roles in subscription $sub?)"
+        || die "azure-key: could not make the role '$DEPLOY_PUSH_ROLE' in subscription $sub. Either your sign-in may not make roles there, or the directory has a role of that name for another subscription (a custom role's name is one for the whole directory): add /subscriptions/$sub to that role's assignable scopes, then run this again"
       log "made the role '$DEPLOY_PUSH_ROLE' in subscription $sub (read and set secrets; no delete)"
+    elif [ "$is" != "$want 0" ]; then
+      # A role of that name which someone else made, or changed: not given on its name alone.
+      die "azure-key: subscription $sub has a role named '$DEPLOY_PUSH_ROLE' that is not this tool's (it allows something else than: read the vault, get, set and read the metadata of secrets). Nothing is given — look at that role in Azure first"
     fi
   fi
   while IFS=$'\t' read -r role scope; do
@@ -704,6 +712,7 @@ deploy_az_begin() { # project env
   # A sign-in of setup's own, in a folder of its own: az's usual folder (a sign-in there
   # that only looked absent, say) is never touched, and removing the folder ends this one.
   _DEPLOY_AZ_DIR=$(mktemp -d) || die "setup: could not make a folder for the Azure sign-in"
+  _DEPLOY_AZ_WAS=${AZURE_CONFIG_DIR-}
   export AZURE_CONFIG_DIR="$_DEPLOY_AZ_DIR"
   _DEPLOY_AZ_HERE=1   # before the sign-in: one that is stopped half-way is ended too
   trap 'deploy_az_end; exit 130' INT TERM HUP
@@ -722,7 +731,7 @@ deploy_az_end() {
   trap - INT TERM HUP
   az logout >/dev/null 2>&1 || true
   case "${_DEPLOY_AZ_DIR:-}" in ?*) rm -rf "$_DEPLOY_AZ_DIR" ;; esac
-  unset AZURE_CONFIG_DIR
+  if [ -n "${_DEPLOY_AZ_WAS:-}" ]; then export AZURE_CONFIG_DIR="$_DEPLOY_AZ_WAS"; else unset AZURE_CONFIG_DIR; fi
   log "signed out of Azure (the sign-in setup made for itself is removed)"
 }
 

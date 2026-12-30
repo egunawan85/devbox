@@ -912,6 +912,7 @@ projects_under() {
 # see proj_for_file) into the vault (used by `up`).
 vault_load_all() {
   [ -d "$SECRETS_DIR" ] || { log "no secrets dir ($SECRETS_DIR) — skipping secret load"; return 0; }
+  vault_seal_gate
   local any=0 f
   while IFS= read -r f; do
     any=1
@@ -1007,8 +1008,25 @@ vault_unseal() {
 # Push a project's local secret file into the box's vault at <mount>/<project>.
 # *.env is parsed to a kv map; any other file travels verbatim as base64 under the
 # reserved __file__ key (file mode) — the materializers branch on that key.
+# A sealed locked vault is unsealed first, for someone at a terminal: it is not opened on
+# a script's say-so. Asked once in a command, before any loop gives its loads no input.
+vault_seal_gate() {
+  [ -z "${_VAULT_GATE_DONE:-}" ] || return 0
+  _VAULT_GATE_DONE=1
+  [ "$OS" != windows ] || return 0
+  local host; host=$(vault_host) || return 0
+  vault_box_locked "$host" || return 0
+  ! vault_unsealed_locked "$host" || return 0
+  [ -t 0 ] && [ -t 2 ] || die "vault is sealed — run: $(basename "$0") vault unseal"
+  log "the vault is sealed: unsealing it first (the touch that follows opens it)"
+  vault_unseal_locked "$host"
+}
+
 vault_load() {
   local proj=${1:-}; [ -n "$proj" ] || die "usage: $(basename "$0") vault load <project>"
+  # <entry>.__raw__ is where a .env is kept as the file itself, beside its values.
+  case "$proj" in *.__raw__|*.__raw__.*) die "a project's name cannot end in .__raw__ (that name is the tool's own)";; esac
+  vault_seal_gate
   case "$proj"        in ''|-*|*[!a-zA-Z0-9._-]*) die "invalid project name: '$proj'";; esac
   case "$VAULT_MOUNT" in ''|-*|*[!a-zA-Z0-9._-]*) die "invalid VAULT_MOUNT: '$VAULT_MOUNT'";; esac
   local f
@@ -1041,7 +1059,8 @@ vault_load() {
       [ -s "$f" ] || die "refusing to load empty file $f"
       # base64: value must be a JSON string, and .pem/.p12/etc. may be binary.
       # tr -d '\n' — GNU base64 wraps at 76 cols, BSD doesn't; normalize.
-      json=$(jq -n --arg c "$(base64 < "$f" | tr -d '\n')" '{__file__: $c}') \
+      # (Through a pipe, not an argument: other programs can read a command line.)
+      json=$(base64 < "$f" | tr -d '\n' | jq -Rs '{__file__: .}') \
         || die "failed to encode $f"
       ;;
   esac
@@ -1049,12 +1068,7 @@ vault_load() {
   ssh_box "$host" 'exit 0'   # pin host key; 'exit 0' is a no-op in both bash and PowerShell
   if vault_box_locked "$host"; then
     # Locked vault: the values go in through the vault admin key, not the login user.
-    if ! vault_unsealed_locked "$host"; then
-      # Only for someone at a terminal: a sealed vault is not opened by a script's say-so.
-      [ -t 0 ] && [ -t 2 ] || die "vault is sealed — run: $(basename "$0") vault unseal"
-      log "the vault is sealed: unsealing it first (the touch that follows opens it)"
-      vault_unseal_locked "$host"
-    fi
+    vault_unsealed_locked "$host" || die "vault is sealed — run: $(basename "$0") vault unseal"
     log "loading $f -> vault $VAULT_MOUNT/$proj on $host (locked vault)"
     vault_admin_begin "$host"
     printf '%s' "$json" | vault_admin "$host" load "$VAULT_MOUNT" "$proj" >/dev/null || die "load of $proj failed (see above)"
@@ -1062,7 +1076,7 @@ vault_load() {
     # from. The file itself goes in beside it, to the byte, for what has to hand the
     # file on as the operator wrote it (a `vaultfile` line of the deploy list).
     case "$f" in *.env)
-      jq -n --arg c "$(base64 < "$f" | tr -d '\n')" '{__file__: $c}' \
+      base64 < "$f" | tr -d '\n' | jq -Rs '{__file__: .}' \
         | vault_admin "$host" load "$VAULT_MOUNT" "$proj.__raw__" >/dev/null || die "load of $proj (the file itself) failed (see above)" ;;
     esac
     return

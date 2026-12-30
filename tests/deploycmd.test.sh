@@ -103,15 +103,27 @@ P3, e3 = m.parse_list(vb + "vaultfile p dev plan,push deploy/secrets/dev/.env p.
 t("a vaultfile line gives a vault entry to the actions it names", not e3 and [r[:4] for r in P3["p"]["vaultfiles"]] == [("dev", "plan", "deploy/secrets/dev/.env", "p.deploy.secrets.dev"), ("dev", "push", "deploy/secrets/dev/.env", "p.deploy.secrets.dev")])
 t("never to a read action, nor to one that is not listed", all(m.parse_list(vb + "vaultfile p dev %s a/b p.x\n" % x)[1] for x in ("s", "nosuch")))
 t("its path stays inside the copy", all(m.parse_list(vb + "vaultfile p dev plan %s p.x\n" % x)[1] for x in ("../x", "/etc/x", ".git/config")))
-store = {"p.a": {"__file__": "aGVsbG8K"}, "p.b": {"K": "v"}, "p.b.__raw__": {"__file__": "Sz12ICMgYQo="}, "p.c": {"K": "v"}, "p.d": {"__file__": "@@"}}
-m.vault_entry = lambda mount, entry: store.get(entry)
+T1, T2 = "2026-12-30T10:00:00.5Z", "2026-12-30T10:00:01.123456789Z"
+store = {"p.a": ({"__file__": "aGVsbG8K"}, T1), "p.b": ({"K": "v-secret-1"}, T1), "p.b.__raw__": ({"__file__": "Sz12ICMgYQo="}, T2),
+         "p.c": ({"K": "v"}, T1), "p.d": ({"__file__": "@@"}, T1), "p.e": ({"K": "new"}, T2), "p.e.__raw__": ({"__file__": "Sz12ICMgYQo="}, T1),
+         "p.f": ({"__file__": "bmV3Cg=="}, T2), "p.f.__raw__": ({"__file__": "b2xkCg=="}, T1)}
+m.vault_entry = lambda mount, entry: store.get(entry, (None, None))
 def raises(entry):
     try: m.vault_file("secret", entry)
     except RuntimeError as e: return str(e)
-t("a stored file comes back to the byte", m.vault_file("secret", "p.a") == b"hello\n")
-t("a .env comes back as the file the operator wrote, not as its values", m.vault_file("secret", "p.b") == b"K=v # a\n")
+t("a stored file comes back to the byte", m.vault_file("secret", "p.a")[0] == b"hello\n")
+t("a .env comes back as the file the operator wrote, not as its values", m.vault_file("secret", "p.b") == (b"K=v # a\n", ["v-secret-1"]))
 t("one stored only as values is refused, with what to do", "devbox vault refresh" in raises("p.c") and "separate values" in raises("p.c"))
 t("so is one the vault does not have, and a damaged one", "has no entry" in raises("p.zz") and "damaged" in raises("p.d"))
+t("a file kept beside values that are newer than it is refused", "older than its values" in raises("p.e"))
+t("an entry that is a file itself is not passed over for an old one beside it", m.vault_file("secret", "p.f")[0] == b"new\n")
+t("times are compared as times, not as text", m._when("2026-12-30T10:00:00.5Z") > m._when("2026-12-30T10:00:00.123456789Z"))
+tb = "project p git@github.com:e/p.git\nenv p prd touch\naction p s read x\n"
+RK = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg/providers/Microsoft.KeyVault/vaults/kv"
+t("the role that sets secrets does not go on base in a touch env", m.parse_list(tb + "azure p prd base Devbox_Secrets_Push " + RK + "\n")[1] and not m.parse_list(tb + "azure p prd change Devbox_Secrets_Push " + RK + "\n")[1])
+t("a path has no empty or dot parts", all(m.parse_list(vb + "vaultfile p dev plan %s p.x\n" % x)[1] for x in ("./a", "a//b", "a/./b")))
+mk = m.Masker([b"hunter2-secret"]); got = mk.feed(b"x hunter2-") + mk.feed(b"secret y") + mk.flush()
+t("a value split over two reads of the output is still hidden", got == b"x *** y")
 # a slip is taken for an apply, and put back only when that is safe
 import json, time
 m.RUN = os.path.join(d, "run"); m.ALLOW_DIR = os.path.join(d, "allow"); os.makedirs(os.path.join(m.RUN, "lock")); os.makedirs(m.ALLOW_DIR)
@@ -150,6 +162,12 @@ t("for that commit and no other", f("deploy", "apply", True, C1) == [C1] and f("
 t("an apply that takes no commit needs a slip that names it", f("rollback", "apply", False) == ["rollback"] and f("clear-lock", "apply", False) == [])
 t("a plan that takes no commit goes by either", sorted(f("verify", "plan", False)) == sorted([C1, "rollback"]))
 t("another env's slip covers nothing", m.slips_for("p", "dev", "deploy", "apply", True) == [])
+VF = frozenset(["secrets-plan", "secrets-push"])
+slip(starts=0, name="sp", action="secrets-push")
+g = lambda *a: [x.get("commit") or x.get("action") for x in m.slips_for("p", "prd", *a, vf=VF)]
+t("an action given files of secrets goes only by a slip that names one of them", g("secrets-push", "apply", False) == ["secrets-push"] and g("secrets-plan", "plan", False) == ["secrets-push"])
+os.unlink(os.path.join(m.ALLOW_DIR, "sp"))
+t("never by a slip for a commit or for another action", g("secrets-plan", "plan", False) == [] and g("secrets-push", "apply", False) == [])
 json.dump({"project": "p", "env": "prd", "expires": time.time() + 600, "boot": "b", "made": 0, "starts": 0, "uses": 0, "tip": C1}, open(os.path.join(m.ALLOW_DIR, "old"), "w"))
 json.dump({"project": "p", "env": "prd", "expires": time.time() + 600, "boot": "b", "made": 0, "starts": 0, "uses": 0, "commit": C1}, open(os.path.join(m.ALLOW_DIR, "old2"), "w"))
 m.slips()

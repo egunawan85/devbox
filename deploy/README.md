@@ -691,18 +691,22 @@ It also names one of two things:
 
 - **A commit**, the newest unless you name an earlier one. The slip covers the actions
   that take a commit (plan, deploy), for that commit only, with any other values. An
-  apply that succeeds uses the slip up; one that failed part-way can be tried once more
+  apply whose command ended well uses the slip up, whatever was asked of the run after; one that failed part-way can be tried once more
   without a second touch.
 - **An action** that takes no commit and changes things (a rollback, clearing a lock):
   one run of it, with any values.
 
 Either kind also covers a plan action that takes no commit (a verify, a rollback plan),
 any number of times: a plan is meant to change nothing, which is the project's to keep.
+The exception is an action that is given files of secrets (below): only a slip that
+names one of those covers it.
 
 A new slip takes the place of an older one of its kind for that project and env. `revoke`
 and `allowed` go the way `allow` does, by the vault admin key (a touch), not through the
 login user. A run that is going on when you revoke may already be past its last look at
-the slip: `devbox deploy stop` ends it.
+the slip: `devbox deploy stop` ends it. (`stop` is asked through the login user; on a box
+you no longer trust to answer, go in as the admin: `devbox admin ssh`, then
+`sudo devbox-deploy stop`.)
 
 The slip is taken out when an apply begins and put back when it ends, counted. An apply
 whose command itself fails within its first minute is a failed start (three at most) and
@@ -814,30 +818,45 @@ where the pipe gets them: from the box's vault, for those actions alone.
 ```
 action    example-web secrets-plan plan  env ENV={env} deploy/scripts/secrets/kv-push.sh
 action    example-web secrets-push apply env ENV={env} deploy/scripts/secrets/kv-push.sh --confirm
-vaultfile example-web dev secrets-plan,secrets-push deploy/secrets/dev/.env example-web.deploy.secrets.dev
-azure     example-web dev base Devbox_Secrets_Push /subscriptions/<id>/resourceGroups/<group>/providers/Microsoft.KeyVault/vaults/<vault>
+vaultfile example-web prd secrets-plan,secrets-push deploy/secrets/prd/.env example-web.deploy.secrets.prd
+azure     example-web prd change Devbox_Secrets_Push /subscriptions/<id>/resourceGroups/<group>/providers/Microsoft.KeyVault/vaults/<vault>
 ```
 
 - A `vaultfile` line names a plan or apply action (never a read one), a path in the
   project, and an entry of the box's vault. When a run of that action begins, the pipe
-  reads the entry as root and the run's user writes the file into its copy; the
-  clean-up at the end removes it. No other action's run is given it. A sealed vault
-  stops the run with what to do.
-- The file is the one you keep, to the byte. `devbox vault refresh` stores a `.env` as
-  its values (for a session's linked file) and, beside them, the file itself; entries
-  loaded before this need one more `refresh`.
-- `Devbox_Secrets_Push` is a role of this tool's own: read a vault's details, read and
-  set its secrets, and nothing that takes one away. `deploy setup` makes it in the
-  subscription the first time a list names it.
+  reads the entry as root and the run's user writes the file into its copy (not
+  through a link the project holds). No other action's run is given it. When the run
+  ends its whole copy is removed. Each entry given is a line in the action log. A
+  sealed vault stops the run with what to do.
+- The file is the one you keep, to the byte. `devbox vault refresh` (on a locked vault)
+  stores a `.env` as its values, for a session's linked file, and beside them the file
+  itself; entries loaded before this need one more `refresh`. A file that is older than
+  the values it stands beside is refused, so an old one is never pushed in silence.
+- `Devbox_Secrets_Push` is a role of this tool's own: read a vault's details, read its
+  secrets and set them (a new value over an old one included), and nothing that deletes
+  one. `deploy setup` makes it in the subscription the first time a list names it, and
+  will not use a role of that name that allows anything else. **In a touch env it goes
+  on the `change` login**: `base` is given to every run, the ones that need no slip
+  included, and the list is refused if it says otherwise. (That `change` login then
+  needs every other right its plan and apply runs use, as it does anyway.)
 - After you change a secret: `devbox vault refresh <project>`, then the plan, then the
-  push. In a touch env the push needs a slip of its own
-  (`devbox deploy allow <project> <env> secrets-push`), which covers the plan too.
+  push. In a touch env these need a slip that names one of them
+  (`devbox deploy allow <project> <env> secrets-push` covers the plan too); a slip for
+  a deploy does not cover them.
 - The project's command may end with a status of its own for "something would change"
   (the kit's is 2); the pipe reports any status but 0 as FAILED, with the number.
 
-What it does not close: the login that runs these actions can set secrets in its vault
-whenever it runs, a deploy included; and a run that is killed outright leaves its files
-in its own user's folder (closed to everyone else) until that project and env's next run.
+What it does not close:
+
+- **The branch's code is handed the secrets.** In an open env that is whoever can put
+  code on the branch, with no touch; in a touch env, the code of the branch you saw.
+  The run's output hides the values it was given, exactly as they stand in the files; a
+  command that prints one changed (encoded, split) would show it. The output is kept in
+  root's files and read with `devbox-deploy output`.
+- The login that runs these actions can set secrets in its vault whenever it runs, a
+  deploy included.
+- A run that is killed outright leaves its files in its own user's folder (closed to
+  everyone else) until that project and env's next run.
 
 ### Adding a project
 
@@ -904,6 +923,9 @@ users have no use of the login user's home.
   the box's cloud account can take a copy of its disk. `azure-key ... renew` replaces one.
 - Settings files that hold names and no secrets could live in the project's repository;
   the `settings` lines and their delivery would then not be needed.
+- `devbox deploy stop`, `output` and `list` are asked through the login user, whose shell
+  could answer for them. A stop by the vault admin key would need a narrow way for that
+  user to stop a run's units.
 - Keys that a project's own server setup put on its repository (one for each server)
   may be left over from an earlier way of deploying. They are the project's to remove.
 
