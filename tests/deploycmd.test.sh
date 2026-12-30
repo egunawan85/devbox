@@ -66,7 +66,7 @@ t("places for values are found in order", m.places(P["p"]["actions"]["deploy"][1
 t("a commit id is an acceptable value", bool(m.VALUE.match("1a2b3c4d5e6f")))
 t("a flag is not", not m.VALUE.match("--skip-backup"))
 t("a value with a space or quote is not", not m.VALUE.match("a b") and not m.VALUE.match("a'b") and not m.VALUE.match("a;b"))
-t("a read run gets only the read login", [os.path.basename(d) for d in ["read"]] == ["read"] and m.cred_dirs("no-such", "prd", "read") == [])
+t("a read run gets only the base login", [os.path.basename(d) for d in ["base"]] == ["base"] and m.cred_dirs("no-such", "prd", "read") == [])
 us = {m.run_user(*x) for x in (("p", "prd", "gated"), ("p", "prd", "open"), ("p", "dev", "open"), ("q", "prd", "gated"))}
 t("each project, env and kind of run has its own user", len(us) == 4 and all(re.match(r"opd-[0-9a-f]{12}$", u) for u in us))
 t("a touch env with plan or apply actions gets a user for slip-covered runs", [r[1:] for r in m.list_users(P)] == [("p", "prd", "gated")])
@@ -74,12 +74,15 @@ t("the token is given to the repository's own host alone", 'credential "https://
 R = "/subscriptions/33333333-3333-3333-3333-333333333333/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/vm"
 base = "project p https://github.com/e/p.git\nenv p dev open\naction p s read x\n"
 P2, e2 = m.parse_list(base + "azure p dev read Virtual_Machine_Contributor " + R + "\n")
-t("an azure line gives a role on one resource", not e2 and P2["p"]["azure"] == [("dev", "read", "Virtual Machine Contributor", R)])
+t("an azure line gives a role on one resource", not e2 and P2["p"]["azure"] == [("dev", "base", "Virtual Machine Contributor", R)])
 t("a right on a whole subscription or resource group is refused", all(m.parse_list(base + "azure p dev read Owner " + x + "\n")[1] for x in (R.split("/resourceGroups")[0], R.split("/providers")[0])))
 t("so is one for an env that is not listed", bool(m.parse_list(base + "azure p prd read Reader " + R + "\n")[1]))
 gb = "project p git@github.com:e/p.git\nenv p dev open\naction p s read x\n"
 P3, e3 = m.parse_list(gb + "github p dev read write\nsettings p dev read deploy/config/.env.x secrets/p/x.env\n")
-t("github and settings lines are read", not e3 and P3["p"]["github"] == [("dev", "read", "write")] and P3["p"]["settings"] == [("dev", "read", "deploy/config/.env.x", "secrets/p/x.env")])
+t("github and settings lines are read", not e3 and P3["p"]["github"] == [("dev", "base", "write")] and P3["p"]["settings"] == [("dev", "base", "deploy/config/.env.x", "secrets/p/x.env")])
+P4, e4 = m.parse_list(gb + "github p dev base write\nsettings p dev change a/b secrets/p/y\nazure p dev full Reader " + R + "\n")
+t("the logins are named base and change, and their earlier names still read", not e4 and P4["p"]["github"] == [("dev", "base", "write")] and P4["p"]["settings"] == [("dev", "change", "a/b", "secrets/p/y")] and P4["p"]["azure"] == [("dev", "change", "Reader", R)])
+t("any other name for a login is refused", bool(m.parse_list(gb + "github p dev all write\n")[1]))
 t("a github key needs the repository written for ssh", bool(m.parse_list(base + "github p dev read write\n")[1]))
 t("a settings path may not climb out", bool(m.parse_list(gb + "settings p dev read ../x secrets/x\n")[1]) and bool(m.parse_list(gb + "settings p dev read .git/config secrets/x\n")[1]))
 import tempfile
@@ -148,14 +151,15 @@ check "a slip longer than 8 hours is refused" '[ $rc -ne 0 ] && has "$s" "betwee
 s=$(render deploy_allow 'example;web' prd); rc=$?
 check "an odd project name is refused" '[ $rc -ne 0 ]' "$s"
 s=$(render deploy_credential example-web prd admin); rc=$?
-check "an unknown login level is refused" '[ $rc -ne 0 ] && has "$s" "read|full"' "$s"
+check "an unknown login level is refused" '[ $rc -ne 0 ] && has "$s" "base|change"' "$s"
 s=$(render deploy_credential example-web prd full); rc=$?
 check "a missing login folder is reported" '[ $rc -ne 0 ] && has "$s" "no login folder"' "$s"
 mkdir -p "$DH/deploy-cred/example-web/prd/full/home"; ln -s /etc/passwd "$DH/deploy-cred/example-web/prd/full/home/x"
 s=$(render deploy_credential example-web prd full); rc=$?
 check "a login folder holding a link outside repo/ is refused" '[ $rc -ne 0 ] && has "$s" "holds a link outside repo/"' "$s"
-rm "$DH/deploy-cred/example-web/prd/full/home/x"; mkdir -p "$DH/deploy-cred/example-web/prd/full/repo"; ln -s /no/such/file "$DH/deploy-cred/example-web/prd/full/repo/x"
-s=$(render deploy_credential example-web prd full); rc=$?
+check "a login folder under its earlier name takes the new one" '[ -d "$DH/deploy-cred/example-web/prd/change/home" ] && [ ! -e "$DH/deploy-cred/example-web/prd/full" ]'
+rm "$DH/deploy-cred/example-web/prd/change/home/x"; mkdir -p "$DH/deploy-cred/example-web/prd/change/repo"; ln -s /no/such/file "$DH/deploy-cred/example-web/prd/change/repo/x"
+s=$(render deploy_credential example-web prd change); rc=$?
 check "a settings link that leads nowhere is refused" '[ $rc -ne 0 ] && has "$s" "does not lead to a file"' "$s"
 
 echo

@@ -646,9 +646,9 @@ Each env is `open` or `touch`, and each action has a level:
 
 | Level | Meant for | Logins it gets | In a touch env |
 |---|---|---|---|
-| `read` | status, logs | `read` | runs without asking |
-| `plan` | a plan that already needs real logins | `read` + `full` | needs a live slip; does not use it up |
-| `apply` | deploy, rollback | `read` + `full` | needs a live slip; a successful run uses it up |
+| `read` | status, logs | `base` | runs without asking |
+| `plan` | a plan that already needs real logins | `base` + `change` | needs a live slip; does not use it up |
+| `apply` | deploy, rollback | `base` + `change` | needs a live slip; a successful run uses it up |
 
 A slip is made on your machine, with the vault admin key (a touch):
 
@@ -695,7 +695,7 @@ run without a shell. `{env}`, `{project}`, `{commit}` and any other `{name}` are
 ### The logins
 
 Master on your machine, in the protected folder:
-`~/.config/devbox/<profile>/deploy-cred/<project>/<env>/<read|full>/`, holding any of
+`~/.config/devbox/<profile>/deploy-cred/<project>/<env>/<base|change>/`, holding any of
 
 | | |
 |---|---|
@@ -703,7 +703,7 @@ Master on your machine, in the protected folder:
 | `home/` | files for the run's home, e.g. `home/.ssh/id_ed25519`, `home/.ssh/known_hosts` |
 | `repo/` | settings files placed in the project copy, e.g. `repo/deploy/config/.env.provision.prd`. A link to the master file in the secrets folder is followed, so there is one master copy. |
 
-Deliver a folder with `devbox deploy credential <project> <env> <read|full>`. On the box
+Deliver a folder with `devbox deploy credential <project> <env> <base|change>`. On the box
 it is readable by root alone (`/etc/devbox/deploy/cred`) and does not depend on the vault
 being unsealed.
 
@@ -712,7 +712,7 @@ anywhere: the private half is made on the box, as root, stays in `/etc/devbox/de
 and is never printed; the command prints the public half, which is what the other side is
 given and is not a secret. `renew` makes a new pair.
 
-- `devbox deploy azure-key <project> <env> <read|full> [app=<id> tenant=<id> [subscription=<id>]]`
+- `devbox deploy azure-key <project> <env> <base|change> [app=<id> tenant=<id> [subscription=<id>]]`
   — a certificate for an Azure app (service principal). A certificate has to have an end
   date: ten years away, or sooner with `days=<n>` when the key is made. A run warns in the
   last 30 days. A run signs in with it into its own home
@@ -723,8 +723,8 @@ given and is not a secret. `renew` makes a new pair.
   public half, gives it the listed rights, and records its ids on the box. In the list:
 
   ```
-  azure example-web dev read Virtual_Machine_Contributor /subscriptions/<id>/resourceGroups/<group>/providers/Microsoft.Compute/virtualMachines/<vm>
-  azure example-web dev read Key_Vault_Secrets_User      /subscriptions/<id>/resourceGroups/<group>/providers/Microsoft.KeyVault/vaults/<vault>
+  azure example-web dev base Virtual_Machine_Contributor /subscriptions/<id>/resourceGroups/<group>/providers/Microsoft.Compute/virtualMachines/<vm>
+  azure example-web dev base Key_Vault_Secrets_User      /subscriptions/<id>/resourceGroups/<group>/providers/Microsoft.KeyVault/vaults/<vault>
   ```
 
   A role's name is written with `_` for its spaces; the resource is written whole, and a
@@ -734,13 +734,13 @@ given and is not a secret. `renew` makes a new pair.
   yourself (then `app=<id> tenant=<id>`). Sign out again when done (`az logout`): that
   sign-in is your own, and can do far more than the app. Rehearsed against a stand-in
   `az` only.
-- `devbox deploy ssh-key <project> <env> <read|full> [host=<server>[:port] …]` — an SSH key
+- `devbox deploy ssh-key <project> <env> <base|change> [host=<server>[:port] …]` — an SSH key
   for a server's `authorized_keys`. `host=` records that server's own key as it answers
   now; compare the printed fingerprint with the server's once. A run gets the key as
   `~/.ssh/id_ed25519` and the recorded servers as its `known_hosts`, so it reaches no
   server that was not recorded.
 
-- `devbox deploy github-key <project> <env> <read|full> [write]` — a key for the project's
+- `devbox deploy github-key <project> <env> <base|change> [write]` — a key for the project's
   repository alone (a GitHub deploy key), in place of a token: nothing to paste and no end
   date. With `gh` signed in on your machine the same command puts the public half on the
   repository, after asking; read-only unless `write` (a deploy that pushes its records
@@ -761,9 +761,9 @@ A run can read its key while it runs. Rehearsed against a server (SSH) and a sta
    env      example-web dev open
    action   example-web status read  deploy/status.sh {env}
    action   example-web deploy apply deploy/release.sh {env} {commit} --apply
-   github   example-web dev read write
-   azure    example-web dev read Key_Vault_Secrets_User /subscriptions/<id>/resourceGroups/<group>/providers/Microsoft.KeyVault/vaults/<vault>
-   settings example-web dev read deploy/config/.env.provision.dev secrets/example-web/provision.dev.env
+   github   example-web dev base write
+   azure    example-web dev base Key_Vault_Secrets_User /subscriptions/<id>/resourceGroups/<group>/providers/Microsoft.KeyVault/vaults/<vault>
+   settings example-web dev base deploy/config/.env.provision.dev secrets/example-web/provision.dev.env
    ```
 
    An `env` is `open`, or `touch` for one that needs your go-ahead. An action's level is
@@ -794,7 +794,7 @@ users have no use of the login user's home.
 
 - **The command comes from the project's branch.** Whoever can put code on that branch
   decides what runs with these logins: at once in an open env, inside a slip's window in a
-  touch env. Keep an env `touch` when that matters, and give its `read` login only what
+  touch env. Keep an env `touch` when that matters, and give its `base` login only what
   reading needs.
 - **It is no barrier while the login user still holds logins of its own** that reach the
   same places (a cloud sign-in, a repository token, an SSH key), or has sudo or docker.

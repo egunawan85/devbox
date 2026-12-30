@@ -23,7 +23,7 @@
 #   action  example-web rollback apply deploy/release.sh rollback {env} {release} --apply
 #
 # Logins live on the operator machine under ~/.config/devbox/<profile>/deploy-cred/
-# <project>/<env>/<read|full>/ and are delivered with
+# <project>/<env>/<base|change>/ and are delivered with
 # `devbox deploy credential <project> <env> <level>`. A login folder may hold
 #   env     NAME=value lines for the run's environment (e.g. GH_TOKEN)
 #   home/   files for the run's home (e.g. home/.ssh/id_ed25519)
@@ -169,6 +169,12 @@ fi
 
 install -d -o root -g root -m 0755 /etc/devbox/deploy /var/log/devbox-deploy
 install -d -o root -g root -m 0700 /etc/devbox/deploy/cred /etc/devbox/deploy/key
+# Login folders that still have their earlier names (read, full) take the new ones.
+for d in /etc/devbox/deploy/cred/*/* /etc/devbox/deploy/key/*/*; do
+  [ -d "$d" ] && [ ! -L "$d" ] || continue
+  if [ -d "$d/read" ] && [ ! -e "$d/base" ]; then mv "$d/read" "$d/base"; fi
+  if [ -d "$d/full" ] && [ ! -e "$d/change" ]; then mv "$d/full" "$d/change"; fi
+done
 if put /etc/tmpfiles.d/devbox-deploy.conf 0644 <<TMPF
 # Managed by devbox configure. Do not edit.
 d /run/devbox-deploy 0755 root root -
@@ -247,12 +253,24 @@ deploy_allow() {
   VAULT_ADMIN_FRESH=1 vault_admin "$host" deploy-allow "$project" "$env" "$secs" </dev/null || die "allow failed (see above) — nothing was allowed"
 }
 
-# devbox deploy credential <project> <env> <read|full> — deliver that login folder to the
+# The two sets of logins: `base`, which every run of that project and env gets, and
+# `change`, which a run that plans or applies gets as well. They were once written read
+# and full, and are still taken so.
+deploy_login() { case "${1:-}" in base|read) echo base ;; change|full) echo change ;; *) return 1 ;; esac; }
+# A login folder on this machine that still has its earlier name takes the new one.
+deploy_cred_renamed() { # project env
+  local d="$(deploy_cred_root)/$1/$2"
+  [ ! -d "$d/read" ] || [ -e "$d/base" ] || mv "$d/read" "$d/base"
+  [ ! -d "$d/full" ] || [ -e "$d/change" ] || mv "$d/full" "$d/change"
+}
+
+# devbox deploy credential <project> <env> <base|change> — deliver that login folder to the
 # box, readable by root alone. It travels inside the root script; never a command line.
 deploy_credential() {
   local project=${1:-} env=${2:-} level=${3:-} dir host blob
-  deploy_name_ok "$project" && deploy_name_ok "$env" || die "usage: $(basename "$0") deploy credential <project> <env> <read|full>"
-  case "$level" in read|full) ;; *) die "usage: $(basename "$0") deploy credential <project> <env> <read|full>" ;; esac
+  deploy_name_ok "$project" && deploy_name_ok "$env" || die "usage: $(basename "$0") deploy credential <project> <env> <base|change>"
+  level=$(deploy_login "$level") || die "usage: $(basename "$0") deploy credential <project> <env> <base|change>"
+  deploy_cred_renamed "$project" "$env"
   dir="$(deploy_cred_root)/$project/$env/$level"
   [ -d "$dir" ] || die "no login folder at $dir — put an 'env' file (NAME=value lines), a 'home/' tree and/or a 'repo/' tree there"
   [ -f "$dir/env" ] || [ -d "$dir/home" ] || [ -d "$dir/repo" ] || die "$dir holds none of: an 'env' file, a 'home' folder, a 'repo' folder"
@@ -283,7 +301,7 @@ EOF2
   } | box_root "$host" || die "could not deliver the login (see above)"
 }
 
-# devbox deploy azure-key <project> <env> <read|full> [renew] [prune] [days=<n>] [app=<id> tenant=<id> [subscription=<id>]]
+# devbox deploy azure-key <project> <env> <base|change> [renew] [prune] [days=<n>] [app=<id> tenant=<id> [subscription=<id>]]
 # A certificate has to have an end date; it is ten years away unless days= says sooner.
 # Where the list has `azure` lines for it and az on this machine is signed in, the app in
 # Azure is made or updated to match too (asked first), and its ids recorded on the box.
@@ -335,7 +353,7 @@ EOF2
 # rights the list's `azure` lines give it -- each on one resource. Prints "<app> <tenant>
 # <subscription>" as its last line. Nothing here is secret.
 deploy_azure_apply() { # project env level certfile [prune]
-  local project=$1 env=$2 level=$3 cert=$4 prune=${5:-0} rights sub tenant name app oid role scope have extra answer err n=0
+  local project=$1 env=$2 level=$3 cert=$4 prune=${5:-0} rights sub tenant name was= app oid role scope have extra answer err n=0
   rights=$(python3 -I "$SCRIPT_DIR/box/devbox-deploy" azure "$(deploy_list_file)" | awk -F'\t' -v p="$project" -v e="$env" -v l="$level" '$1 == p && $2 == e && $3 == l { print $4 "\t" $5 }') || return 1
   [ -n "$rights" ] || { log "the deploy list has no 'azure' lines for $project $env $level — Azure is left as it is (give it the public half above yourself, then: app=… tenant=…)"; return 3; }
   command -v az >/dev/null 2>&1 || { warn "az is not installed on this machine — Azure is left as it is"; return 3; }
@@ -353,9 +371,15 @@ deploy_azure_apply() { # project env level certfile [prune]
   fi
   name="devbox-deploy-$project-$env-$level"
   app=$(az ad app list --display-name "$name" --query '[0].appId' -o tsv | tr -d '\r')
+  if [ -z "$app" ]; then   # made when the logins were called read and full: it takes the new name
+    was="devbox-deploy-$project-$env-$( [ "$level" = base ] && echo read || echo full )"
+    app=$(az ad app list --display-name "$was" --query '[0].appId' -o tsv | tr -d '\r')
+    [ -n "$app" ] || was=
+  fi
   {
     echo "In Azure (tenant $tenant, subscription $sub), with your sign-in on this machine:"
-    if [ -n "$app" ]; then echo "  app '$name' exists ($app): its credentials are replaced by the public half above"
+    if [ -n "$was" ]; then echo "  app '$was' exists ($app): it is renamed '$name', and its credentials are replaced by the public half above"
+    elif [ -n "$app" ]; then echo "  app '$name' exists ($app): its credentials are replaced by the public half above"
     else echo "  make app '$name', whose one credential is the public half above"; fi
     printf '%s\n' "$rights" | while IFS=$'\t' read -r role scope; do echo "  give it: $role  on  ${scope##*/providers/}"; done
     printf "Go on? Type yes: "
@@ -366,6 +390,10 @@ deploy_azure_apply() { # project env level certfile [prune]
   if [ -z "$app" ]; then
     app=$(az ad app create --display-name "$name" --sign-in-audience AzureADMyOrg --query appId -o tsv | tr -d '\r') && [ -n "$app" ] || die "azure-key: could not make the app (above)"
     log "made app $name ($app)"
+  fi
+  if [ -n "$was" ]; then
+    if az ad app update --id "$app" --display-name "$name" -o none; then log "app $was is now named $name"
+    else warn "could not rename app $was (above) — it works as it is, under its earlier name"; fi
   fi
   az ad app credential reset --id "$app" --cert "@$cert" -o none || die "azure-key: could not give the app its certificate (above)"
   log "the app's one credential is now this key's public half"
@@ -400,9 +428,9 @@ EOF2
 
 deploy_azure_key() {
   local project=${1:-} env=${2:-} level=${3:-} renew=0 prune=0 app= tenant= sub= days=3650 a out cert ids rc
-  local use="usage: $(basename "$0") deploy azure-key <project> <env> <read|full> [renew] [prune] [days=<n>] [app=<id> tenant=<id> [subscription=<id>]]"
+  local use="usage: $(basename "$0") deploy azure-key <project> <env> <base|change> [renew] [prune] [days=<n>] [app=<id> tenant=<id> [subscription=<id>]]"
   deploy_name_ok "$project" && deploy_name_ok "$env" || die "$use"
-  case "$level" in read|full) ;; *) die "$use" ;; esac
+  level=$(deploy_login "$level") || die "$use"
   shift 3
   for a in "$@"; do
     case "$a" in
@@ -439,7 +467,7 @@ deploy_azure_key() {
   log "done — $project $env ($level) signs in to Azure as $1"
 }
 
-# devbox deploy github-key <project> <env> <read|full> [write] [renew]
+# devbox deploy github-key <project> <env> <base|change> [write] [renew]
 # The project's repository, reached with a key of its own instead of a token: a GitHub
 # "deploy key", which is for that one repository and nothing else. The private half is made
 # on the box and stays there; this machine's gh sign-in (the operator's own) puts the
@@ -447,10 +475,10 @@ deploy_azure_key() {
 # pushes its records needs that). The project's line in the list must give the
 # repository as git@github.com:<owner>/<name>.git.
 deploy_github_key() {
-  local project=${1:-} env=${2:-} level=${3:-} renew=0 write=0 a host url repo out pub title ids id have answer
-  local use="usage: $(basename "$0") deploy github-key <project> <env> <read|full> [write] [renew]"
+  local project=${1:-} env=${2:-} level=${3:-} renew=0 write=0 a host url repo out pub title was ids id have answer
+  local use="usage: $(basename "$0") deploy github-key <project> <env> <base|change> [write] [renew]"
   deploy_name_ok "$project" && deploy_name_ok "$env" || die "$use"
-  case "$level" in read|full) ;; *) die "$use" ;; esac
+  level=$(deploy_login "$level") || die "$use"
   shift 3
   for a in "$@"; do case "$a" in renew) renew=1 ;; write) write=1 ;; *) die "$use" ;; esac; done
   deploy_list >/dev/null || die "invalid deploy list (see above)"
@@ -461,6 +489,7 @@ deploy_github_key() {
     *) die "github-key: for a key, the list gives the repository as git@github.com:<owner>/<name>.git (it has: $url)" ;;
   esac
   title="devbox-deploy-$project-$env-$level"
+  was="devbox-deploy-$project-$env-$( [ "$level" = base ] && echo read || echo full )"   # its name before the logins were renamed
   host=$(vaulthelper_host) || exit 1
   out=$({
     printf "set -eu\numask 077\nP='%s'; E='%s'; L='%s'; RENEW='%s'\n" "$project" "$env" "$level" "$renew"
@@ -490,21 +519,21 @@ EOF2
   {
     echo "On GitHub, with your gh sign-in on this machine:"
     echo "  add deploy key '$title' to $repo: $( [ "$write" = 1 ] && echo "read and WRITE" || echo "read-only" ), for that one repository"
-    printf '%s\n' "$ids" | awk -F'\t' -v t="$title" '$3 == t { print "  and take away the key of that name it has now" }'
+    printf '%s\n' "$ids" | awk -F'\t' -v t="$title" -v w="$was" '$3 == t || $3 == w { print "  and take away the key named " $3 " it has now" }'
     printf "Go on? Type yes: "
   } >&2
   [ -t 0 ] || die "github-key: changing the repository is confirmed at a terminal"
   read -r answer || true
   [ "$answer" = yes ] || die "not done — the repository is as it was"
-  printf '%s\n' "$ids" | awk -F'\t' -v t="$title" '$3 == t { print $1 }' | while read -r id; do
-    gh api -X DELETE "repos/$repo/keys/$id" >/dev/null && log "took away the earlier key of that name"
+  printf '%s\n' "$ids" | awk -F'\t' -v t="$title" -v w="$was" '$3 == t || $3 == w { print $1 }' | while read -r id; do
+    gh api -X DELETE "repos/$repo/keys/$id" >/dev/null && log "took away the earlier key"
   done
   gh api -X POST "repos/$repo/keys" -f title="$title" -f key="$pub" -F read_only="$( [ "$write" = 1 ] && echo false || echo true )" >/dev/null \
     || die "github-key: could not add the key (does your gh sign-in administer $repo, and does the organisation allow deploy keys?)"
   log "done — $project $env ($level) reaches $repo with its own key"
 }
 
-# devbox deploy ssh-key <project> <env> <read|full> [renew] [host=<server>[:port] ...]
+# devbox deploy ssh-key <project> <env> <base|change> [renew] [host=<server>[:port] ...]
 # An SSH key for that project, env and level. Like azure-key: the private half is made on the
 # box, as root, and stays there; what is printed is the public half, which goes into the
 # server's authorized_keys. host= asks that server for its own key now and records it, so a
@@ -512,9 +541,9 @@ EOF2
 # with the server's, once).
 deploy_ssh_key() {
   local project=${1:-} env=${2:-} level=${3:-} renew=0 hosts= a host
-  local use="usage: $(basename "$0") deploy ssh-key <project> <env> <read|full> [renew] [host=<server>[:port] ...]"
+  local use="usage: $(basename "$0") deploy ssh-key <project> <env> <base|change> [renew] [host=<server>[:port] ...]"
   deploy_name_ok "$project" && deploy_name_ok "$env" || die "$use"
-  case "$level" in read|full) ;; *) die "$use" ;; esac
+  level=$(deploy_login "$level") || die "$use"
   shift 3
   for a in "$@"; do
     case "$a" in
@@ -576,6 +605,7 @@ deploy_setup() {
     log "— the box's root-owned part is older than this machine's (the list changed?): installing it"
     admin_configure "$host"
   fi
+  deploy_cred_renamed "$project" "$env"
   rows=$(python3 -I "$SCRIPT_DIR/box/devbox-deploy" extras "$(deploy_list_file)" | awk -F'\t' -v p="$project" -v e="$env" '$2 == p && $3 == e') || die "invalid deploy list"
   [ -n "$rows" ] || die "setup: the deploy list has no github, azure or settings lines for $project $env"
   for l in $(printf '%s\n' "$rows" | awk -F'\t' '$1 == "github" { print $4 ":" $5 }'); do
@@ -613,7 +643,7 @@ cmd_deploy() {
   load_conf
   local sub=${1:-} host a
   case "$sub" in
-    ''|-*|help) die "usage: $(basename "$0") deploy <project> <env> <action> [name=value ...] | allow <project> <env> [time] | revoke [project [env]] | allowed | list | log [lines] | output [run] | stop [run] | credential <project> <env> <read|full> | azure-key <project> <env> <read|full> [renew] [app=<id> tenant=<id> [subscription=<id>]] | ssh-key <project> <env> <read|full> [renew] [host=<server>[:port] ...]" ;;
+    ''|-*|help) die "usage: $(basename "$0") deploy <project> <env> <action> [name=value ...] | allow <project> <env> [time] | revoke [project [env]] | allowed | list | log [lines] | output [run] | stop [run] | credential <project> <env> <base|change> | azure-key <project> <env> <base|change> [renew] [app=<id> tenant=<id> [subscription=<id>]] | ssh-key <project> <env> <base|change> [renew] [host=<server>[:port] ...]" ;;
     allow)      shift; deploy_allow "$@"; return ;;
     credential) shift; secrets_need_open; deploy_credential "$@"; return ;;
     azure-key)  shift; deploy_azure_key "$@"; return ;;
