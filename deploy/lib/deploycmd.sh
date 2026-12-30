@@ -678,6 +678,7 @@ EOF2
 # already is used and left as it was found.
 _DEPLOY_AZ_HERE=0
 deploy_az_begin() { # project env
+  local sub
   python3 -I "$SCRIPT_DIR/box/devbox-deploy" azure "$(deploy_list_file)" 2>/dev/null | awk -F'\t' -v p="$1" -v e="$2" '$1 == p && $2 == e { f = 1 } END { exit !f }' || return 0
   command -v az >/dev/null 2>&1 || return 0
   if az account get-access-token --query expiresOn -o tsv >/dev/null 2>&1; then
@@ -692,7 +693,14 @@ deploy_az_begin() { # project env
   export AZURE_CONFIG_DIR="$_DEPLOY_AZ_DIR"
   _DEPLOY_AZ_HERE=1   # before the sign-in: one that is stopped half-way is ended too
   trap 'deploy_az_end; exit 130' INT TERM HUP
-  az login --output none || { deploy_az_end; die "setup: the Azure sign-in did not go through"; }
+  # No list of subscriptions to pick from: the list's own lines say which one is meant.
+  # (And no focus codes from the terminal in az's prompts, after the trip to the browser.)
+  [ ! -t 2 ] || printf '\033[?1004l' >&2
+  AZURE_CORE_LOGIN_EXPERIENCE_V2=off az login --output none || { deploy_az_end; die "setup: the Azure sign-in did not go through"; }
+  sub=$(python3 -I "$SCRIPT_DIR/box/devbox-deploy" azure "$(deploy_list_file)" 2>/dev/null \
+        | awk -F'\t' -v p="$1" -v e="$2" '$1 == p && $2 == e { split($5, a, "/"); print a[3]; exit }')
+  [ -z "$sub" ] || az account set --subscription "$sub" >/dev/null 2>&1 \
+    || warn "this sign-in does not see subscription $sub (the Azure step will say more)"
 }
 deploy_az_end() {
   [ "$_DEPLOY_AZ_HERE" = 1 ] || return 0
