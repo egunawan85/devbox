@@ -311,7 +311,9 @@ deploy_allow() {
   {
     echo "Request, for box '$DROPLET_NAME' ($host):"
     if [ -n "$action" ]; then
-      echo "  let '$DEVBOX_USER' run '$action' on '$project' '$env', once, with the values it chooses"
+      echo "  let '$DEVBOX_USER' run '$action' on '$project' '$env', with the values it chooses:"
+      echo "  once if it changes things; a plan (a dry run) any number of times until the time is up"
+      echo "  if the deploy list gives '$action' files of secrets, each of those runs is handed them"
     elif [ "$id" = "$tip" ]; then
       echo "  let '$DEVBOX_USER' plan and deploy '$project' to '$env': the newest commit on $branch"
     else

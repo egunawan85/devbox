@@ -32,7 +32,7 @@ WHAT IT CANNOT PREVENT: the command comes from the project's branch. Whoever can
 on that branch decides what runs with these logins -- at once in an open env; in a touch
 env, once the operator has made a slip for the branch with that code on it.
 """
-import base64, fcntl, hashlib, http.client, json, os, pwd, re, secrets as _secrets, select, shutil, signal, socket, subprocess, sys, time
+import base64, fcntl, hashlib, http.client, json, os, pwd, queue, re, secrets as _secrets, shutil, signal, socket, subprocess, sys, threading, time
 
 CONF = "/etc/devbox/deploy/conf.json"
 LIST = "/etc/devbox/deploy/list"
@@ -130,7 +130,8 @@ def parse_list(text):
                 err(n, "names an env that has no 'env' line above it"); continue
             if not SCOPE.match(a[4]) or ".." in a[4]:
                 err(n, "the resource is written whole: /subscriptions/<id>/resourceGroups/<group>/providers/<type>/<name>..."); continue
-            p["azure"].append((a[1], LOGINS[a[2]], a[3].replace("_", " "), a[4]))
+            role = a[3].replace("_", " ")
+            p["azure"].append((a[1], LOGINS[a[2]], PUSH_ROLE if role.lower() == PUSH_ROLE.lower() else role, a[4]))
         elif kind == "github":
             # The repository reached with a key of that env and level's own (a deploy key).
             if len(a) != 4 or a[1] not in p["envs"] or a[2] not in LOGINS or a[3] not in ("read", "write"):
@@ -181,6 +182,10 @@ def parse_list(text):
             # Never for a read action: in a touch env those run without a slip.
             if act not in p["actions"] or p["actions"][act][0] == "read":
                 err(n, "a vaultfile names a plan or apply action of its project (%s is not one)" % act)
+            elif "commit" in places(p["actions"][act][1]):
+                # Which slip would cover it? One for a commit must not hand out the files,
+                # and one for an action names no commit.
+                err(n, "an action that is given files of secrets takes no {commit} (%s does)" % act)
         if not p["envs"]:
             errs.append("project %s has no env" % name)
         if not p["actions"]:
@@ -254,9 +259,14 @@ def who(login, op):
     if euid == 0:
         su = os.environ.get("SUDO_UID", "")
         if su.isdigit() and int(su) != 0:
-            if int(su) != pwd.getpwnam(login).pw_uid:
+            if int(su) == pwd.getpwnam(login).pw_uid:
+                return "login", login
+            # Anyone else who reached here through sudo has a sudo rule of their own for
+            # it: the admin user, who is root already. Named in the log as who they are.
+            try:
+                return "root", pwd.getpwuid(int(su)).pw_name
+            except KeyError:
                 die("only %s may use this" % login)
-            return "login", login
         return "root", "root"
     if euid == pwd.getpwnam(op).pw_uid:
         return "op", "operator"
@@ -329,27 +339,37 @@ def slip_what(a):
 
 def slip_hint(p, env, action, level, takes_commit):
     """What to add to `devbox deploy allow <project> <env>` for a slip that covers this."""
-    vf = [x[1] for x in p["vaultfiles"] if x[0] == env]
-    if action in vf:
-        return " " + next((a for a in vf if p["actions"][a][0] == "apply"), action)
+    if any(x[0] == env and x[1] == action for x in p["vaultfiles"]):
+        return " " + action
     return "" if takes_commit or level == "plan" else " " + action
 
 
-def slips_for(project, env, action, level, takes_commit, commit=None, vf=frozenset()):
+def vault_actions(p, env):
+    """The env's actions that are given files of secrets -> {action: those files}."""
+    out = {}
+    for x in p["vaultfiles"]:
+        if x[0] == env:
+            out.setdefault(x[1], set()).add((x[2], x[3], x[5]))
+    return out
+
+
+def slips_for(project, env, action, level, takes_commit, commit=None, vf=None):
     """The slips that cover this run, soonest to run out first. Every slip names the
     commit the branch was at when it was made: what runs is the branch's own code, so a
     slip covers a run only while the branch is still there (the caller checks that, once
     it has the copy). A slip also names one commit or one action. One for a commit covers the actions that take a commit, for that
     commit only; one for an action covers that action. Either covers a plan action that
     takes no commit: a plan is meant to change nothing. An action that is given files of
-    secrets (vf: the env's such actions) is different: only a slip that names one of
-    them covers it -- its plan too, which a slip for a deploy must not hand the files."""
-    out = []
+    secrets (vf: the env's such actions and their files) is different: only a slip that
+    names it covers it -- or, for a plan, one that names an apply which is given every
+    file the plan is. A slip for a deploy must not hand out the files."""
+    out, vf = [], vf or {}
     for a in slips():
         if a["project"] != project or a["env"] != env:
             continue
         if action in vf:
-            ok = a.get("action") in vf and (level == "plan" or a["action"] == action)
+            named = a.get("action")
+            ok = named == action or (level == "plan" and named in vf and vf[action] <= vf[named])
         elif takes_commit:
             ok = bool(a.get("commit")) and (commit is None or a["commit"] == commit)
         else:
@@ -414,16 +434,26 @@ def vault_file(mount, entry, values=False):
     d, at = vault_entry(mount, entry)
     if d is None:
         raise RuntimeError("the vault has no entry %s%s" % (entry, again))
-    src, vals = d, []
+    src = d
     if values:
         # As the login user's session script writes a .env from the same entry: the
-        # vault's order (by name), NAME=value, a line each.
+        # vault's order, NAME=value, a line each. Whole-line comments are not there; what
+        # stands after a value on its line is.
         if isinstance(d.get("__file__"), str):
             raise RuntimeError("the vault holds %s as a whole file: it has no values to write out (drop `values` from its vaultfile line)" % entry)
-        text = "".join("%s=%s\n" % (k, v if isinstance(v, str) else json.dumps(v)) for k, v in d.items())
-        return text.encode(), [str(v) for v in d.values() if v is not None]
+        if not d:
+            raise RuntimeError("the vault's entry %s is empty%s" % (entry, again))
+        lines = []
+        for k, v in d.items():
+            v = v if isinstance(v, str) else json.dumps(v)
+            if "\n" in v or (v[:1] in "\"'" and v[:1] and v.count(v[:1]) < 2):
+                # A value over several lines was cut at its first when it was stored.
+                raise RuntimeError("the value of %s in %s opens a quote that does not close on its line: a value over several lines belongs in a file of its own" % (k[:64], entry))
+            lines.append("%s=%s\n" % (k, v))
+        return "".join(lines).encode("utf-8", "replace"), hidden_of([l.split("=", 1)[1] for l in lines])
+    vals = []
     if not isinstance(d.get("__file__"), str):
-        vals = [str(v) for v in d.values() if v is not None]
+        vals = [v if isinstance(v, str) else json.dumps(v) for v in d.values()]
         src, rat = vault_entry(mount, entry + ".__raw__")
         if src is None or not isinstance(src.get("__file__"), str):
             raise RuntimeError("the vault holds %s as separate values, not yet as the file itself%s" % (entry, again))
@@ -433,8 +463,28 @@ def vault_file(mount, entry, values=False):
         data = base64.b64decode(src["__file__"], validate=True)
     except ValueError:
         raise RuntimeError("the vault's entry %s is damaged%s" % (entry, again))
-    vals += [l.strip().decode("utf-8", "replace") for l in data.splitlines() if len(l.strip()) >= 20]
-    return data, vals
+    return data, hidden_of(vals + data.decode("utf-8", "replace").splitlines())
+
+
+def hidden_of(texts):
+    """What a run's output must not show, from the values and lines of a file it was
+    given: each as it stands, and as a command that read it would hold it -- without
+    what follows a value on its line (a comment), without its quotes, the part after a
+    name and = or :, and what stands between quotes. Nothing shorter than MASK_MIN: a
+    short word would blank ordinary output."""
+    out = set()
+    for t in texts:
+        t = t.strip()
+        forms = {t, re.split(r"\s+#", t, 1)[0].strip()}
+        m = re.match(r"\s*[\"']?[A-Za-z_][A-Za-z0-9_.-]*[\"']?\s*[=:]\s*(.*)$", t)
+        if m:
+            forms |= {m.group(1).strip(), re.split(r"\s+#", m.group(1), 1)[0].strip(), m.group(1).strip().rstrip(",").strip()}
+        for f in list(forms):
+            if len(f) >= 2 and f[0] == f[-1] and f[0] in "\"'":
+                forms.add(f[1:-1])
+            forms |= set(re.findall(r"\"([^\"]+)\"", f)) | set(re.findall(r"'([^']+)'", f))
+        out |= {f for f in forms if len(f) >= MASK_MIN}
+    return sorted(out)
 
 
 def revoke_mark(project, env):
@@ -445,16 +495,19 @@ def revoke_mark(project, env):
 
 def write_mark(project, env):
     """Mark now: whatever slip of this project and env a run is holding is not put back.
-    Made anew each time, so one that another user made earlier does not stand in the way."""
+    A new file moved over the old one, so a mark another user made earlier does not
+    stand in the way and there is no moment without one."""
     path = revoke_mark(project, env)
+    tmp = "%s.new-%s" % (path, _secrets.token_hex(4))
     try:
-        try:
-            os.unlink(path)
-        except FileNotFoundError:
-            pass
-        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
+        os.close(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
+        os.replace(tmp, path)
         return True
     except OSError as err:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
         sys.stderr.write("devbox-deploy: could not mark %s %s (%s): a run going on now may keep its slip -- stop it: devbox-deploy stop\n" % (project, env, err.strerror))
         return False
 
@@ -486,6 +539,11 @@ def slip_back(a, st, since):
         return False
     if a["expires"] <= time.time() or a["starts"] >= MAX_STARTS or a["uses"] >= slip_uses(a):
         return False
+    for b in slips():
+        # A newer slip of its kind was made while this one was out: that one stands.
+        if b["project"] == a["project"] and b["env"] == a["env"] and b["made"] >= a["made"] \
+                and (b.get("action") == a.get("action") if a.get("action") else bool(b.get("commit"))):
+            return False
     tmp = os.path.join(os.path.dirname(path), "." + os.path.basename(path))
     try:
         os.unlink(tmp)
@@ -538,11 +596,11 @@ def op_allow(actor, args):
             die("not in the deploy list: %s %s   (see: devbox-deploy list)" % (project, val[:64]), 1)
         if "commit" in places(acts[val][1]):
             die("'%s' takes a commit: a slip for it names the commit, not the action" % val, 1)
-        if acts[val][0] != "apply" and val not in {x[1] for x in P[project]["vaultfiles"] if x[0] == env}:
+        if acts[val][0] != "apply" and val not in vault_actions(P[project], env):
             die("'%s' changes nothing: any live slip for %s %s covers it" % (val, project, env), 1)
-    # A new slip takes the place of an older one of its kind: they do not add up. One a
-    # run is holding now is not in the folder; the mark keeps it from being put back.
-    write_mark(project, env)
+    # A new slip takes the place of an older one of its kind: they do not add up. (One a
+    # run is holding now is not in the folder: slip_back sees this newer one and does
+    # not put it back.)
     for old in slips():
         if old["project"] == project and old["env"] == env and (old.get("action") == val if kind == "action" else bool(old.get("commit"))):
             try:
@@ -558,7 +616,8 @@ def op_allow(actor, args):
     os.rename(tmp, os.path.join(ALLOW_DIR, name))
     log(actor, "deploy-allow", "%s/%s" % (project, env), val[:12] if kind == "commit" else val, "%ds, branch at %s" % (secs, tip[:12]))
     print("allowed: %s %s, %s: %s, within %ds" % (
-        project, env, slip_what(a), "its plan actions, and an apply (tried again once if it fails)" if kind == "commit" else "one apply", secs))
+        project, env, slip_what(a), "its plan actions, and an apply (tried again once if it fails)" if kind == "commit"
+        else "one apply" if acts[val][0] == "apply" else "its runs (a plan: any number, each given its files of secrets)", secs))
     return 0
 
 
@@ -764,8 +823,9 @@ def gitconfig_for(url):
 
 
 # Written by the run's user, into its own copy and nowhere a link in the project leads.
-WRITE = ('set -eu; umask 077; d=$(dirname -- "$1"); mkdir -p -- "$d"; '
-         '[ "$d" = . ] || [ "$(realpath -- "$d")" = "$(pwd -P)/$d" ] || { echo "refused: $1 is reached through a link" >&2; exit 9; }; '
+WRITE = ('set -eu; umask 077; d=$(dirname -- "$1"); no() { echo "refused: $1 is reached through a link" >&2; exit 9; }; '
+         'p=; oldifs=$IFS; IFS=/; for c in $d; do p=${p:+$p/}$c; [ ! -L "$p" ] || no "$1"; done; IFS=$oldifs; '
+         'mkdir -p -- "$d"; [ "$d" = . ] || [ "$(realpath -- "$d")" = "$(pwd -P)/$d" ] || no "$1"; '
          '[ ! -d "$1" ] || [ -L "$1" ] || { echo "refused: $1 is a folder" >&2; exit 9; }; rm -f -- "$1"; cat > "$1"')
 # After a run that was given files of secrets: its whole copy, not only what git calls new.
 CLEAN_ALL = 'chmod -R u+rwX "$1" 2>/dev/null || true; rm -rf -- "$1"'
@@ -777,43 +837,87 @@ MASK_MIN = 8
 
 
 class Masker:
-    """Replaces exact values in a stream, including ones split across two reads."""
+    """Replaces exact values in a stream: ones split across two reads, ones that overlap,
+    and one that begins another (the longer is waited for before the shorter is given
+    away as a match)."""
 
     def __init__(self, values):
         self.vals = sorted({v for v in values if len(v) >= MASK_MIN}, key=len, reverse=True)
+        self.longest = len(self.vals[0]) if self.vals else 0
         self.buf = b""
+
+    def _spans(self, buf):
+        spans = []
+        for v in self.vals:
+            i = buf.find(v)
+            while i != -1:
+                spans.append((i, i + len(v)))
+                i = buf.find(v, i + 1)
+        merged = []
+        for s, e in sorted(spans):
+            if merged and s <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], e)
+            else:
+                merged.append([s, e])
+        return merged
+
+    def _cut(self, upto, spans):
+        out, pos = [], 0
+        for s, e in spans:
+            if s >= upto:
+                break
+            out += [self.buf[pos:s], b"***"]
+            pos = e
+        out.append(self.buf[pos:upto])
+        self.buf = self.buf[max(pos, upto):]
+        return b"".join(out)
 
     def feed(self, data):
         self.buf += data
-        for v in self.vals:
-            self.buf = self.buf.replace(v, b"***")
-        hold = 0   # keep back a tail that could be the start of a value
-        longest = max((len(v) for v in self.vals), default=1) - 1
-        for i in range(max(0, len(self.buf) - longest), len(self.buf)):
+        n, hold = len(self.buf), len(self.buf)
+        for i in range(max(0, n - self.longest + 1), n):
             tail = self.buf[i:]
-            if any(v.startswith(tail) for v in self.vals):
-                hold = len(self.buf) - i
+            if any(len(v) > len(tail) and v.startswith(tail) for v in self.vals):
+                hold = i          # could be the start of a value that has not all come yet
                 break
-        out, self.buf = self.buf[:len(self.buf) - hold], self.buf[len(self.buf) - hold:]
-        return out
+        spans = self._spans(self.buf)
+        for s, e in spans:
+            if s < hold < e:
+                hold = s
+        return self._cut(hold, [x for x in spans if x[1] <= hold])
 
     def flush(self):
-        out, self.buf = self.buf, b""
-        return out
+        return self._cut(len(self.buf), self._spans(self.buf))
 
 
 class Out:
     """The run's output: to the caller while it listens, and always to the run's file
-    (root's; `devbox-deploy output` reads it). A caller that stops reading is left
-    behind, so it cannot hold the run still by not listening. The values of files of
-    secrets a run was given are not shown, should its command print one."""
-    WAIT = 20
+    (root's; `devbox-deploy output` reads it). The caller is written to by a thread of
+    its own, from a queue: a caller that stops reading, or reads a trickle, fills the
+    queue and is left behind, so it cannot hold the run still by not listening. The
+    values of files of secrets a run was given are not shown, should its command print
+    one."""
+    WAIT = 20          # the longest one piece waits for room in the queue
+    BUDGET = 60        # and all of them together, over the whole run
 
     def __init__(self, path):
         self.f = open(path, "ab", buffering=0)
         os.chmod(path, 0o600)
         self.tty = True
         self.mask = None
+        self.waited = 0.0
+        self.q = queue.Queue(maxsize=256)
+        threading.Thread(target=self._send, daemon=True).start()
+
+    def _send(self):
+        while True:
+            view = memoryview(self.q.get())
+            try:
+                while self.tty and len(view):
+                    view = view[os.write(1, view):]
+            except (OSError, ValueError):
+                self.tty = False          # the caller went away: the run goes on
+            self.q.task_done()
 
     def hide(self, values):
         self.flush()
@@ -830,17 +934,25 @@ class Out:
         if not data:
             return
         self.f.write(data)
-        view = memoryview(data)
-        while self.tty and len(view):
+        for i in range(0, len(data), 4096):
+            if not self.tty:
+                return
+            began = time.time()
             try:
-                if not select.select([], [1], [], self.WAIT)[1]:
-                    self.tty = False      # not reading: the run goes on without it
-                    break
-                view = view[os.write(1, view[:4096]):]
-            except InterruptedError:
-                continue
-            except (OSError, ValueError):
-                self.tty = False          # the caller went away: the run goes on
+                self.q.put(bytes(data[i:i + 4096]), timeout=self.WAIT)
+            except queue.Full:
+                self.tty = False          # not reading: the run goes on without it
+                return
+            self.waited += time.time() - began
+            if self.waited > self.BUDGET:
+                self.tty = False          # reading too slowly to keep up with
+
+    def close(self):
+        """Give what is still queued a moment to reach a caller that is listening."""
+        self.flush()
+        end = time.time() + 5
+        while self.tty and self.q.unfinished_tasks and time.time() < end:
+            time.sleep(0.05)
 
     def say(self, msg):
         self.write(("devbox-deploy: %s\n" % msg).encode())
@@ -935,6 +1047,7 @@ def run_unit(unit, user, cwd, envfile, argv, out, stdin=None, may_stop=True):
     """Run argv as `user` in a transient systemd unit, so that everything it started is
     gone when it ends. -> exit status. A step that may be stopped is not begun once the
     caller has asked for a stop."""
+    STOP["own"] = None
     if may_stop and STOP["n"]:
         return (130, b"") if out is None else 130
     cmd = ["/usr/bin/systemd-run", "--quiet", "--wait", "--collect", "--pipe", "--unit", unit,
@@ -1040,8 +1153,7 @@ def cmd_run(actor, args):
     t0 = time.time()       # a revoke from here on stops this run, and its slip is not put back
     takes_commit = "commit" in need
     if gated:
-        vf = frozenset(x[1] for x in p["vaultfiles"] if x[0] == envn)
-        cands = slips_for(project, envn, action, level, takes_commit, vf=vf)
+        cands = slips_for(project, envn, action, level, takes_commit, vf=vault_actions(p, envn))
         if not cands:
             log(actor, "deploy:" + action, what, given.get("commit", ""), "refused: no permission slip")
             die("%s %s is a touch env: '%s' needs the operator's go-ahead first.\n"
@@ -1144,7 +1256,7 @@ def cmd_run(actor, args):
         if gated:
             # What runs is the branch's code as this copy has it: the slip is for the
             # branch as the operator saw it, and for one commit where the action takes one.
-            cands = [a for a in cands if a["tip"] == tip and (not takes_commit or a["commit"] == head)]
+            cands = [a for a in cands if a["tip"] == tip and (not takes_commit or a.get("commit") == head)]
             if not cands:
                 log(actor, "deploy:" + action, what, head[:12], "refused: the permission slip is for another commit")
                 raise RuntimeError("the permission slip for %s %s is not for this: the branch is at %s%s -- on the operator's machine:  devbox deploy allow %s %s%s"
@@ -1242,6 +1354,8 @@ def cmd_run(actor, args):
         # it what the orca kit keeps in .git while it works (settings and secret values).
         if os.path.exists(envfile):
             run_unit(unit + "-clean", user, os.path.join(base, "work"), envfile, ["/bin/bash", "-c", CLEAN_ALL if gave else CLEAN, "clean", src], None, may_stop=False)
+            if gave and os.path.lexists(src):
+                out.say("NOT ALL REMOVED: this run was given files of secrets and part of its copy is still there (%s) -- tell the operator" % src)
         if sock:
             docker_down(user)
         try:
@@ -1269,6 +1383,7 @@ def cmd_run(actor, args):
             out.say("the permission slip is used up, has run out or was revoked")
     log(actor, "deploy:" + action, what, head[:12], "ended %s: %d" % (rid, rc))
     out.say("run %s ended: %s" % (rid, "ok" if rc == 0 else "FAILED (%d)" % rc))
+    out.close()
     return rc if 0 <= rc < 256 else 1
 
 

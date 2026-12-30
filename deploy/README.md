@@ -706,7 +706,8 @@ and `allowed` go the way `allow` does, by the vault admin key (a touch), not thr
 login user. A run that is going on when you revoke may already be past its last look at
 the slip: `devbox deploy stop` ends it. (`stop` is asked through the login user; on a box
 you no longer trust to answer, go in as the admin: `devbox admin ssh`, then
-`sudo devbox-deploy stop`.)
+`sudo devbox-deploy stop` to see the run's name and `sudo devbox-deploy stop <run>` to
+end it.)
 
 The slip is taken out when an apply begins and put back when it ends, counted. An apply
 whose command itself fails within its first minute is a failed start (three at most) and
@@ -826,14 +827,17 @@ azure     example-web prd change Devbox_Secrets_Push /subscriptions/<id>/resourc
   project, and an entry of the box's vault. When a run of that action begins, the pipe
   reads the entry as root and the run's user writes the file into its copy (not
   through a link the project holds). No other action's run is given it. When the run
-  ends its whole copy is removed. Each entry given is a line in the action log. A
+  ends its whole copy is removed (the run says so if any of it could not be). Each
+  entry given is a line in the action log. A
   sealed vault stops the run with what to do.
 - The file is the one you keep, to the byte. `devbox vault refresh` (on a locked vault)
   stores a `.env` as its values, for a session's linked file, and beside them the file
   itself; entries loaded before this need one more `refresh`. A file that is older than
   the values it stands beside is refused, so an old one is never pushed in silence.
-- A last word `values` on the line asks for a `.env` as its values and nothing else: one
-  `NAME=value` a line, no comments, the same file a session's link shows. For a file
+- A last word `values` on the line asks for a `.env` as its values: one `NAME=value` a
+  line, without the comment and blank lines, the same file a session's link shows. (What
+  stands after a value on its own line stays, as it does there. A value over several
+  lines cannot be kept this way and stops the run: it belongs in a file of its own.) For a file
   that is pushed whole as one Key Vault secret and is too large with its comments (a
   secret holds 25,600 characters at most).
 - `Devbox_Secrets_Push` is a role of this tool's own: read a vault's details, read its
@@ -844,9 +848,10 @@ azure     example-web prd change Devbox_Secrets_Push /subscriptions/<id>/resourc
   included, and the list is refused if it says otherwise. (That `change` login then
   needs every other right its plan and apply runs use, as it does anyway.)
 - After you change a secret: `devbox vault refresh <project>`, then the plan, then the
-  push. In a touch env these need a slip that names one of them
-  (`devbox deploy allow <project> <env> secrets-push` covers the plan too); a slip for
-  a deploy does not cover them.
+  push. In a touch env each needs a slip that names it; a slip for the push covers a
+  plan that is given no file the push is not (`devbox deploy allow <project> <env>
+  secrets-push`, then the plan, then the push). A slip for a deploy covers neither. An
+  action that is given files of secrets takes no `{commit}`.
 - The project's command may end with a status of its own for "something would change"
   (the kit's is 2); the pipe reports any status but 0 as FAILED, with the number.
 
@@ -854,8 +859,10 @@ What it does not close:
 
 - **The branch's code is handed the secrets.** In an open env that is whoever can put
   code on the branch, with no touch; in a touch env, the code of the branch you saw.
-  The run's output hides the values it was given, exactly as they stand in the files; a
-  command that prints one changed (encoded, split) would show it. The output is kept in
+  The run's output hides what it was given, as a best effort: each value and line of
+  the files, with and without its quotes, the comment after it and the name before it,
+  if it is 8 characters or longer. A shorter one, or one a command prints changed
+  (encoded, split, part of it), would show. The output is kept in
   root's files and read with `devbox-deploy output`.
 - The login that runs these actions can set secrets in its vault whenever it runs, a
   deploy included.

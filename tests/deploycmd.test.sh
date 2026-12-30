@@ -112,13 +112,22 @@ def raises(entry):
     try: m.vault_file("secret", entry)
     except RuntimeError as e: return str(e)
 t("a stored file comes back to the byte", m.vault_file("secret", "p.a")[0] == b"hello\n")
-t("a .env comes back as the file the operator wrote, not as its values", m.vault_file("secret", "p.b") == (b"K=v # a\n", ["v-secret-1"]))
+fb = m.vault_file("secret", "p.b")
+t("a .env comes back as the file the operator wrote, not as its values", fb[0] == b"K=v # a\n" and "v-secret-1" in fb[1])
 t("one stored only as values is refused, with what to do", "devbox vault refresh" in raises("p.c") and "separate values" in raises("p.c"))
 t("so is one the vault does not have, and a damaged one", "has no entry" in raises("p.zz") and "damaged" in raises("p.d"))
 t("a file kept beside values that are newer than it is refused", "older than its values" in raises("p.e"))
 t("an entry that is a file itself is not passed over for an old one beside it", m.vault_file("secret", "p.f")[0] == b"new\n")
 store["p.g"] = ({"B": "two words", "A": "1", "N": 5}, T1)
-t("asked for as values, a .env is its names and values and nothing else", m.vault_file("secret", "p.g", True) == (b"B=two words\nA=1\nN=5\n", ["two words", "1", "5"]))
+fg = m.vault_file("secret", "p.g", True)
+t("asked for as values, a .env is its names and values and nothing else", fg[0] == b"B=two words\nA=1\nN=5\n" and fg[1] == ["two words"])
+store["p.h"] = ({"K": '"-----BEGIN KEY-----'}, T1); store["p.i"] = ({}, T1)
+def vraises(entry):
+    try: m.vault_file("secret", entry, True)
+    except RuntimeError as e: return str(e)
+t("a value cut at its first line, and an empty entry, are refused", "opens a quote" in vraises("p.h") and "is empty" in vraises("p.i"))
+h = m.hidden_of(['"hunter2-secret" # prod', 'API_TOKEN=tok-12345678', '  "client_secret": "s3cr3t-value-9",', "short"])
+t("what is hidden is a value as a command would hold it: no quotes, no comment after it, no name before it", all(x in h for x in ("hunter2-secret", "tok-12345678", "s3cr3t-value-9")) and "short" not in h)
 try:
     m.vault_file("secret", "p.a", True); wf = ""
 except RuntimeError as e:
@@ -133,9 +142,18 @@ t("the role that sets secrets does not go on base in a touch env", m.parse_list(
 t("a path has no empty or dot parts", all(m.parse_list(vb + "vaultfile p dev plan %s p.x\n" % x)[1] for x in ("./a", "a//b", "a/./b")))
 mk = m.Masker([b"hunter2-secret"]); got = mk.feed(b"x hunter2-") + mk.feed(b"secret y") + mk.flush()
 t("a value split over two reads of the output is still hidden", got == b"x *** y")
+mk = m.Masker([b"abcdefgh", b"abcdefghSECRETSUFFIX"]); got = mk.feed(b"1 abcdefghSECR") + mk.feed(b"ETSUFFIX 2") + mk.flush()
+t("a value that begins a longer one does not give the longer one's end away", got == b"1 *** 2")
+mk = m.Masker([b"abcdefgh", b"abcdefghSECRETSUFFIX"]); got = mk.feed(b"1 abcdefgh") + mk.feed(b" 2") + mk.flush()
+t("and is still hidden when the longer one does not come", got == b"1 *** 2")
+mk = m.Masker([b"12345678XY", b"XYabcdefgh"]); got = mk.feed(b"<12345678XYabcdefgh>") + mk.flush()
+t("two values that overlap are hidden as one", got == b"<***>")
+mk = m.Masker([b"hunter2-secret"]); got = b"".join(mk.feed(bytes([c])) for c in b"a hunter2-secret b hunter2-secre c") + mk.flush()
+t("a byte at a time", got == b"a *** b hunter2-secre c")
 # a slip is taken for an apply, and put back only when that is safe
 import json, time
 m.RUN = os.path.join(d, "run"); m.ALLOW_DIR = os.path.join(d, "allow"); os.makedirs(os.path.join(m.RUN, "lock")); os.makedirs(m.ALLOW_DIR)
+m.boot_id = lambda: "b"
 C1, C2 = "a" * 40, "b" * 40
 def slip(expires=None, starts=1, uses=0, name="s1", **what):
     path = os.path.join(m.ALLOW_DIR, name)
@@ -171,12 +189,21 @@ t("for that commit and no other", f("deploy", "apply", True, C1) == [C1] and f("
 t("an apply that takes no commit needs a slip that names it", f("rollback", "apply", False) == ["rollback"] and f("clear-lock", "apply", False) == [])
 t("a plan that takes no commit goes by either", sorted(f("verify", "plan", False)) == sorted([C1, "rollback"]))
 t("another env's slip covers nothing", m.slips_for("p", "dev", "deploy", "apply", True) == [])
-VF = frozenset(["secrets-plan", "secrets-push"])
+VF = {"secrets-plan": {("a", "e", False)}, "secrets-push": {("a", "e", False), ("b", "f", False)}, "other-push": {("z", "y", False)}, "big-plan": {("a", "e", False), ("q", "r", False)}}
 slip(starts=0, name="sp", action="secrets-push")
 g = lambda *a: [x.get("commit") or x.get("action") for x in m.slips_for("p", "prd", *a, vf=VF)]
 t("an action given files of secrets goes only by a slip that names one of them", g("secrets-push", "apply", False) == ["secrets-push"] and g("secrets-plan", "plan", False) == ["secrets-push"])
+t("not another apply that is given files, nor a plan given a file the named apply is not", g("other-push", "apply", False) == [] and g("big-plan", "plan", False) == [])
 os.unlink(os.path.join(m.ALLOW_DIR, "sp"))
 t("never by a slip for a commit or for another action", g("secrets-plan", "plan", False) == [] and g("secrets-push", "apply", False) == [])
+P5, e5 = m.parse_list(vb + "vaultfile p dev plan,push a/.env p.x\n")
+t("the refusal names the action that was asked for", m.slip_hint(P5["p"], "dev", "push", "apply", False) == " push" and m.slip_hint(P5["p"], "dev", "plan", "plan", False) == " plan")
+t("an action that takes a commit is given no files of secrets", m.parse_list(vb + "action p dep apply x {commit}\nvaultfile p dev dep a/.env p.x\n")[1])
+t("the role that sets secrets is known whatever its capitals", m.parse_list(tb + "azure p prd base devbox_secrets_PUSH " + RK + "\n")[1] and m.parse_list(tb + "azure p prd change devbox_secrets_push " + RK + "\n")[0]["p"]["azure"][0][2] == "Devbox Secrets Push")
+for n in os.listdir(m.ALLOW_DIR): os.unlink(os.path.join(m.ALLOW_DIR, n))
+a = slip(uses=1, name="held"); st = m.slip_take(a); a["made"] = 5; nb = slip(starts=0, name="newer"); 
+json.dump(dict({k: v for k, v in nb.items() if k != "path"}, made=9), open(nb["path"], "w"))
+t("a slip is not put back when a newer one of its kind was made meanwhile", not m.slip_back(a, st, time.time()))
 json.dump({"project": "p", "env": "prd", "expires": time.time() + 600, "boot": "b", "made": 0, "starts": 0, "uses": 0, "tip": C1}, open(os.path.join(m.ALLOW_DIR, "old"), "w"))
 json.dump({"project": "p", "env": "prd", "expires": time.time() + 600, "boot": "b", "made": 0, "starts": 0, "uses": 0, "commit": C1}, open(os.path.join(m.ALLOW_DIR, "old2"), "w"))
 m.slips()
