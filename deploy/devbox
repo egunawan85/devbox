@@ -11,7 +11,6 @@
 #   devbox [-p PROFILE] admin ssh         connect as the admin user (hardware security key: touch it)
 #   devbox [-p PROFILE] admin check [--console-ok]  prove each admin key logs in and reaches root; record it on the box
 #   devbox [-p PROFILE] up                ALL-IN-ONE: provision + configure + vault + load + toolchain
-#   devbox [-p PROFILE] admin login-lock [--undo]  only the Touch ID key logs in as the login user: its key list becomes a root-owned file
 #   devbox [-p PROFILE] admin lockout [--check | --undo]  the final step: take away the login user's sudo, docker and linked secret files (refuses until its conditions hold)
 #   devbox [-p PROFILE] configure [--host H] [--admin]  (re)install config on an existing box, as the login user; --admin adds the root-owned part
 #   devbox [-p PROFILE] admin configure   the root-owned part alone: system packages, the admin user, root-owned helpers
@@ -27,7 +26,6 @@
 #   devbox [-p PROFILE] vault refresh [proj]  load <proj> (exact or group prefix; all if omitted) + re-materialize live
 #   devbox [-p PROFILE] vault status      initialized / sealed?
 #   devbox [-p PROFILE] vault seal        close a locked vault now (it also seals itself AUTOSEAL_TTL after each unseal)
-#   devbox [-p PROFILE] vault migrate [--undo]  move the vault to its own locked user (backup first, every entry checked); --undo goes back
 #   devbox [-p PROFILE] vault allow <entry> [key...] [time]  let the box's commands use an entry (or keys) for 15m by default, 8h at most; Touch ID
 #   devbox [-p PROFILE] vault revoke [entry] | allowed | log [lines]  close what is allowed; show it; show the action log
 #   devbox [-p PROFILE] push <project> <env> [--confirm]  copy a listed project's values from the box's vault to its Azure Key Vault (plan first)
@@ -36,12 +34,17 @@
 #   devbox [-p PROFILE] deploy allow <project> <env> [commit | action] [time]  let one commit (the newest, if none is named) be planned and deployed to a touch env, or one action run (default 2h; Touch ID)
 #   devbox [-p PROFILE] deploy revoke [project [env]] | allowed | list | log [lines] | output [run] | stop [run]
 #   devbox [-p PROFILE] deploy setup <project> <env>  its repository key, Azure sign-ins and settings files, from the list's github, azure and settings lines
+#   devbox secrets init | open | close | status   the password-protected folder that holds the master copies (macOS)
+#   devbox [-p PROFILE] down [--yes]      destroy the box + firewall
+#
+# Rarely needed: one-time steps of the move to the locked setup, and the parts of
+# `deploy setup` one at a time (to renew one key, or to deliver one login again):
+#   devbox [-p PROFILE] admin login-lock [--undo]  only the Touch ID key logs in as the login user: its key list becomes a root-owned file
+#   devbox [-p PROFILE] vault migrate [--undo]  move the vault to its own locked user (backup first, every entry checked); --undo goes back
 #   devbox [-p PROFILE] deploy credential <project> <env> <base|change>  deliver that login folder to the box (root-only there)
 #   devbox [-p PROFILE] deploy azure-key <project> <env> <base|change> [renew] [app=<id> tenant=<id> [subscription=<id>]]  an Azure sign-in whose private key is made on the box and stays there
 #   devbox [-p PROFILE] deploy ssh-key <project> <env> <base|change> [renew] [host=<server>[:port] ...]  an SSH key likewise, and the servers it may trust
 #   devbox [-p PROFILE] deploy github-key <project> <env> <base|change> [write] [renew]  a key of its own for the project's repository (a GitHub deploy key), put there with your gh sign-in
-#   devbox secrets init | open | close | status   the password-protected folder that holds the master copies (macOS)
-#   devbox [-p PROFILE] down [--yes]      destroy the box + firewall
 #
 # Config: deploy/devbox.conf (default 'linux' profile) or deploy/targets/<profile>.conf.
 # DO token via doctl / DIGITALOCEAN_ACCESS_TOKEN; Azure via az login (subscription

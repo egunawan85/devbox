@@ -841,6 +841,21 @@ users have no use of the login user's home.
 - A slip names the commit you were shown, by its first line: it says nothing about what
   that commit holds. Whoever can put code on the branch decides what a deploy runs.
 
+**To look at again.** Known and left as they are for now:
+
+- A login with write access to the repository cannot change a protected branch, but it
+  can write the notes the orca kit keeps there (which build belongs to a commit, which
+  release an env runs, which commits passed the full check). A run in an open env could
+  change what a later run in a touch env trusts. A rule on the repository for who may
+  write those notes would close it; that is the project's or the kit's to add.
+- A private key made here is good for as long as its certificate (ten years by default)
+  and works from anywhere once copied. Only root on the box reads it; whoever controls
+  the box's cloud account can take a copy of its disk. `azure-key ... renew` replaces one.
+- Settings files that hold names and no secrets could live in the project's repository;
+  the `settings` lines and their delivery would then not be needed.
+- Keys that a project's own server setup put on its repository (one for each server)
+  may be left over from an earlier way of deploying. They are the project's to remove.
+
 ### Builds
 
 Where the toolchain installed Docker's rootless start script, each deploy user can have a
