@@ -70,12 +70,17 @@ secrets_open() {
   [ -d "$DEVBOX_SECRETS_ROOT" ] || return 1
   [ "$(stat -f %d "$DEVBOX_SECRETS_ROOT" 2>/dev/null)" != "$(stat -f %d "$(dirname "$DEVBOX_SECRETS_ROOT")" 2>/dev/null)" ]
 }
-# For commands that read the folder: refuse while it is closed. A profile whose home is
+# For commands that read the folder: open it first (at a terminal), or refuse. A profile whose home is
 # elsewhere (DEVBOX_HOME set in its conf) is not in the image, so it is left alone.
 secrets_need_open() {
   secrets_protected || return 0
   case "${DEVBOX_HOME:-$DEVBOX_SECRETS_ROOT}/" in "$DEVBOX_SECRETS_ROOT"/*) ;; *) return 0 ;; esac
-  secrets_open || die "the secrets folder is closed — open it first: $(basename "$0") secrets open"
+  if ! secrets_open; then
+    # At a terminal, ask for its password here; anything else is told how to open it.
+    [ -t 0 ] && [ -t 2 ] || die "the secrets folder is closed — open it first: $(basename "$0") secrets open"
+    log "the secrets folder is closed and this command reads it: opening it (its password)"
+    secrets_cmd_open
+  fi
   secrets_autoclose_arm   # in use: the countdown starts again
 }
 

@@ -1038,7 +1038,10 @@ vault_load() {
   ssh_box "$host" 'exit 0'   # pin host key; 'exit 0' is a no-op in both bash and PowerShell
   if vault_box_locked "$host"; then
     # Locked vault: the values go in through the vault admin key, not the login user.
-    vault_unsealed_locked "$host" || die "vault is sealed — run: $(basename "$0") vault unseal"
+    if ! vault_unsealed_locked "$host"; then
+      log "the vault is sealed: unsealing it first"
+      vault_unseal_locked "$host"
+    fi
     log "loading $f -> vault $VAULT_MOUNT/$proj on $host (locked vault)"
     vault_admin_begin "$host"
     printf '%s' "$json" | vault_admin "$host" load "$VAULT_MOUNT" "$proj" >/dev/null || die "load of $proj failed (see above)"

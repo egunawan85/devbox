@@ -669,7 +669,43 @@ EOF2
 # the Azure sign-in of each level, and the settings files. Each part asks before it changes
 # anything outside the box, and each is safe to run again. It installs the list on the box
 # first when the box's is older. `prune` also takes away Azure rights the list no longer names.
+# Setup signs this machine in to Azure when the list has `azure` lines to apply and az is
+# not signed in, and signs out again when it ends, however it ends. A sign-in that was
+# there already is left as it was found.
+_DEPLOY_AZ_HERE=0
+deploy_az_begin() { # project env
+  python3 -I "$SCRIPT_DIR/box/devbox-deploy" azure "$(deploy_list_file)" 2>/dev/null | awk -F'\t' -v p="$1" -v e="$2" '$1 == p && $2 == e { f = 1 } END { exit !f }' || return 0
+  command -v az >/dev/null 2>&1 || return 0
+  if az account get-access-token --query expiresOn -o tsv >/dev/null 2>&1; then
+    log "az is signed in on this machine already: setup leaves it signed in"
+    return 0
+  fi
+  [ -t 0 ] && [ -t 2 ] || return 0   # no terminal to sign in at: the Azure step says what to do
+  log "— signing in to Azure for this setup (az login); setup signs out when it ends"
+  _DEPLOY_AZ_HERE=1   # before the sign-in: one that is stopped half-way is signed out too
+  trap 'deploy_az_end; exit 130' INT TERM
+  az login --output none || { deploy_az_end; die "setup: the Azure sign-in did not go through"; }
+}
+deploy_az_end() {
+  [ "$_DEPLOY_AZ_HERE" = 1 ] || return 0
+  _DEPLOY_AZ_HERE=0
+  trap - INT TERM
+  if az logout >/dev/null 2>&1; then log "signed out of Azure on this machine"
+  else warn "could not sign out of Azure — run: az logout"; fi
+}
+
 deploy_setup() {
+  local rc=0
+  deploy_name_ok "${1:-}" && deploy_name_ok "${2:-}" || die "usage: $(basename "$0") deploy setup <project> <env> [prune]"
+  deploy_list >/dev/null || die "invalid deploy list (see above)"
+  deploy_az_begin "$1" "$2"
+  # Not `( ... ) || rc=$?`: inside such a list bash would stop honouring errexit.
+  set +e; ( set -e; deploy_setup_run "$@" ); rc=$?; set -e
+  deploy_az_end
+  return "$rc"
+}
+
+deploy_setup_run() {
   local project=${1:-} env=${2:-} prune=${3:-} rows level mode path master dir did=0 l host
   deploy_name_ok "$project" && deploy_name_ok "$env" && { [ $# -eq 2 ] || { [ $# -eq 3 ] && [ "$prune" = prune ]; }; } \
     || die "usage: $(basename "$0") deploy setup <project> <env> [prune]"

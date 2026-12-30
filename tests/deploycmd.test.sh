@@ -222,6 +222,19 @@ printf '#!/bin/sh\necho "<html>not an id</html>"\n' > "$FB/gh"
 s=$(PATH="$FB:$PATH" render deploy_commit https://github.com/example/example-web.git main abcdef1); rc=$?
 check "a short id that cannot be looked up is refused" '[ $rc -ne 0 ] && [ -z "$s" ]' "$s"
 rm -rf "$FB"
+FB=$(mktemp -d); printf '#!/bin/sh\necho "$*" >> "%s/calls"\nexit 0\n' "$FB" > "$FB/az"; chmod +x "$FB/az"
+printf 'azure example-web prd base Reader /subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/v\n' >> "$DH/deploy.list"
+s=$(PATH="$FB:$PATH" render deploy_az_begin example-web prd)
+check "setup leaves an Azure sign-in that was there already" 'has "$s" "leaves it signed in" && ! grep -q "^login" "$FB/calls"' "$s"
+printf '#!/bin/sh\necho "$*" >> "%s/calls"\nexit 1\n' "$FB" > "$FB/az"; : > "$FB/calls"
+s=$(PATH="$FB:$PATH" render deploy_az_begin example-web prd </dev/null)
+check "with no terminal it does not try to sign in" '! grep -q "^login" "$FB/calls" && ! has "$s" "signing in"' "$s"
+s=$(PATH="$FB:$PATH" render deploy_az_end)
+check "and signs out of nothing it did not sign in to" '! grep -q "^logout" "$FB/calls"' "$s"
+good; cp "$L" "$DH/deploy.list"
+s=$(PATH="$FB:$PATH" render deploy_az_begin example-web prd); : > "$FB/calls" 2>/dev/null || true
+check "a list with no azure lines asks nothing of az" '[ -z "$s" ]' "$s"
+rm -rf "$FB"
 s=$(render deploy_credential example-web prd admin); rc=$?
 check "an unknown login level is refused" '[ $rc -ne 0 ] && has "$s" "base|change"' "$s"
 s=$(render deploy_credential example-web prd full); rc=$?
