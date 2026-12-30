@@ -927,6 +927,10 @@ users have no use of the login user's home.
   the box's cloud account can take a copy of its disk. `azure-key ... renew` replaces one.
 - Settings files that hold names and no secrets could live in the project's repository;
   the `settings` lines and their delivery would then not be needed.
+- `values` on a `vaultfile` line is a bridge: it drops a .env's comments here because the
+  orca kit's push uploads such a file whole, and Key Vault refuses one over 25,600
+  characters. When the kit drops them itself (or says the file is too large), the word
+  comes off the lists, and the option can go.
 - `devbox deploy stop`, `output` and `list` are asked through the login user, whose shell
   could answer for them. A stop by the vault admin key would need a narrow way for that
   user to stop a run's units.
