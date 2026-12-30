@@ -384,8 +384,12 @@ EOF
 vault_box_locked() {
   local host=$1
   [ "$OS" = linux ] || return 1
+  # Once this machine has seen the box's vault locked it does not ask again: "not locked"
+  # would be the login user's answer, and would send the unseal key and the values to it.
   if [ -z "${_VAULT_LOCKED:-}" ]; then
-    if ssh_box "$host" 'test -f /etc/devbox/vault-locked' </dev/null 2>/dev/null; then _VAULT_LOCKED=1; else _VAULT_LOCKED=0; fi
+    if box_fact vault-locked "$host"; then _VAULT_LOCKED=1
+    elif ssh_box "$host" 'test -f /etc/devbox/vault-locked' </dev/null 2>/dev/null; then _VAULT_LOCKED=1; box_fact_set vault-locked "$host"
+    else _VAULT_LOCKED=0; fi
   fi
   [ "$_VAULT_LOCKED" = 1 ] || return 1
   vaultlock_enabled || die "this box's vault is locked, but $CONF names no vault admin key (VAULT_ADMIN_PUBKEY_FILE) — run: $(basename "$0") setup"
@@ -641,6 +645,7 @@ vault_migrate() {
   if [ "${1:-}" = --undo ]; then
     log "putting the vault on $host back as it was"
     vault_migrate_script undo | box_root "$host" || die "undo failed (see above)"
+    box_fact_unset vault-locked "$host"; _VAULT_LOCKED=0
     warn "the old vault is sealed — on this machine run: $(basename "$0") vault unseal"
     return
   fi
@@ -656,5 +661,6 @@ vault_migrate() {
   log "checking every entry and linked file against the fingerprints taken before the move"
   vault_migrate_script verify | box_root "$host" \
     || die "the check FAILED (see above). The old vault is untouched — go back with: $(basename "$0") vault migrate --undo"
+  box_fact_set vault-locked "$host"
   log "vault moved and verified. The old tokens and the old copy are still on the box — see 'old copies' in deploy/README.md before removing any."
 }

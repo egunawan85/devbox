@@ -88,6 +88,42 @@ EOT
 s=$(render install_test_prereqs 192.0.2.1)
 check "an unknown DOCKER_DEFAULT is refused" 'has "$s" "DOCKER_DEFAULT must be"'
 
+# Which way root work goes is decided on this machine, never by asking the box's login
+# user (whose shell would give the answer).
+echo "which way root work goes"
+way() { # $1 = extra conf lines, then env assignments and a command, run with box_root real
+  local extra=$1; shift
+  printf '%s\n' "$extra" | conf
+  HOME="$H" DEVBOX_CONF="$CONF" DEVBOX_PROFILE=example SCRIPT_DIR="$ROOT/deploy" bash -c '
+    set -euo pipefail
+    for l in common setup secretsdir vaultlock vaulthelper secretspush lockout loginlock; do . "$SCRIPT_DIR/lib/$l.sh"; done
+    DEVBOX_PROFILE=example; CONF=$DEVBOX_CONF; load_conf
+    ssh_box()   { echo "LOGIN_WAY $*"; cat >/dev/null; return "${LOGIN_RC:-0}"; }
+    admin_ssh() { echo "ADMIN_WAY $*"; cat >/dev/null; return "${ADMIN_RC:-0}"; }
+    "$@"' _ "$@" 2>&1
+}
+echo "ssh-ed25519 AAAAfakeadminblob0001 example@key" > "$H/.ssh/id_admin.pub"
+ADMINCONF="ADMIN_PUBKEY_FILES=\"$H/.ssh/id_admin.pub\""
+s=$(echo x | way "" box_root 192.0.2.1)
+check "a profile with no admin user goes through the login user" 'has "$s" "LOGIN_WAY" && ! has "$s" "ADMIN_WAY"'
+s=$(echo x | way "$ADMINCONF" box_root 192.0.2.1)
+check "a profile with one goes through the admin, and the login user is not asked" 'has "$s" "ADMIN_WAY" && ! has "$s" "LOGIN_WAY"'
+check "and this machine remembers it reached the box that way" '[ -f "$H/.config/devbox-state/example/admin.192.0.2.1" ]'
+rm -rf "$H/.config/devbox-state"
+s=$(echo x | ADMIN_RC=255 way "$ADMINCONF" box_root 192.0.2.1); rc=$?
+check "an admin login that fails is a failure, not a reason to use the login user" '[ $rc -ne 0 ] && ! has "$s" "LOGIN_WAY"'
+s=$(echo x | ADMIN_RC=255 BOX_ROOT_FIRST=1 way "$ADMINCONF" box_root 192.0.2.1)
+check "except on a first install, by the callers that make the admin user" 'has "$s" "LOGIN_WAY"'
+mkdir -p "$H/.config/devbox-state/example"; : > "$H/.config/devbox-state/example/admin.192.0.2.1"
+s=$(echo x | ADMIN_RC=255 BOX_ROOT_FIRST=1 way "$ADMINCONF" box_root 192.0.2.1); rc=$?
+check "and never once the admin has been reached before" '[ $rc -ne 0 ] && ! has "$s" "LOGIN_WAY"'
+VCONF="$ADMINCONF
+VAULT_ADMIN_PUBKEY_FILE=\"$H/.ssh/id_admin.pub\""
+: > "$H/.config/devbox-state/example/vault-locked.192.0.2.1"
+s=$(LOGIN_RC=1 way "$VCONF" vault_box_locked 192.0.2.1); rc=$?
+check "a vault this machine has seen locked is locked, whatever the box says now" '[ $rc -eq 0 ] && ! has "$s" "LOGIN_WAY"'
+rm -rf "$H/.config/devbox-state"
+
 echo
 echo "toolchain: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

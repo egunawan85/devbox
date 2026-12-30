@@ -42,7 +42,9 @@ LOG = "/var/log/devbox-vault/actions.log"
 SELF = "/usr/local/sbin/devbox-deploy"
 USERS_DIR = STATE + "/u"       # one locked user for each project, env and kind of run
 MAX_ALLOW = 8 * 3600
-MAX_STARTS = 3                # applies one slip may start before it is used up regardless
+MAX_STARTS = 3
+               # applies one slip may start before it is used up regardless
+MAX_RUN = 4 * 3600     # no step of a run goes on longer than this
 SLIP_GRACE = 60                # seconds: an apply that ran longer has used its slip, however it ended
 # The last folder holds links, made by configure, to tools the box has only as snaps
 # (pwsh): a snap's own starter needs to gain privileges, which a run may not.
@@ -280,18 +282,40 @@ def slip_for(project, env):
     return best
 
 
-def slip_write(a):
-    path = a.pop("path")
-    tmp = os.path.join(os.path.dirname(path), "." + os.path.basename(path))
+def slip_take(a):
+    """Take the slip out of the folder for the length of a run that may use it up: a run
+    that is killed, or outlives whoever started it, has then used it. -> who owned it."""
     try:
-        st = os.stat(path)
+        st = os.lstat(a["path"])
+        os.unlink(a["path"])
     except OSError:
         raise RuntimeError("the permission slip is gone (used, revoked or run out)")
-    with open(tmp, "w") as f:
-        json.dump(a, f)
-    os.chown(tmp, st.st_uid, st.st_gid) if os.geteuid() == 0 else None
+    return st
+
+
+def slip_back(a, st, since):
+    """Put a slip back, with one more start counted: the apply it was taken for ended
+    quickly, without success, and was not stopped. Not if it was revoked meanwhile."""
+    path = a["path"]
+    try:
+        if os.lstat(os.path.join(RUN, "lock", "%s.%s.revoked" % (a["project"], a["env"]))).st_mtime >= since:
+            return False
+    except OSError:
+        pass
+    if a["expires"] <= time.time() or a["starts"] >= MAX_STARTS:
+        return False
+    tmp = os.path.join(os.path.dirname(path), "." + os.path.basename(path))
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump({k: v for k, v in a.items() if k != "path"}, f)
+        if os.geteuid() == 0:
+            os.fchown(f.fileno(), st.st_uid, st.st_gid)
     os.rename(tmp, path)
-    a["path"] = path
+    return True
 
 
 def show_slips():
@@ -333,6 +357,17 @@ def do_revoke(actor, args):
     if len(args) > 2 or not all(NAME.match(x) for x in args):
         die("usage: revoke [project [env]]")
     n = 0
+    # A slip that a run has taken for an apply is not in the folder: the mark tells that
+    # run not to put it back.
+    try:
+        os.makedirs(os.path.join(RUN, "lock"), mode=0o700, exist_ok=True)
+        for name, pr in load_list().items():
+            for e in pr["envs"]:
+                if (not args or name == args[0]) and (len(args) < 2 or e == args[1]):
+                    with open(os.path.join(RUN, "lock", "%s.%s.revoked" % (name, e)), "w"):
+                        pass
+    except OSError:
+        pass
     for a in slips():
         if (not args or a["project"] == args[0]) and (len(args) < 2 or a["env"] == args[1]):
             try:
@@ -398,8 +433,10 @@ def copy_home(dirs, home):
 
 def give_tree(top, pw):
     """Hand the run's home, which root alone has written so far, to the run's user."""
-    for root, sub, files in os.walk(top):
-        for n in [root] + [os.path.join(root, f) for f in files]:
+    # Deepest first, the home itself last: until that last step it is root's and closed, so
+    # nothing of the user's can reach in and put a link where root is about to go.
+    for root, sub, files in os.walk(top, topdown=False):
+        for n in [os.path.join(root, f) for f in files] + [root]:
             os.lchown(n, pw.pw_uid, pw.pw_gid)
 
 
@@ -493,9 +530,12 @@ def docker_down(user):
 # ---- a run -----------------------------------------------------------------------------
 CHECKOUT = r'''
 set -eu
-if [ ! -d "$D/.git" ]; then rm -rf "$D"; git clone -q --no-checkout "$URL" "$D"; fi
+# A new copy every run: nothing an earlier run left in it (a hook, a setting, a file) is
+# there to run in this one.
+chmod -R u+rwX "$D" 2>/dev/null || true
+rm -rf "$D"
+git clone -q --no-checkout "$URL" "$D"
 cd "$D"
-git remote set-url origin "$URL"
 git fetch -q --prune --tags --force origin "+refs/heads/$BR:refs/remotes/origin/$BR"
 c=$(git rev-parse --verify -q "${COMMIT:-origin/$BR}^{commit}") || { echo "no such commit: ${COMMIT:-origin/$BR}" >&2; exit 3; }
 git merge-base --is-ancestor "$c" "origin/$BR" || { echo "commit $c is not on $BR" >&2; exit 3; }
@@ -541,25 +581,63 @@ class Out:
         self.write(("devbox-deploy: %s\n" % msg).encode())
 
 
-def run_unit(unit, user, cwd, envfile, argv, out, stdin=None):
+# The caller's Ctrl-C or a `kill`: counted here for the whole run, never an exception, so
+# the run always reaches its own clean-up. The first asks the step going on to stop, a
+# second kills it.
+STOP = {"n": 0, "unit": None}
+
+
+def on_stop(signum, frame):
+    STOP["n"] += 1
+    if STOP["unit"]:
+        subprocess.call(["/usr/bin/systemctl"] + (["kill", "--signal=KILL"] if STOP["n"] > 1 else ["stop", "--no-block"]) + [STOP["unit"]],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def stand_firm():
+    """Nothing the caller can send or set ends this command half way: signals a terminal
+    or sudo passes on are ignored (stopping is counted, above), and limits on file size,
+    processor time and memory that the caller's shell set are lifted."""
+    import resource
+    for name in ("SIGHUP", "SIGQUIT", "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIGUSR1", "SIGUSR2", "SIGPIPE",
+                 "SIGALRM", "SIGVTALRM", "SIGPROF", "SIGXCPU", "SIGXFSZ", "SIGWINCH"):
+        try:
+            signal.signal(getattr(signal, name), signal.SIG_IGN)
+        except (AttributeError, OSError, ValueError):
+            pass
+    signal.signal(signal.SIGINT, on_stop)
+    signal.signal(signal.SIGTERM, on_stop)
+    if os.geteuid() == 0:
+        inf = resource.RLIM_INFINITY
+        for name in ("RLIMIT_FSIZE", "RLIMIT_CPU", "RLIMIT_AS", "RLIMIT_DATA", "RLIMIT_NPROC"):
+            try:
+                resource.setrlimit(getattr(resource, name), (inf, inf))
+            except (AttributeError, OSError, ValueError):
+                pass
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (4096, 4096))
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        except (OSError, ValueError):
+            pass
+
+
+def run_unit(unit, user, cwd, envfile, argv, out, stdin=None, may_stop=True):
     """Run argv as `user` in a transient systemd unit, so that everything it started is
-    gone when it ends. -> exit status."""
+    gone when it ends. -> exit status. A step that may be stopped is not begun once the
+    caller has asked for a stop."""
+    if may_stop and STOP["n"]:
+        return (130, b"") if out is None else 130
     cmd = ["/usr/bin/systemd-run", "--quiet", "--wait", "--collect", "--pipe", "--unit", unit,
            "-p", "User=" + user, "-p", "Group=" + user, "-p", "WorkingDirectory=" + cwd,
            "-p", "EnvironmentFile=" + envfile, "-p", "UMask=0077",
            # A stop asks the command itself first and gives it time (a deploy script may have
            # a lock on a server to give back); whatever is left when it ends is killed.
-           "-p", "KillMode=mixed", "-p", "TimeoutStopSec=300",
+           "-p", "KillMode=mixed", "-p", "TimeoutStopSec=300", "-p", "RuntimeMaxSec=%d" % MAX_RUN,
            "-p", "NoNewPrivileges=yes", "--"] + argv
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
-    stop = {"n": 0}
-
-    def on_sig(signum, frame):
-        stop["n"] += 1
-        subprocess.call(["/usr/bin/systemctl"] + (["kill", "--signal=KILL"] if stop["n"] > 1 else ["stop", "--no-block"]) + [unit],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    old = [signal.signal(s, on_sig) for s in (signal.SIGINT, signal.SIGTERM)]
+    before = STOP["n"]
+    STOP["unit"] = unit if may_stop else None
     try:
         if stdin is not None:
             try:
@@ -581,8 +659,8 @@ def run_unit(unit, user, cwd, envfile, argv, out, stdin=None):
                 out.write(data)
         rc = p.wait()
     finally:
-        signal.signal(signal.SIGINT, old[0]); signal.signal(signal.SIGTERM, old[1])
-    if stop["n"] and rc == 0:
+        STOP["unit"] = None
+    if may_stop and STOP["n"] > before and rc == 0:
         rc = 130                  # stopped by the caller: never a success
     return (rc, captured) if out is None else rc
 
@@ -635,12 +713,13 @@ def cmd_run(actor, args):
     src = os.path.join(base, "work", "src")
     rid = "%s-%s" % (time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()), _secrets.token_hex(3))
     home = os.path.join(base, "run", rid)
-    envfile = os.path.join(RUN, "env", rid)
+    envfile = os.path.join(RUN, "env", "%s.%s" % (user, rid))
     unit = "devbox-deploy-%s" % rid
 
     # One run for a project and env at a time; and the slip is looked at under that lock,
     # so two runs cannot both go by one slip.
     os.makedirs(os.path.join(RUN, "lock"), mode=0o700, exist_ok=True)
+    os.makedirs(os.path.join(RUN, "env"), mode=0o700, exist_ok=True)
     lockf = open(os.path.join(RUN, "lock", "%s.%s" % (project, envn)), "w")
     try:
         fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -654,20 +733,60 @@ def cmd_run(actor, args):
             die("%s %s is a touch env: '%s' needs the operator's go-ahead first.\n"
                 "  On the operator's machine:  devbox deploy allow %s %s" % (project, envn, action, project, envn), 1)
 
+        if slip["expires"] <= time.time():
+            die("the permission slip for %s %s has run out" % (project, envn), 1)
+
+    # Nothing of an earlier run is left to meet this one. Under the lock no run of this
+    # project and env is going on, so whatever these users still have running or lying
+    # about was left by one that was killed or outlived its caller.
+    for u in {run_user(project, envn, k) for k in ("open", "gated")}:
+        try:
+            uid = pwd.getpwnam(u).pw_uid
+        except KeyError:
+            continue
+        docker_down(u)
+        for _ in range(20):
+            if subprocess.call(["/usr/bin/pkill", "-KILL", "-U", str(uid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) != 0:
+                break
+            time.sleep(0.25)
+        else:
+            die("%s still has processes running that will not end -- ask the operator" % u, 1)
+        ub = os.path.join(USERS_DIR, u)
+        try:
+            for n in os.listdir(os.path.join(ub, "run")):
+                shutil.rmtree(os.path.join(ub, "run", n), ignore_errors=True)
+            for n in os.listdir(os.path.join(RUN, "env")):
+                if n.startswith(u + "."):
+                    os.unlink(os.path.join(RUN, "env", n))
+        except OSError:
+            pass
+    if gated:
+        # A run under a slip starts from nothing at all: no copy of the project, no Docker
+        # images, containers or settings from the run before it. (Its parent is root's, so
+        # the folder cannot be swapped for a link while it is removed and made again.)
+        work = os.path.join(base, "work")
+        shutil.rmtree(work, ignore_errors=True)
+        try:
+            os.mkdir(work, 0o700)
+            os.lchown(work, pw.pw_uid, pw.pw_gid)
+        except OSError:
+            die("could not clear %s's work folder -- ask the operator" % user, 1)
+
     out = Out(os.path.join(OUT_DIR, rid + ".log"))
     log(actor, "deploy:" + action, what, given.get("commit", ""), "started %s as %s" % (rid, user))
     out.say("run %s: %s %s %s (as %s%s)" % (rid, project, envn, action, user, ", under a permission slip" if gated else ""))
-    rc, head, began, sock = 1, "", None, None
+    rc, head, began, sock, held, stopped = 1, "", None, None, None, False
     try:
         # The run's home: made and filled by root while it is root's alone, then handed
         # over. Its parent is root's, so nothing can be put in its place.
         os.mkdir(home, 0o700)
-        os.makedirs(os.path.join(RUN, "env"), mode=0o700, exist_ok=True)
+        os.mkdir(os.path.join(home, "tmp"), 0o700)   # the run's own, not the /tmp everyone shares
         dirs = cred_dirs(project, envn, level)
         copy_home(dirs, home)
         for kind, lvl in sorted(ssh_into_home(project, envn, level, home).items()):
             out.say("%s key: the %s %s %s login" % ("repository" if kind == "github" else "ssh", project, envn, lvl))
         env = {"HOME": home, "USER": user, "LOGNAME": user, "PATH": PATH, "LANG": "C.UTF-8",
+               "TMPDIR": os.path.join(home, "tmp"),
                "DEVBOX_DEPLOY": "1", "DEVBOX_DEPLOY_RUN": rid, "GIT_TERMINAL_PROMPT": "0",
                "GIT_AUTHOR_NAME": "devbox-deploy", "GIT_AUTHOR_EMAIL": "devbox-deploy@devbox.invalid",
                "GIT_COMMITTER_NAME": "devbox-deploy", "GIT_COMMITTER_EMAIL": "devbox-deploy@devbox.invalid"}
@@ -693,6 +812,11 @@ def cmd_run(actor, args):
         if sock:
             env["DOCKER_HOST"] = "unix://" + sock
         write_envfile(envfile, env)
+        if sock and not gated:
+            # Images are kept between runs that need no slip (a build is slow without
+            # them); containers, volumes and build leftovers of earlier runs are not.
+            run_unit(unit + "-dock", user, home, envfile, ["/bin/bash", "-c",
+                     'docker ps -aq | xargs -r docker rm -f; docker volume prune -af; docker builder prune -af; docker network prune -f'], None)
 
         # 1. this user's own copy of the project: its branch as the repository has it now
         co = dict(D=src, URL=p["url"], BR=p["branch"], COMMIT=given.get("commit", ""))
@@ -744,9 +868,15 @@ def cmd_run(actor, args):
         argv = [PLACE.sub(lambda m: given[m.group(1)], x) for x in words]
         if "/" in argv[0]:
             argv[0] = os.path.join(src, argv[0])
+        if STOP["n"]:
+            raise RuntimeError("stopped before the action began")
+        if slip is not None and slip["expires"] <= time.time():
+            raise RuntimeError("the permission slip ran out before the action began")
         if level == "apply" and slip is not None:
+            # Taken now and put back only if this apply ends quickly without success: a
+            # run that is killed, or goes on after its caller left, has used it.
             slip["starts"] += 1
-            slip_write(slip)
+            held = slip_take(slip)
         out.say("running: %s" % " ".join(argv))
         began = time.time()
         rc = run_unit(unit, user, src, envfile, argv, out)
@@ -759,10 +889,12 @@ def cmd_run(actor, args):
             os.unlink(mark)
             out.say("stopped on request (devbox-deploy stop)")
             rc = rc or 143        # a stopped run is never a success
+            stopped = True
+        stopped = stopped or STOP["n"] > 0
         # What the run left in its copy, removed by its own user in a unit of its own; with
         # it what the orca kit keeps in .git while it works (settings and secret values).
         if os.path.exists(envfile):
-            run_unit(unit + "-clean", user, os.path.join(base, "work"), envfile, ["/bin/bash", "-c", CLEAN, "clean", src], None)
+            run_unit(unit + "-clean", user, os.path.join(base, "work"), envfile, ["/bin/bash", "-c", CLEAN, "clean", src], None, may_stop=False)
         if sock:
             docker_down(user)
         try:
@@ -772,13 +904,16 @@ def cmd_run(actor, args):
         shutil.rmtree(home, ignore_errors=True)
     # A slip is for one apply. It is used up by one that succeeded, and by one that ran for
     # a while before it failed or was stopped: that one may have changed things already.
-    if level == "apply" and slip is not None and began is not None and (rc == 0 or time.time() - began >= SLIP_GRACE):
-        try:
-            os.unlink(slip["path"])
-        except OSError:
-            pass
-        if rc != 0:
-            out.say("the permission slip is used up: this apply ran for more than %d seconds before it ended" % SLIP_GRACE)
+    if held is not None:
+        back = False
+        if rc != 0 and not stopped and time.time() - began < SLIP_GRACE:
+            try:
+                back = slip_back(slip, held, began)
+            except OSError:
+                back = False
+        if rc != 0 and not back:
+            out.say("the permission slip is used up: this apply %s" % (
+                "was stopped" if stopped else "ran for more than %d seconds before it ended, or the slip ran out or was revoked" % SLIP_GRACE))
     log(actor, "deploy:" + action, what, head[:12], "ended %s: %d" % (rid, rc))
     out.say("run %s ended: %s" % (rid, "ok" if rc == 0 else "FAILED (%d)" % rc))
     return rc if 0 <= rc < 256 else 1
@@ -815,7 +950,11 @@ def cmd_stop(actor, args):
     log(actor, "deploy-stop", rid, "", "")
     with open(os.path.join(RUN, "lock", rid + ".stopped"), "w"):
         pass
-    subprocess.call(["/usr/bin/systemctl", "stop", "devbox-deploy-%s*" % rid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # Every step of the run but its clean-up, which must finish.
+    units = sorted({m.group(0) for m in re.finditer(r"devbox-deploy-%s[A-Za-z0-9-]*\.service" % re.escape(rid), got)})
+    units = [u for u in units if not u.endswith("-clean.service")]
+    if units:
+        subprocess.call(["/usr/bin/systemctl", "stop"] + units, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     print("stopped run %s" % rid)
     return 0
 
@@ -864,6 +1003,7 @@ def main():
     login, op = load_conf()
     role, actor = who(login, op)
     os.umask(0o077)
+    stand_firm()
     if role == "op":
         table = {"op-allow": op_allow, "op-revoke": do_revoke, "op-status": lambda a, b: show_slips()}
         if cmd in table:
@@ -891,3 +1031,5 @@ if __name__ == "__main__":
         sys.exit(main())
     except KeyboardInterrupt:
         sys.exit(130)
+    except BrokenPipeError:
+        sys.exit(0)

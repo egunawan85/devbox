@@ -346,14 +346,23 @@ def cmd_match(actor, args):
                 die("that is too long to compare")
             if b.endswith(b"\n"):
                 b = b[:-1]
+        # Counted as a wrong guess before the comparison, and taken off again if it was
+        # right: whatever stops this command half way, the guess has been counted.
+        def keep(rows):
+            data = json.dumps(rows).encode()
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, data)
+            os.ftruncate(fd, len(data))
+            os.fsync(fd)
+        keep(wrong + [[now, i] for i in ids])
+        log(actor, "match", entry, label, "tried")
         same = hmac.compare_digest(a, b)
         a = b = None
-        if not same:
-            wrong += [[now, i] for i in ids]
-            os.lseek(fd, 0, os.SEEK_SET)
-            os.ftruncate(fd, 0)
-            os.write(fd, json.dumps(wrong).encode())
-            os.fsync(fd)
+        if same:
+            try:
+                keep(wrong)
+            except OSError:
+                pass
         log(actor, "match", entry, label, "yes" if same else "no")
         print("yes" if same else "no")
         return 0 if same else 1
@@ -375,6 +384,8 @@ def allowances():
     except OSError:
         return out
     for n in names:
+        if n.startswith("."):
+            continue      # one being written
         p = os.path.join(ALLOW_DIR, n)
         try:
             with open(p) as f:
@@ -706,11 +717,31 @@ def cmd_run(actor, args):
     return code if code >= 0 else 128 - code
 
 
+def stand_firm():
+    """Limits the caller's shell set on file size, processor time and memory do not reach
+    this command: with them a write (the log, a count of wrong guesses) could be made to
+    fail at a moment of the caller's choosing."""
+    import resource, signal
+    for name in ("SIGXFSZ", "SIGXCPU"):
+        try:
+            signal.signal(getattr(signal, name), signal.SIG_IGN)
+        except (AttributeError, OSError, ValueError):
+            pass
+    if os.geteuid() == 0:
+        inf = resource.RLIM_INFINITY
+        for name in ("RLIMIT_FSIZE", "RLIMIT_CPU", "RLIMIT_AS", "RLIMIT_DATA"):
+            try:
+                resource.setrlimit(getattr(resource, name), (inf, inf))
+            except (AttributeError, OSError, ValueError):
+                pass
+
+
 def main():
     args = sys.argv[1:]
     cmd = args[0] if args else ""
     role, actor = who()
     os.umask(0o077)
+    stand_firm()
     login_cmds = {"check": cmd_check, "match": cmd_match, "run": cmd_run,
                   "status": cmd_status, "revoke": do_revoke}
     op_cmds = {"op-allow": op_allow, "op-revoke": do_revoke, "op-status": cmd_status}

@@ -552,22 +552,52 @@ admin_ssh_with() {
   [ -n "$ids" ] || die "no admin key files found ($pubs) — run '$(basename "$0") setup'"
   # shellcheck disable=SC2086
   "$bin" -a -p "$SSH_PORT" -o IdentitiesOnly=yes -o IdentityAgent=none \
-      -o StrictHostKeyChecking=yes -o ConnectTimeout=15 $ids "$ADMIN_USER@$host" "$@"
+      -o StrictHostKeyChecking=yes -o ConnectTimeout=15 ${ADMIN_SSH_SHARE:-} $ids "$ADMIN_USER@$host" "$@"
 }
 admin_ssh() { admin_ssh_with "$ADMIN_PUBKEY_FILES" "$@"; }
 
-# box_root HOST — run the script on stdin as root on the box. While the login user still
-# has passwordless sudo it goes that way (no touch needed, and the only way in before the
-# admin exists); once it does not, it goes in as the admin. The script travels over the
+# What this machine has learnt about a box and does not ask it again: a file per fact,
+# outside the protected folder so that it is there whether or not that is open. Which way
+# root work goes, and whether the vault is locked, are answered from here: asked of the
+# box, the answer would come from the login user's own shell, which is the user these
+# locks are against.
+box_fact_file() { printf '%s/%s/%s.%s' "${DEVBOX_STATE:-$HOME/.config/devbox-state}" "$DEVBOX_PROFILE" "$1" "$2"; }
+box_fact() { [ -f "$(box_fact_file "$1" "$2")" ]; }
+box_fact_set() { local f; f=$(box_fact_file "$1" "$2"); mkdir -p "$(dirname "$f")" && : > "$f"; }
+box_fact_unset() { rm -f "$(box_fact_file "$1" "$2")"; }
+
+# box_root HOST — run the script on stdin as root on the box. The script travels over the
 # SSH connection and is never a file on the box.
+#   - A profile with no admin user: through the login user's sudo (there is no other way).
+#   - A profile with one: as the admin, with the security key, always. Never through the
+#     login user because the box says its sudo still works: that answer is the login
+#     user's to give, and the script may carry logins. All the calls of one devbox run
+#     share a connection, so a run asks for one touch.
+#   - The one exception is the first install (BOX_ROOT_FIRST=1, set by the two callers
+#     that make the admin user and carry no secrets): while this machine has never
+#     reached the box as the admin, and the admin's login is refused, it goes through the
+#     login user.
+#   - DEVBOX_ROOT_VIA_LOGIN=1 forces the login user's way, for a box whose login user
+#     still has sudo. Never set it for a box that has been locked out.
 box_root() {
-  local host=$1
-  if ssh_box "$host" 'sudo -n true' </dev/null >/dev/null 2>&1; then
+  local host=$1 script rc
+  if ! admin_enabled || [ "${DEVBOX_ROOT_VIA_LOGIN:-}" = 1 ]; then
     ssh_box "$host" 'sudo bash -s'
-  else
-    log "root on $host goes through '$ADMIN_USER' — have a security key plugged in, and touch it when it blinks"
-    admin_ssh "$host" 'sudo bash -s'
+    return
   fi
+  script=$(cat)
+  [ -n "${_BOX_ROOT_SAID:-}" ] || log "root on $host goes through '$ADMIN_USER' — have a security key plugged in, and touch it when it blinks"
+  _BOX_ROOT_SAID=1
+  rc=0
+  printf '%s\n' "$script" | ADMIN_SSH_SHARE="-o ControlMaster=auto -o ControlPath=$HOME/.ssh/dbr-$$-%C -o ControlPersist=30" \
+    admin_ssh "$host" 'sudo bash -s' || rc=$?
+  if [ "$rc" = 255 ] && [ "${BOX_ROOT_FIRST:-}" = 1 ] && ! box_fact admin "$host"; then
+    log "'$ADMIN_USER' cannot log in to $host yet (a first install): going through '$DEVBOX_USER' this once"
+    printf '%s\n' "$script" | ssh_box "$host" 'sudo bash -s'
+    return
+  fi
+  [ "$rc" != 0 ] || box_fact_set admin "$host"
+  return "$rc"
 }
 
 # `devbox admin configure` — the root-owned part of configure, on its own (see

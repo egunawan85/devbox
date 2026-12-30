@@ -507,7 +507,7 @@ admin_configure() {
   local host=$1 script
   script=$(admin_root_script) || exit 1
   log "configuring the root-owned part on $host (system packages$(admin_enabled && printf ", admin user '%s'" "$ADMIN_USER"))"
-  printf '%s\n' "$script" | box_root "$host" \
+  printf '%s\n' "$script" | BOX_ROOT_FIRST=1 box_root "$host" \
     || die "the root-owned part failed on $host (see above) — the login user's own setup is untouched"
 }
 # True when the box's recorded fingerprint is not what admin_configure would send now.
@@ -849,7 +849,7 @@ install_test_prereqs() {
   local host=$1
   docker_default
   log "installing test prerequisites on $host (Docker Engine + buildx, a rootless daemon for $DEVBOX_USER, Playwright Chromium libs, AppArmor userns grant)"
-  toolchain_root_script | box_root "$host" || die "the root part of the toolchain failed on $host (see above)"
+  toolchain_root_script | BOX_ROOT_FIRST=1 box_root "$host" || die "the root part of the toolchain failed on $host (see above)"
   # Verify in a NEW login: group membership and sshd's DOCKER_HOST are both decided at
   # login, so the shared login is closed first and this is what the next session gets.
   login_close "$host"

@@ -250,12 +250,20 @@ running `devbox setup` and `devbox configure` again.
 | You are changing | Command | You need |
 |---|---|---|
 | Repo, Claude config, shell setup — things in `eddyg`'s home | `devbox configure` | nothing |
-| System packages (Azure CLI), `ghost`'s keys and login rules, root-owned files | `devbox admin configure` | today nothing; a touch of the YubiKey once `eddyg` has no sudo |
+| System packages (Azure CLI), `ghost`'s keys and login rules, root-owned files | `devbox admin configure` | a touch of the YubiKey (nothing on the very first install, before `ghost` exists) |
 | Both | `devbox configure --admin` (what `devbox up` and `devbox setup --configure` run) | as above |
 
 The root-owned part is one script, sent over the SSH connection and run as root — never
-a file on the box. While `eddyg` still has passwordless sudo it goes in that way (which
-is also how `ghost` is created the first time); once it does not, it goes in as `ghost`.
+a file on the box. On a profile that names an admin key it goes in as `ghost`, with a
+touch of the key, always: your machine never asks the box whether `eddyg`'s sudo still
+works, because the answer would come from `eddyg`'s own shell, and the script may carry
+logins. (All the root steps of one `devbox` command share a connection, so a command asks
+for one touch.) The one time it goes through `eddyg` is the first install, which is how
+`ghost` is created: only while your machine has never reached the box as `ghost`, and
+only for the two scripts that carry no secrets. What your machine has learnt about a box
+(that it reached it as the admin, that its vault is locked) is kept in
+`~/.config/devbox-state/<profile>/`. `DEVBOX_ROOT_VIA_LOGIN=1` forces `eddyg`'s way, for
+a box whose login user still has sudo; never set it for a box that has been locked out.
 It ends by recording its own fingerprint in `/etc/devbox/admin-configure.sha256`. Plain
 `devbox configure` compares that with what it would send now and tells you to run
 `devbox admin configure` only when the box is behind — so you are not asked for the key
@@ -446,7 +454,12 @@ the lock-out until it is moved:
 
 **Not covered, and worth knowing**
 
-- The check is a list of known doors, not a proof that there are no others.
+- The check is a list of known doors, not a proof that there are no others. It looks for
+  containers left on the system Docker daemon and for set-user-id programs in the login
+  user's reach, and ends the login user's processes. It cannot find everything a session
+  that once had root could have left behind (a changed system file, a key added for
+  root, a service of its own). If an untrusted session had root on the box before the
+  lock-out, the sure answer is a new box, not a check.
 - A command run under an allowance can still leak the value it was given.
 - The box's old vault tokens are moved away, not revoked, and the vault has not been
   rekeyed. A provider snapshot taken before a rekey still holds usable data.
@@ -624,17 +637,18 @@ What a run does:
 1. Looks the project, env and action up in the list. A caller supplies only the named
    values the action's command has a place for (`commit=…`, `release=…`). No flags, no
    environment variables: a caller cannot pass `--skip-backup` or `DEPLOY_PREFLIGHT=…`.
-2. Takes its **own copy** of the project from the project's repository: the project's
-   branch as the repository has it now. It never runs a file from the login user's
+2. Takes its **own copy** of the project from the project's repository, new every run: the
+   project's branch as the repository has it now. It never runs a file from the login user's
    checkout. A `commit=` must be on that branch; it is handed to the command, and the
    copy stays at the branch's newest commit (a deploy script that checks its checkout
    against the branch, as the orca kit's does, expects that).
 3. Places the run's logins: environment values, files for the run's home (an SSH key),
    settings files in the copy. Only those of this project, env and level.
 4. Runs the action as a locked user, in a unit of its own, so everything it started is
-   gone when it ends. The run goes on if the caller's connection drops; its output is kept
-   (`devbox-deploy output`), and `devbox-deploy stop <run>` ends it. A stopped run is
-   never a success: it does not use up a permission slip. A stop asks the command itself first
+   gone when it ends. The run goes on if the caller's connection drops or its terminal
+   closes; its output is kept (`devbox-deploy output`), and `devbox-deploy stop <run>` or
+   Ctrl-C ends it. A stopped run is never a success, and a stopped apply has used its
+   permission slip (it may have changed things already). A stop asks the command itself first
    and gives it five minutes (a deploy script may hold a lock on a server that it has to
    give back); what is left when it ends is killed.
 5. Removes the run's home, its environment file and the settings files. Writes the start
@@ -658,20 +672,28 @@ devbox deploy allow example-web prd 30m
 devbox deploy allowed | revoke [project [env]]
 ```
 
-One slip covers one project and env, a limited time (at most 8 hours), and one successful
-apply. An apply that fails within its first minute leaves it in place, up to three starts;
-one that ran longer has used it, however it ended (it may have changed things already). A
-reboot removes every slip.
+One slip covers one project and env, a limited time (at most 8 hours), and one apply. The
+slip is taken when an apply begins. It is put back, up to three starts, only if that apply
+fails within its first minute and was not stopped; one that ran longer, was stopped, or
+whose command was killed has used it (it may have changed things already). A slip that
+runs out or is revoked while an apply is going on is not put back. A reboot removes every
+slip. A slip names the project and env, not the action: any plan or apply action in the
+list can be run under it, with any values.
 Because the slip is made ahead of time, you can give the go-ahead and walk away.
 
 Each project and env has a locked user of its own (`opd-…`; `devbox configure --admin`
 names them), and a touch env has two: one for runs under a slip, one for the rest. None
 can read another's files or processes. So one project's code cannot reach another
 project's logins, dev code cannot reach prd's, and a run that needed no slip (a prd status)
-cannot reach what a slip-covered run was given. What a user keeps between runs — its copy
-of the project, its Docker images — is seen only by later runs of the same project, env and
-kind. Each user's home belongs to root; the user writes only in `work/` there, where root
-never writes.
+cannot reach what a slip-covered run was given. A run under a slip starts from nothing:
+its user's whole `work/` folder (the copy of the project, Docker images and containers,
+settings) is removed first, so what ran under one slip leaves nothing to run under the
+next. A run that needs no slip keeps only its Docker images (a build is slow without
+them); its copy of the project is new, and containers, volumes and build leftovers of
+earlier runs are removed. Before any run, whatever its users still have running or lying
+about from a run that was killed is ended and removed. Each run has a temporary folder of
+its own (`TMPDIR`, in its home), not the `/tmp` everyone shares. Each user's home belongs
+to root; the user writes only in `work/` there.
 
 ### The list
 

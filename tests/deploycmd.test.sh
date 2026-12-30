@@ -90,6 +90,36 @@ d = tempfile.mkdtemp(); f = os.path.join(d, "e")
 m.write_envfile(f, {"A": 'x"y\\z', "GH": "$TOKEN"})
 s = open(f).read()
 t("the environment file is private and quoted", oct(os.stat(f).st_mode & 0o777) == "0o600" and 'A="x\\"y\\\\z"' in s and 'GH="$TOKEN"' in s)
+# the run's home is handed over deepest first, the home itself last
+h = os.path.join(d, "home"); os.makedirs(os.path.join(h, ".ssh")); open(os.path.join(h, ".ssh", "k"), "w").close()
+order = []
+real = os.lchown; os.lchown = lambda n, u, g: order.append(n)
+class PW: pw_uid = 1; pw_gid = 1
+m.give_tree(h, PW); os.lchown = real
+t("the run's home is handed over last, after everything in it", order[-1] == h and order.index(os.path.join(h, ".ssh", "k")) < order.index(os.path.join(h, ".ssh")) < order.index(h))
+# a slip is taken for an apply, and put back only when that is safe
+import json, time
+m.RUN = os.path.join(d, "run"); m.ALLOW_DIR = os.path.join(d, "allow"); os.makedirs(os.path.join(m.RUN, "lock")); os.makedirs(m.ALLOW_DIR)
+def slip(expires=None, starts=1):
+    path = os.path.join(m.ALLOW_DIR, "s1")
+    a = {"project": "p", "env": "prd", "expires": expires or time.time() + 600, "boot": "b", "made": 0, "starts": starts}
+    json.dump(a, open(path, "w")); a["path"] = path
+    return a
+a = slip(); st = m.slip_take(a)
+t("a slip taken for an apply is out of the folder", not os.path.exists(a["path"]))
+t("it is put back after a quick failure, with the start counted", m.slip_back(a, st, time.time()) and json.load(open(a["path"]))["starts"] == 1)
+a = slip(); st = m.slip_take(a); open(os.path.join(m.RUN, "lock", "p.prd.revoked"), "w").close()
+t("not if it was revoked meanwhile", not m.slip_back(a, st, time.time() - 5) and not os.path.exists(a["path"]))
+os.unlink(os.path.join(m.RUN, "lock", "p.prd.revoked"))
+a = slip(starts=m.MAX_STARTS); st = m.slip_take(a)
+t("nor when its starts are used", not m.slip_back(a, st, time.time()))
+a = slip(expires=time.time() + 600); st = m.slip_take(a); a["expires"] = time.time() - 1
+t("nor when it has run out", not m.slip_back(a, st, time.time()))
+a = slip(); st = m.slip_take(a); os.symlink(os.path.join(d, "elsewhere"), os.path.join(m.ALLOW_DIR, ".s1"))
+t("a link left where it is written is not followed", m.slip_back(a, st, time.time()) and not os.path.exists(os.path.join(d, "elsewhere")))
+src = open(os.environ["SRC"]).read()
+t("every run takes a new copy of the project", 'rm -rf "$D"\ngit clone' in src)
+t("signals a terminal can send do not end the command half way", all(x in src for x in ("SIGHUP", "SIGQUIT", "SIGTSTP", "RLIMIT_FSIZE")))
 PYT
 )
 while IFS= read -r line; do

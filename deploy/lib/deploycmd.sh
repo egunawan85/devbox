@@ -622,7 +622,14 @@ deploy_setup() {
   for level in $(printf '%s\n' "$rows" | awk -F'\t' '$1 == "settings" { print $4 }' | sort -u); do
     secrets_need_open
     dir="$(deploy_cred_root)/$project/$env/$level"
-    rm -rf "$dir/repo"
+    # The links setup made before are taken away and made again; a real file someone put
+    # there by hand is theirs, and is not removed without their saying so.
+    if [ -d "$dir/repo" ]; then
+      [ -z "$(find "$dir/repo" -type f -print -quit)" ] \
+        || die "setup: $dir/repo holds real files, not links setup made — move them to the secrets folder and name them in 'settings' lines, or remove them"
+      find "$dir/repo" -type l -delete
+      find "$dir/repo" -depth -type d -empty -delete
+    fi
     while IFS=$'\t' read -r _ _ _ l path master; do
       [ "$l" = "$level" ] || continue
       [ -f "$DEVBOX_HOME/$master" ] || die "setup: no such file $DEVBOX_HOME/$master (named by a settings line)"

@@ -58,7 +58,8 @@ MARK=/etc/devbox/locked-out
 HOMEDIR=$(getent passwd "$LOGIN" | cut -d: -f6)
 ROOTGROUPS="sudo docker lxd adm disk"
 FWDCONF=/etc/ssh/sshd_config.d/97-devbox-login-noforward.conf
-as_login() { runuser -u "$LOGIN" -- "$@"; }
+# Never with this script's own input: what the login user runs could read the rest of it away.
+as_login() { runuser -u "$LOGIN" -- "$@" </dev/null; }
 
 # Files that root (or the admin) runs or obeys, which the login user could edit.
 editable_by_login() {
@@ -67,7 +68,8 @@ editable_by_login() {
            /var/spool/cron /etc/sudoers.d /etc/devbox /etc/ssh /etc/profile.d /usr/local/sbin /usr/local/bin \
            /usr/local/lib/devbox /root; do
     [ -e "$d" ] || continue
-    find "$d" -maxdepth 2 ! -type l \( -user "$LOGIN" -o -perm -0002 \) 2>/dev/null
+    # (The login user's own crontab is its own: cron runs it as that user, not as root.)
+    find "$d" -maxdepth 2 ! -type l ! -path "/var/spool/cron/crontabs/$LOGIN" \( -user "$LOGIN" -o -perm -0002 \) 2>/dev/null
     find "$d" -maxdepth 2 -type l \( -lname "$HOMEDIR/*" -o -lname '/tmp/*' -o -lname '/dev/shm/*' \) 2>/dev/null
   done
   for f in /etc/sudoers /etc/crontab /etc/ld.so.preload /etc/environment /etc/passwd /etc/shadow /etc/group; do
@@ -204,13 +206,21 @@ need "/etc/sudoers itself does not name $LOGIN"          '! grep -Eq "^[[:space:
 e=$(editable_by_login | sort -u)
 if [ -z "$e" ]; then echo "  ok    nothing that root runs is a file $LOGIN can edit"
 else echo "  STOP  root runs or obeys files $LOGIN can edit:"; printf '%s\n' "$e" | sed 's/^/          /'; refuse=$((refuse+1)); fi
+# Ways back to root that were opened while the login user still had it. Not all of them can
+# be seen (see the README: a box an untrusted session had root on is rebuilt, not checked).
+need "no container is left on the system Docker daemon" \
+     '! command -v docker >/dev/null 2>&1 || ! [ -S /var/run/docker.sock ] || [ -z "$(docker -H unix:///var/run/docker.sock ps -aq 2>/dev/null)" ]' \
+     "a container started with the box's files or its Docker socket inside is root for whoever can reach it, and comes back after a restart. Remove them all as the admin: docker -H unix:///var/run/docker.sock rm -f \$(docker -H unix:///var/run/docker.sock ps -aq)"
+need "no program in $LOGIN's reach runs as root or another user" \
+     '[ -z "$(find "$HOMEDIR" /tmp /var/tmp /dev/shm -xdev -type f -perm /6000 ! -user "$LOGIN" 2>/dev/null | head -1)" ]' \
+     "a set-user-id program left in $HOMEDIR, /tmp, /var/tmp or /dev/shm is a way back. Find them: find $HOMEDIR /tmp /var/tmp /dev/shm -xdev -type f -perm /6000 ! -user $LOGIN"
 need "you confirm: every project deploys through the locked deploy command" '[ "$DEPLOYS_OK" = 1 ]' \
      "after this, $LOGIN cannot deploy with its own sudo or docker. When that is true for every project, add --deploys-confirmed"
 need "you confirm: tests run without the docker group"   '[ "$DOCKER_OK" = 1 ]' \
      "after this, $LOGIN cannot reach the system docker daemon. Its own rootless daemon is the answer: set DOCKER_DEFAULT=rootless in the profile, run toolchain, run your tests. When they pass that way, add --tests-without-docker"
 if [ "$KEEP_FWD" != 1 ]; then
   need "the box reaches its repository without your forwarded agent" \
-       'as_login env -u SSH_AUTH_SOCK GIT_SSH_COMMAND="ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" git ls-remote "$REPO_URL" HEAD' \
+       'as_login env -u SSH_AUTH_SOCK GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_SSH_COMMAND="ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" git -c protocol.ext.allow=never ls-remote "$REPO_URL" HEAD' \
        "give the box's own key ($HOMEDIR/.ssh/id_ed25519.pub) read access to the repository (a deploy key), or add --keep-agent-forwarding"
 fi
 [ "$refuse" -eq 0 ] || { echo "lockout: $refuse thing(s) stand in the way -- nothing was changed" >&2; exit 1; }
@@ -263,7 +273,16 @@ echo "lockout: checking that $LOGIN is locked out"
 if verify; then
   # A running process keeps the groups it started with: end them all.
   loginctl terminate-user "$LOGIN" >/dev/null 2>&1 || true
-  pkill -KILL -u "$LOGIN" >/dev/null 2>&1 || true
+  n=0
+  while pkill -KILL -u "$LOGIN" >/dev/null 2>&1; do
+    n=$((n + 1)); [ "$n" -lt 40 ] || break
+    sleep 0.25
+  done
+  if pgrep -u "$LOGIN" >/dev/null 2>&1; then
+    echo "lockout: $LOGIN is locked out, but some of its processes will not end, and they keep the groups they started with." >&2
+    echo "         Restart the box now (as the admin: sudo reboot), then run: devbox admin lockout --check" >&2
+    exit 1
+  fi
   echo "lockout: done -- $LOGIN is locked out, and its running sessions were ended."
   echo "         The way back: devbox admin lockout --undo   (as the admin, or from the provider's console)"
 else
@@ -308,5 +327,8 @@ lockout_cmd() {
     [ "$answer" = "$DROPLET_NAME" ] || die "not done"
   fi
   log "going in as '$ADMIN_USER' — have a security key plugged in, and touch it when it blinks"
-  lockout_script "$mode" | admin_ssh "$host" 'sudo bash -s'
+  lockout_script "$mode" | admin_ssh "$host" 'sudo bash -s' || return 1
+  # From here this machine never asks the box's login user which way root work goes, or
+  # whether the vault is locked (common.sh, box_root; vaultlock.sh, vault_box_locked).
+  if [ "$mode" != undo ]; then box_fact_set admin "$host"; box_fact_set vault-locked "$host"; fi
 }
