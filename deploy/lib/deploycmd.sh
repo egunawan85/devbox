@@ -234,23 +234,78 @@ EOF2
 # ---- operator side -----------------------------------------------------------------
 deploy_name_ok() { case "$1" in ''|[!A-Za-z0-9]*|*[!A-Za-z0-9._-]*) return 1 ;; esac; }
 
-# devbox deploy allow <project> <env> [time] — time is 90s, 15m or 2h; default 2h, most 8h.
+# The newest commit on a project's branch (or the full id of the one named), with its
+# first line where GitHub can be asked: "<40 hex> <first line>". Asked from this machine,
+# with the operator's own sign-in — never through the box, whose answer the login user
+# could shape.
+deploy_commit() { # url branch [commit]
+  local url=$1 branch=$2 want=${3:-} repo out
+  case "$url" in
+    git@github.com:*|https://github.com/*|ssh://git@github.com/*)
+      repo=${url#git@github.com:}; repo=${repo#https://github.com/}; repo=${repo#ssh://git@github.com/}; repo=${repo%.git}
+      if command -v gh >/dev/null 2>&1; then
+        out=$(gh api "repos/$repo/commits/${want:-$branch}" --jq '.sha + " " + (.commit.message | split("\n")[0])' 2>/dev/null) || out=
+        if printf '%s' "$out" | grep -Eq '^[0-9a-f]{40}( .*)?$'; then printf '%s\n' "$out"; return 0; fi
+      fi ;;
+  esac
+  if [ -n "$want" ]; then
+    [ "${#want}" = 40 ] || return 1
+    printf '%s\n' "$want"; return 0
+  fi
+  out=$(git ls-remote "$url" "refs/heads/$branch" 2>/dev/null | awk 'NR==1{print $1}') || out=
+  [ "${#out}" = 40 ] || return 1
+  printf '%s\n' "$out"
+}
+
+# devbox deploy allow <project> <env> [commit | action] [time]
+#   no commit or action: the newest commit on the project's branch, as GitHub has it now.
+#   A slip for a commit covers plan and up to two applies of that commit; a slip for an
+#   action (one that takes no commit, e.g. rollback) covers one run of it.
+#   time is 90s, 15m or 2h; default 2h, most 8h.
 deploy_allow() {
-  local project=${1:-} env=${2:-} t=${3:-2h} secs n unit host until
-  deploy_name_ok "$project" && deploy_name_ok "$env" || die "usage: $(basename "$0") deploy allow <project> <env> [time, e.g. 30m or 2h]"
+  local project=${1:-} env=${2:-} t=2h secs n unit host until x commit= action= line url branch got id subject what
+  local usage="usage: $(basename "$0") deploy allow <project> <env> [commit | action] [time, e.g. 30m or 2h]"
+  deploy_name_ok "$project" && deploy_name_ok "$env" || die "$usage"
+  shift 2
+  [ $# -le 2 ] || die "$usage"
+  for x in "$@"; do
+    if printf '%s' "$x" | grep -Eq '^[0-9]+[smh]$'; then t=$x
+    elif printf '%s' "$x" | grep -Eq '^[0-9a-f]{7,40}$'; then commit=$x
+    elif deploy_name_ok "$x"; then action=$x
+    else die "$usage"; fi
+  done
+  [ -z "$commit" ] || [ -z "$action" ] || die "allow: name a commit or an action, not both"
   n=${t%[smh]}; unit=${t#"$n"}
-  case "$n" in ''|*[!0-9]*) die "allow: bad time '$t' (use 90s, 15m or 2h)" ;; esac
-  case "$unit" in s) secs=$n ;; m) secs=$((n * 60)) ;; h) secs=$((n * 3600)) ;; *) die "allow: bad time '$t' (use 90s, 15m or 2h)" ;; esac
+  case "$unit" in s) secs=$n ;; m) secs=$((n * 60)) ;; h) secs=$((n * 3600)) ;; esac
   [ "$secs" -ge 1 ] && [ "$secs" -le 28800 ] || die "allow: the time must be between 1 second and 8 hours"
+  if [ -n "$action" ]; then
+    what="action=$action"
+  else
+    line=$(deploy_list | awk -v p="$project" '$1 == "project" && $2 == p { print $3, ($4 == "" || $4 ~ /^#/ ? "main" : $4); exit }') || die "invalid deploy list (see above)"
+    [ -n "$line" ] || die "allow: '$project' is not in the deploy list"
+    url=${line% *}; branch=${line##* }
+    got=$(deploy_commit "$url" "$branch" "$commit") \
+      || die "allow: could not find ${commit:+commit $commit of }${commit:-the newest commit on $branch of} $url from this machine (sign in with gh, or name the commit by its full id)"
+    id=${got%% *}; subject=; [ "$got" = "$id" ] || subject=${got#* }
+    what="commit=$id"
+  fi
   host=$(vaulthelper_host) || exit 1
   until=$(date -v "+${secs}S" '+%H:%M' 2>/dev/null || date -d "+${secs} seconds" '+%H:%M' 2>/dev/null || echo "?")
   {
     echo "Request, for box '$DROPLET_NAME' ($host):"
-    echo "  let '$DEVBOX_USER' run ONE deploy of '$project' to '$env'"
+    if [ -n "$action" ]; then
+      echo "  let '$DEVBOX_USER' run '$action' on '$project' '$env', ONCE"
+    else
+      echo "  let '$DEVBOX_USER' plan and deploy '$project' to '$env', this commit only:"
+      echo "    ${id:0:12}  ${subject:-(first line not known: GitHub was not asked)}"
+      [ -n "$commit" ] || echo "    (the newest on $branch now)"
+      echo "  a deploy that fails may be tried again once; nothing else is covered"
+    fi
     echo "  within $t (until about $until), or until the box restarts or you revoke it"
     echo "Confirm with the vault admin key (Touch ID)…"
   } >&2
-  VAULT_ADMIN_FRESH=1 vault_admin "$host" deploy-allow "$project" "$env" "$secs" </dev/null || die "allow failed (see above) — nothing was allowed"
+  VAULT_ADMIN_FRESH=1 vault_admin "$host" deploy-allow "$project" "$env" "$secs" "$what" </dev/null \
+    || die "allow failed (see above) — nothing was allowed. (A box whose devbox-deploy is older than this machine's refuses: devbox configure --admin)"
 }
 
 # The two sets of logins: `base`, which every run of that project and env gets, and
@@ -650,7 +705,7 @@ cmd_deploy() {
   load_conf
   local sub=${1:-} host a
   case "$sub" in
-    ''|-*|help) die "usage: $(basename "$0") deploy <project> <env> <action> [name=value ...] | allow <project> <env> [time] | revoke [project [env]] | allowed | list | log [lines] | output [run] | stop [run] | credential <project> <env> <base|change> | azure-key <project> <env> <base|change> [renew] [app=<id> tenant=<id> [subscription=<id>]] | ssh-key <project> <env> <base|change> [renew] [host=<server>[:port] ...]" ;;
+    ''|-*|help) die "usage: $(basename "$0") deploy <project> <env> <action> [name=value ...] | allow <project> <env> [commit | action] [time] | revoke [project [env]] | allowed | list | log [lines] | output [run] | stop [run] | credential <project> <env> <base|change> | azure-key <project> <env> <base|change> [renew] [app=<id> tenant=<id> [subscription=<id>]] | ssh-key <project> <env> <base|change> [renew] [host=<server>[:port] ...]" ;;
     allow)      shift; deploy_allow "$@"; return ;;
     credential) shift; secrets_need_open; deploy_credential "$@"; return ;;
     azure-key)  shift; deploy_azure_key "$@"; return ;;

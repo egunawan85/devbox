@@ -647,8 +647,8 @@ What a run does:
 4. Runs the action as a locked user, in a unit of its own, so everything it started is
    gone when it ends. The run goes on if the caller's connection drops or its terminal
    closes; its output is kept (`devbox-deploy output`), and `devbox-deploy stop <run>` or
-   Ctrl-C ends it. A stopped run is never a success, and a stopped apply has used its
-   permission slip (it may have changed things already). A stop asks the command itself first
+   Ctrl-C ends it. A stopped run is never a success, and a stopped apply counts as
+   one use of its permission slip (it may have changed things already). A stop asks the command itself first
    and gives it five minutes (a deploy script may hold a lock on a server that it has to
    give back); what is left when it ends is killed.
 5. Removes the run's home, its environment file and the settings files. Writes the start
@@ -661,24 +661,37 @@ Each env is `open` or `touch`, and each action has a level:
 | Level | Meant for | Logins it gets | In a touch env |
 |---|---|---|---|
 | `read` | status, logs | `base` | runs without asking |
-| `plan` | a plan that already needs real logins | `base` + `change` | needs a live slip; does not use it up |
-| `apply` | deploy, rollback | `base` + `change` | needs a live slip; a successful run uses it up |
+| `plan` | a plan that already needs real logins | `base` + `change` | needs a live slip; does not use it |
+| `apply` | deploy, rollback | `base` + `change` | needs a live slip that covers it; each run uses it once |
 
 A slip is made on your machine, with the vault admin key (a touch):
 
 ```
-devbox deploy allow example-web prd        one deploy of example-web to prd, within 2 hours
+devbox deploy allow example-web prd            the newest commit on the branch, within 2 hours
+devbox deploy allow example-web prd 1a2b3c4    that commit
+devbox deploy allow example-web prd rollback   one run of an action that takes no commit
 devbox deploy allow example-web prd 30m
 devbox deploy allowed | revoke [project [env]]
 ```
 
-One slip covers one project and env, a limited time (at most 8 hours), and one apply. The
-slip is taken when an apply begins. It is put back, up to three starts, only if that apply
-fails within its first minute and was not stopped; one that ran longer, was stopped, or
-whose command was killed has used it (it may have changed things already). A slip that
-runs out or is revoked while an apply is going on is not put back. A reboot removes every
-slip. A slip names the project and env, not the action: any plan or apply action in the
-list can be run under it, with any values.
+A slip is for one project and env, a limited time (at most 8 hours), and one of two things:
+
+- **A commit.** Your machine asks GitHub (with your own sign-in, never through the box)
+  for the newest commit on the project's branch, and shows its id and first line before
+  the touch. The slip covers the actions that take a commit (plan, deploy), for that
+  commit only, and two applies of it: a deploy that failed part-way can be tried again
+  without a second touch. A commit pushed after the touch is not covered.
+- **An action** that takes no commit and changes things (a rollback, clearing a lock):
+  one run of it, with any values.
+
+Either kind also covers a plan action that takes no commit (a verify, a rollback plan):
+those change nothing.
+
+The slip is taken out when an apply begins and put back when it ends, counted. An apply
+that fails within its first minute and was not stopped is a failed start (three at most)
+and not a use; any other, however it ended, is a use. A slip is not put back when its
+uses are spent, when it ran out or was revoked while the apply was going on, or when the
+command was killed. A reboot removes every slip.
 Because the slip is made ahead of time, you can give the go-ahead and walk away.
 
 Each project and env has a locked user of its own (`opd-…`; `devbox configure --admin`
@@ -821,8 +834,8 @@ users have no use of the login user's home.
 - **It is no barrier while the login user still holds logins of its own** that reach the
   same places (a cloud sign-in, a repository token, an SSH key), or has sudo or docker.
   Moving a project here is finished when those are gone.
-- A run inside a slip's window deploys whatever is on the branch then; the slip does not
-  name a commit.
+- A slip names the commit you were shown, by its first line: it says nothing about what
+  that commit holds. Whoever can put code on the branch decides what a deploy runs.
 
 ### Builds
 

@@ -33,7 +33,7 @@
 #   devbox [-p PROFILE] push <project> <env> [--confirm]  copy a listed project's values from the box's vault to its Azure Key Vault (plan first)
 #   devbox [-p PROFILE] push credential   deliver the Azure login that secrets-push uses
 #   devbox [-p PROFILE] deploy <project> <env> <action> [name=value ...]  run a listed action (deploy, rollback, status …) on the box, as its locked deploy user
-#   devbox [-p PROFILE] deploy allow <project> <env> [time]  let ONE deploy to a touch env go ahead (default 2h; Touch ID)
+#   devbox [-p PROFILE] deploy allow <project> <env> [commit | action] [time]  let one commit (the newest, if none is named) be planned and deployed to a touch env, or one action run (default 2h; Touch ID)
 #   devbox [-p PROFILE] deploy revoke [project [env]] | allowed | list | log [lines] | output [run] | stop [run]
 #   devbox [-p PROFILE] deploy setup <project> <env>  its repository key, Azure sign-ins and settings files, from the list's github, azure and settings lines
 #   devbox [-p PROFILE] deploy credential <project> <env> <base|change>  deliver that login folder to the box (root-only there)
