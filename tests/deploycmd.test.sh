@@ -117,6 +117,15 @@ t("one stored only as values is refused, with what to do", "devbox vault refresh
 t("so is one the vault does not have, and a damaged one", "has no entry" in raises("p.zz") and "damaged" in raises("p.d"))
 t("a file kept beside values that are newer than it is refused", "older than its values" in raises("p.e"))
 t("an entry that is a file itself is not passed over for an old one beside it", m.vault_file("secret", "p.f")[0] == b"new\n")
+store["p.g"] = ({"B": "two words", "A": "1", "N": 5}, T1)
+t("asked for as values, a .env is its names and values and nothing else", m.vault_file("secret", "p.g", True) == (b"B=two words\nA=1\nN=5\n", ["two words", "1", "5"]))
+try:
+    m.vault_file("secret", "p.a", True); wf = ""
+except RuntimeError as e:
+    wf = str(e)
+t("a whole file has no values to give", "whole file" in wf)
+P4, e4 = m.parse_list(vb + "vaultfile p dev plan a/.env p.x values\n")
+t("a vaultfile line may end in values, and in nothing else", not e4 and P4["p"]["vaultfiles"][0][5] is True and m.parse_list(vb + "vaultfile p dev plan a/.env p.x raw\n")[1])
 t("times are compared as times, not as text", m._when("2026-12-30T10:00:00.5Z") > m._when("2026-12-30T10:00:00.123456789Z"))
 tb = "project p git@github.com:e/p.git\nenv p prd touch\naction p s read x\n"
 RK = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg/providers/Microsoft.KeyVault/vaults/kv"

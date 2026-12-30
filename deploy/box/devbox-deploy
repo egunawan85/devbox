@@ -149,13 +149,16 @@ def parse_list(text):
         elif kind == "vaultfile":
             # A file of secrets, taken from the box's vault when a run of the named
             # action begins and written into that run's copy: for no other action.
-            acts = a[2].split(",") if len(a) == 5 else []
-            if len(a) != 5 or a[1] not in p["envs"] or not acts or not all(NAME.match(x) for x in acts) or not NAME.match(a[4]):
-                err(n, "needs: vaultfile <project> <env> <action[,action...]> <path in the project> <vault entry>   (the env listed above it)"); continue
+            # A last word `values` asks for a .env as the vault's values, one NAME=value
+            # a line and nothing else (no comments): the file a session's link shows.
+            acts = a[2].split(",") if len(a) in (5, 6) else []
+            if len(a) not in (5, 6) or a[1] not in p["envs"] or not acts or not all(NAME.match(x) for x in acts) or not NAME.match(a[4]) \
+                    or (len(a) == 6 and a[5] != "values"):
+                err(n, "needs: vaultfile <project> <env> <action[,action...]> <path in the project> <vault entry> [values]   (the env listed above it)"); continue
             if not plain_path(a[3]) or a[3].split("/")[0] == ".git":
                 err(n, "the path is plain and relative (no .., no leading /)"); continue
             for x in acts:
-                p["vaultfiles"].append((a[1], x, a[3], a[4], n))
+                p["vaultfiles"].append((a[1], x, a[3], a[4], n, len(a) == 6))
         else:
             if len(a) < 4 or not NAME.match(a[1]) or a[2] not in LEVELS:
                 err(n, "needs: action <project> <name> read|plan|apply <command ...>"); continue
@@ -174,7 +177,7 @@ def parse_list(text):
             # `base` goes to every run, the ones that need no slip included.
             if role == PUSH_ROLE and level == "base" and p["envs"].get(e) == "touch":
                 errs.append("project %s: in a touch env (%s) the role that sets secrets goes on the change login, not base" % (name, e))
-        for e, act, path, entry, n in p["vaultfiles"]:
+        for e, act, path, entry, n, _ in p["vaultfiles"]:
             # Never for a read action: in a touch env those run without a slip.
             if act not in p["actions"] or p["actions"][act][0] == "read":
                 err(n, "a vaultfile names a plan or apply action of its project (%s is not one)" % act)
@@ -401,7 +404,7 @@ def _when(t):
     return (m.group(1), (m.group(2) or "").ljust(9, "0")) if m else None
 
 
-def vault_file(mount, entry):
+def vault_file(mount, entry, values=False):
     """-> (a vault entry as the file the operator keeps, to the byte; the values in it
     that a run's output must not show). A file that is not a .env is stored whole. A
     .env is stored as its values, with the file itself beside it under <entry>.__raw__
@@ -412,6 +415,13 @@ def vault_file(mount, entry):
     if d is None:
         raise RuntimeError("the vault has no entry %s%s" % (entry, again))
     src, vals = d, []
+    if values:
+        # As the login user's session script writes a .env from the same entry: the
+        # vault's order (by name), NAME=value, a line each.
+        if isinstance(d.get("__file__"), str):
+            raise RuntimeError("the vault holds %s as a whole file: it has no values to write out (drop `values` from its vaultfile line)" % entry)
+        text = "".join("%s=%s\n" % (k, v if isinstance(v, str) else json.dumps(v)) for k, v in d.items())
+        return text.encode(), [str(v) for v in d.values() if v is not None]
     if not isinstance(d.get("__file__"), str):
         vals = [str(v) for v in d.values() if v is not None]
         src, rat = vault_entry(mount, entry + ".__raw__")
@@ -1168,10 +1178,10 @@ def cmd_run(actor, args):
 
         # 2b. the files of secrets this action is given from the box's vault. Written by
         #     the run's user like the settings files; the clean-up at the end removes them.
-        for e, act, path, entry, _ in p["vaultfiles"]:
+        for e, act, path, entry, _, as_values in p["vaultfiles"]:
             if e != envn or act != action:
                 continue
-            data, vals = vault_file(MOUNT, entry)
+            data, vals = vault_file(MOUNT, entry, as_values)
             hidden += vals
             gave = True
             log(actor, "deploy-vaultfile", what, entry[:64], rid)
@@ -1272,7 +1282,7 @@ def cmd_list(actor, args):
         for a in sorted(p["actions"]):
             level, words = p["actions"][a]
             vals = " ".join("%s=..." % k for k in places(words) if k not in ("env", "project"))
-            vf = len({(e, path) for e, act, path, _, _ in p["vaultfiles"] if act == a})
+            vf = len({(x[0], x[2]) for x in p["vaultfiles"] if x[1] == a})
             print("  action:  %-10s %-5s  devbox-deploy %s <env> %s %s%s" % (a, level, name, a, vals, "   (given %d file(s) from the vault)" % vf if vf else ""))
     return 0
 

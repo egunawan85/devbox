@@ -832,6 +832,10 @@ azure     example-web prd change Devbox_Secrets_Push /subscriptions/<id>/resourc
   stores a `.env` as its values, for a session's linked file, and beside them the file
   itself; entries loaded before this need one more `refresh`. A file that is older than
   the values it stands beside is refused, so an old one is never pushed in silence.
+- A last word `values` on the line asks for a `.env` as its values and nothing else: one
+  `NAME=value` a line, no comments, the same file a session's link shows. For a file
+  that is pushed whole as one Key Vault secret and is too large with its comments (a
+  secret holds 25,600 characters at most).
 - `Devbox_Secrets_Push` is a role of this tool's own: read a vault's details, read its
   secrets and set them (a new value over an old one included), and nothing that deletes
   one. `deploy setup` makes it in the subscription the first time a list names it, and
