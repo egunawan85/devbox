@@ -580,14 +580,18 @@ box_fact_unset() { rm -f "$(box_fact_file "$1" "$2")"; }
 #   - DEVBOX_ROOT_VIA_LOGIN=1 forces the login user's way, for a box whose login user
 #     still has sudo. Never set it for a box that has been locked out.
 box_root() {
-  local host=$1 script rc
+  local host=$1 script rc said
   if ! admin_enabled || [ "${DEVBOX_ROOT_VIA_LOGIN:-}" = 1 ]; then
     ssh_box "$host" 'sudo bash -s'
     return
   fi
   script=$(cat)
-  [ -n "${_BOX_ROOT_SAID:-}" ] || log "root on $host goes through '$ADMIN_USER' — have a security key plugged in, and touch it when it blinks"
-  _BOX_ROOT_SAID=1
+  # Said once per devbox command. A file, not a variable: callers run in subshells,
+  # and $$ is the same in all of them. An old file (a reused
+  # process number) does not count.
+  said="${TMPDIR:-/tmp}/devbox-root-said.$$.$host"
+  [ -n "$(find "$said" -mmin -10 2>/dev/null)" ] || log "root on $host goes through '$ADMIN_USER' — have a security key plugged in, and touch it when it blinks"
+  : >"$said" 2>/dev/null || true
   rc=0
   printf '%s\n' "$script" | ADMIN_SSH_SHARE="-o ControlMaster=auto -o ControlPath=$HOME/.ssh/dbr-$$-%C -o ControlPersist=30" \
     admin_ssh "$host" 'sudo bash -s' || rc=$?
