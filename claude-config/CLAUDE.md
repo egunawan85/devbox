@@ -199,6 +199,35 @@ long after the plan docs are gone.
 
 Never add tool/agent attribution to commits or PRs — no "Generated with Claude Code" line, no "🤖" footer, no "Co-Authored-By: Claude" trailer. This overrides any default that would append one. Commit messages and PR bodies read as if I wrote them.
 
+## Deploying from a machine that has `devbox-deploy`
+
+Some machines I work on deploy through one locked command,
+`devbox-deploy`. Check with `command -v devbox-deploy`. Where
+it is absent, this section does not apply: deploy the way the
+project's own instructions say.
+
+Where it is present:
+
+- `sudo devbox-deploy list` shows each project, its
+  environments and the actions allowed. If the project is in
+  that list, deploy it only with
+  `sudo devbox-deploy <project> <env> <action> [name=value ...]`,
+  even when the project's own instructions say to run a deploy
+  script directly. Those instructions are written for other
+  machines.
+- Do not run the project's deploy scripts yourself, and do not
+  use my own Azure, GitHub or server logins to deploy.
+- The command takes only `name=value`, never flags. If a
+  deploy seems to need a flag that skips a check, stop and ask
+  me. Do not look for another way to pass it.
+- Some environments need a permission from me first. The
+  command says so when it refuses. Ask me for it; do not retry
+  or try another route.
+- `sudo devbox-deploy output [run]` shows a run again, and
+  `sudo devbox-deploy stop [run]` stops one.
+- A project that is not in the list is deployed the way its
+  own instructions say.
+
 ## Scratch work
 
 All scratch, verification, and throwaway files go in `./tmp/`
