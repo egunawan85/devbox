@@ -23,14 +23,16 @@ change it, its list or its logins.
     project's code cannot reach another's logins, and a run that needed no slip cannot
     reach what a slip-covered run was given.
   - A run gets only the logins of its own project, env and level (base, or base + change):
-    environment values, files for its home, and settings files placed in the copy.
+    environment values, files for its home, and settings files placed in the copy. An
+    action the list names in a `vaultfile` line is also given those files of secrets,
+    from the box's vault, for that run.
   - Every run, refusal and slip is a line in the action log.
 
 WHAT IT CANNOT PREVENT: the command comes from the project's branch. Whoever can put code
 on that branch decides what runs with these logins -- at once in an open env; in a touch
 env, once the operator has made a slip for the branch with that code on it.
 """
-import fcntl, hashlib, json, os, pwd, re, secrets as _secrets, shutil, signal, subprocess, sys, time
+import base64, fcntl, hashlib, http.client, json, os, pwd, re, secrets as _secrets, shutil, signal, socket, subprocess, sys, time
 
 CONF = "/etc/devbox/deploy/conf.json"
 LIST = "/etc/devbox/deploy/list"
@@ -99,10 +101,10 @@ def parse_list(text):
                 err(n, "bad repository url"); continue
             if not BRANCH.match(br) or ".." in br:
                 err(n, "bad branch name"); continue
-            P[a[0]] = {"url": a[1], "branch": br, "envs": {}, "actions": {}, "azure": [], "github": [], "settings": []}
+            P[a[0]] = {"url": a[1], "branch": br, "envs": {}, "actions": {}, "azure": [], "github": [], "settings": [], "vaultfiles": []}
             continue
-        if kind not in ("env", "action", "azure", "github", "settings"):
-            err(n, "unknown line (project | env | action | azure | github | settings)"); continue
+        if kind not in ("env", "action", "azure", "github", "settings", "vaultfile"):
+            err(n, "unknown line (project | env | action | azure | github | settings | vaultfile)"); continue
         if not a or a[0] not in P:
             err(n, "names a project that has no 'project' line above it"); continue
         p = P[a[0]]
@@ -137,6 +139,16 @@ def parse_list(text):
             if not all(RELPATH.match(x) and ".." not in x.split("/") for x in a[3:]) or a[3].split("/")[0] == ".git":
                 err(n, "both paths are plain and relative (no .., no leading /)"); continue
             p["settings"].append((a[1], LOGINS[a[2]], a[3], a[4]))
+        elif kind == "vaultfile":
+            # A file of secrets, taken from the box's vault when a run of the named
+            # action begins and written into that run's copy: for no other action.
+            acts = a[2].split(",") if len(a) == 5 else []
+            if len(a) != 5 or a[1] not in p["envs"] or not acts or not all(NAME.match(x) for x in acts) or not NAME.match(a[4]):
+                err(n, "needs: vaultfile <project> <env> <action[,action...]> <path in the project> <vault entry>   (the env listed above it)"); continue
+            if not RELPATH.match(a[3]) or ".." in a[3].split("/") or a[3].split("/")[0] == ".git":
+                err(n, "the path is plain and relative (no .., no leading /)"); continue
+            for x in acts:
+                p["vaultfiles"].append((a[1], x, a[3], a[4], n))
         else:
             if len(a) < 4 or not NAME.match(a[1]) or a[2] not in LEVELS:
                 err(n, "needs: action <project> <name> read|plan|apply <command ...>"); continue
@@ -151,6 +163,10 @@ def parse_list(text):
                 err(n, "a place for a value is written {name}"); continue
             p["actions"][a[1]] = (a[2], words)
     for name, p in sorted(P.items()):
+        for e, act, path, entry, n in p["vaultfiles"]:
+            # Never for a read action: in a touch env those run without a slip.
+            if act not in p["actions"] or p["actions"][act][0] == "read":
+                err(n, "a vaultfile names a plan or apply action of its project (%s is not one)" % act)
         if not p["envs"]:
             errs.append("project %s has no env" % name)
         if not p["actions"]:
@@ -204,10 +220,16 @@ def places(words):
 
 
 # ---- who is asking, and the log ------------------------------------------------------
+MOUNT = "secret"
+
+
 def load_conf():
+    global MOUNT
     try:
         with open(CONF) as f:
             c = json.load(f)
+        if NAME.match(str(c.get("mount", ""))):
+            MOUNT = c["mount"]
         return c["login"], c["op"]
     except Exception:
         die("not set up on this box -- run: devbox configure --admin", 1)
@@ -309,6 +331,60 @@ def slips_for(project, env, action, level, takes_commit, commit=None):
         if ok:
             out.append(a)
     return sorted(out, key=lambda a: a["expires"])
+
+
+# ---- the box's vault, read as root ------------------------------------------------------
+BAO_SOCK = "/run/devbox-bao/bao.sock"
+BAO_TOKEN = "/var/lib/devbox-vaultop/app-token"
+
+
+class _Unix(http.client.HTTPConnection):
+    def connect(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(10)
+        s.connect(BAO_SOCK)
+        self.sock = s
+
+
+def vault_entry(mount, entry):
+    """-> the entry's values, or None when the vault has no such entry."""
+    try:
+        with open(BAO_TOKEN) as f:
+            tok = f.read().strip()
+        c = _Unix("bao")
+        c.request("GET", "/v1/%s/data/%s" % (mount, entry), headers={"X-Vault-Token": tok})
+        r = c.getresponse()
+        body = r.read()
+        c.close()
+    except OSError:
+        raise RuntimeError("cannot reach the box's vault -- is it unsealed? On the operator's machine: devbox vault unseal")
+    if r.status == 503:
+        raise RuntimeError("the vault is sealed -- on the operator's machine: devbox vault unseal")
+    if r.status == 404:
+        return None
+    if r.status != 200:
+        raise RuntimeError("the vault answered %d" % r.status)
+    try:
+        d = json.loads(body).get("data", {}).get("data")
+    except ValueError:
+        d = None
+    return d if isinstance(d, dict) else None
+
+
+def vault_file(mount, entry):
+    """A vault entry as the file the operator keeps: to the byte. A file that is not a
+    .env is stored whole; a .env is stored as its values, with the file itself beside
+    it under <entry>.__raw__ (devbox vault refresh puts both)."""
+    for name in (entry + ".__raw__", entry):
+        d = vault_entry(mount, name)
+        if d is not None and isinstance(d.get("__file__"), str):
+            try:
+                return base64.b64decode(d["__file__"], validate=True)
+            except ValueError:
+                raise RuntimeError("the vault's entry %s is damaged -- on the operator's machine: devbox vault refresh" % name)
+        if name == entry:
+            raise RuntimeError("the vault %s -- on the operator's machine: devbox vault refresh <project>"
+                               % ("has no entry %s" % entry if d is None else "holds %s as separate values, not yet as the file itself" % entry))
 
 
 def revoke_mark(project, env):
@@ -957,6 +1033,21 @@ def cmd_run(actor, args):
                         raise RuntimeError("could not write settings file %s" % path)
                     out.say("settings file: %s" % path)
 
+        # 2b. the files of secrets this action is given from the box's vault. Written by
+        #     the run's user like the settings files; the clean-up at the end removes them.
+        for e, act, path, entry, _ in p["vaultfiles"]:
+            if e != envn or act != action:
+                continue
+            data = vault_file(MOUNT, entry)
+            wr = 'set -eu; umask 077; mkdir -p "$(dirname "$1")"; rm -f "$1"; cat > "$1"'
+            st, got = run_unit("%s-vf%d" % (unit, n), user, src, envfile, ["/bin/bash", "-c", wr, "write", path], None, stdin=data)
+            n += 1
+            data = None
+            if st != 0:
+                out.write(got)
+                raise RuntimeError("could not write %s" % path)
+            out.say("file from the vault: %s" % path)
+
         # 3. the Azure sign-in, if this project, env and level has a key: into the run's
         #    own home, which is removed when the run ends
         if az:
@@ -1042,7 +1133,8 @@ def cmd_list(actor, args):
         for a in sorted(p["actions"]):
             level, words = p["actions"][a]
             vals = " ".join("%s=..." % k for k in places(words) if k not in ("env", "project"))
-            print("  action:  %-10s %-5s  devbox-deploy %s <env> %s %s" % (a, level, name, a, vals))
+            vf = len({(e, path) for e, act, path, _, _ in p["vaultfiles"] if act == a})
+            print("  action:  %-10s %-5s  devbox-deploy %s <env> %s %s%s" % (a, level, name, a, vals, "   (given %d file(s) from the vault)" % vf if vf else ""))
     return 0
 
 

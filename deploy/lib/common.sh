@@ -1058,6 +1058,13 @@ vault_load() {
     log "loading $f -> vault $VAULT_MOUNT/$proj on $host (locked vault)"
     vault_admin_begin "$host"
     printf '%s' "$json" | vault_admin "$host" load "$VAULT_MOUNT" "$proj" >/dev/null || die "load of $proj failed (see above)"
+    # A .env is stored as its values, which is what a session's linked file is made
+    # from. The file itself goes in beside it, to the byte, for what has to hand the
+    # file on as the operator wrote it (a `vaultfile` line of the deploy list).
+    case "$f" in *.env)
+      jq -n --arg c "$(base64 < "$f" | tr -d '\n')" '{__file__: $c}' \
+        | vault_admin "$host" load "$VAULT_MOUNT" "$proj.__raw__" >/dev/null || die "load of $proj (the file itself) failed (see above)" ;;
+    esac
     return
   fi
   # Friendly pre-check: a sealed vault would otherwise give a raw 503 (L1).

@@ -97,6 +97,21 @@ real = os.lchown; os.lchown = lambda n, u, g: order.append(n)
 class PW: pw_uid = 1; pw_gid = 1
 m.give_tree(h, PW); os.lchown = real
 t("the run's home is handed over last, after everything in it", order[-1] == h and order.index(os.path.join(h, ".ssh", "k")) < order.index(os.path.join(h, ".ssh")) < order.index(h))
+# files of secrets from the vault: for named plan and apply actions only
+vb = base + "action p plan plan x\naction p push apply x --confirm\n"
+P3, e3 = m.parse_list(vb + "vaultfile p dev plan,push deploy/secrets/dev/.env p.deploy.secrets.dev\n")
+t("a vaultfile line gives a vault entry to the actions it names", not e3 and [r[:4] for r in P3["p"]["vaultfiles"]] == [("dev", "plan", "deploy/secrets/dev/.env", "p.deploy.secrets.dev"), ("dev", "push", "deploy/secrets/dev/.env", "p.deploy.secrets.dev")])
+t("never to a read action, nor to one that is not listed", all(m.parse_list(vb + "vaultfile p dev %s a/b p.x\n" % x)[1] for x in ("s", "nosuch")))
+t("its path stays inside the copy", all(m.parse_list(vb + "vaultfile p dev plan %s p.x\n" % x)[1] for x in ("../x", "/etc/x", ".git/config")))
+store = {"p.a": {"__file__": "aGVsbG8K"}, "p.b": {"K": "v"}, "p.b.__raw__": {"__file__": "Sz12ICMgYQo="}, "p.c": {"K": "v"}, "p.d": {"__file__": "@@"}}
+m.vault_entry = lambda mount, entry: store.get(entry)
+def raises(entry):
+    try: m.vault_file("secret", entry)
+    except RuntimeError as e: return str(e)
+t("a stored file comes back to the byte", m.vault_file("secret", "p.a") == b"hello\n")
+t("a .env comes back as the file the operator wrote, not as its values", m.vault_file("secret", "p.b") == b"K=v # a\n")
+t("one stored only as values is refused, with what to do", "devbox vault refresh" in raises("p.c") and "separate values" in raises("p.c"))
+t("so is one the vault does not have, and a damaged one", "has no entry" in raises("p.zz") and "damaged" in raises("p.d"))
 # a slip is taken for an apply, and put back only when that is safe
 import json, time
 m.RUN = os.path.join(d, "run"); m.ALLOW_DIR = os.path.join(d, "allow"); os.makedirs(os.path.join(m.RUN, "lock")); os.makedirs(m.ALLOW_DIR)

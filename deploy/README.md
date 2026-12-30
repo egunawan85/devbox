@@ -546,6 +546,11 @@ As with the rest: **not a barrier while the login user has sudo or docker.**
 
 ## `secrets-push` — from the box's vault to a project's Azure Key Vault
 
+> **On its way out.** A project whose kit has a push of its own runs that through
+> `devbox-deploy` (see "Pushing a project's secrets to its Key Vault"): one list of which
+> value goes where, kept in the project. This separate program stays until that has been
+> proven on a real project.
+
 Optional; installed by `configure --admin` when the profile has a push list.
 
 ```sh
@@ -799,6 +804,41 @@ given and is not a secret. `renew` makes a new pair.
 A run can read its key while it runs. Rehearsed against a server (SSH) and a stand-in
 `az`; not yet against a real Azure app.
 
+### Pushing a project's secrets to its Key Vault
+
+A project that has a command of its own for this (the orca kit's `kv-push.sh`, with the
+project's list of which file becomes which secret) runs it here as two actions, a plan
+and the push. The files of secrets that command reads are not in git, so the list says
+where the pipe gets them: from the box's vault, for those actions alone.
+
+```
+action    example-web secrets-plan plan  env ENV={env} deploy/scripts/secrets/kv-push.sh
+action    example-web secrets-push apply env ENV={env} deploy/scripts/secrets/kv-push.sh --confirm
+vaultfile example-web dev secrets-plan,secrets-push deploy/secrets/dev/.env example-web.deploy.secrets.dev
+azure     example-web dev base Devbox_Secrets_Push /subscriptions/<id>/resourceGroups/<group>/providers/Microsoft.KeyVault/vaults/<vault>
+```
+
+- A `vaultfile` line names a plan or apply action (never a read one), a path in the
+  project, and an entry of the box's vault. When a run of that action begins, the pipe
+  reads the entry as root and the run's user writes the file into its copy; the
+  clean-up at the end removes it. No other action's run is given it. A sealed vault
+  stops the run with what to do.
+- The file is the one you keep, to the byte. `devbox vault refresh` stores a `.env` as
+  its values (for a session's linked file) and, beside them, the file itself; entries
+  loaded before this need one more `refresh`.
+- `Devbox_Secrets_Push` is a role of this tool's own: read a vault's details, read and
+  set its secrets, and nothing that takes one away. `deploy setup` makes it in the
+  subscription the first time a list names it.
+- After you change a secret: `devbox vault refresh <project>`, then the plan, then the
+  push. In a touch env the push needs a slip of its own
+  (`devbox deploy allow <project> <env> secrets-push`), which covers the plan too.
+- The project's command may end with a status of its own for "something would change"
+  (the kit's is 2); the pipe reports any status but 0 as FAILED, with the number.
+
+What it does not close: the login that runs these actions can set secrets in its vault
+whenever it runs, a deploy included; and a run that is killed outright leaves its files
+in its own user's folder (closed to everyone else) until that project and env's next run.
+
 ### Adding a project
 
 1. **List it** in `~/.config/devbox/<profile>/deploy.list`:
@@ -818,7 +858,8 @@ A run can read its key while it runs. Rehearsed against a server (SSH) and a sta
    leave out every flag that weakens a check. `github` gives that env and level a key of
    its own for the repository, read-only or `write`. `azure` gives its Azure sign-in one
    right on one resource. `settings` names a file the deploy reads that is not in git:
-   where it goes in the project, and its master under the profile's folder.
+   where it goes in the project, and its master under the profile's folder. `vaultfile`
+   gives one action a file of secrets from the box's vault (above).
 2. **Set it up**: `devbox deploy setup <project> <env>`, with `gh` and `az` signed in on
    your machine. It installs the list on the box if the box's is older, makes the keys on
    the box, shows what it will change on GitHub and in

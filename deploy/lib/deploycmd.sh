@@ -21,6 +21,8 @@
 #   action  example-web plan     plan  deploy/release.sh {env} {commit}
 #   action  example-web deploy   apply deploy/release.sh {env} {commit} --apply
 #   action  example-web rollback apply deploy/release.sh rollback {env} {release} --apply
+#   vaultfile example-web prd rollback deploy/secrets/prd/.env example-web.deploy.secrets.prd
+#                                         # that action is given this file from the box's vault
 #
 # Logins live on the operator machine under ~/.config/devbox/<profile>/deploy-cred/
 # <project>/<env>/<base|change>/ and are delivered with
@@ -430,6 +432,7 @@ EOF2
 # the project, env and level, whose one credential is the public half in $4, and the
 # rights the list's `azure` lines give it -- each on one resource. Prints "<app> <tenant>
 # <subscription>" as its last line. Nothing here is secret.
+DEPLOY_PUSH_ROLE="Devbox Secrets Push"
 deploy_azure_apply() { # project env level certfile [prune]
   local project=$1 env=$2 level=$3 cert=$4 prune=${5:-0} rights sub tenant name was= app oid role scope have extra answer err n=0
   rights=$(python3 -I "$SCRIPT_DIR/box/devbox-deploy" azure "$(deploy_list_file)" | awk -F'\t' -v p="$project" -v e="$env" -v l="$level" '$1 == p && $2 == e && $3 == l { print $4 "\t" $5 }') || return 1
@@ -460,6 +463,8 @@ deploy_azure_apply() { # project env level certfile [prune]
     elif [ -n "$app" ]; then echo "  app '$name' exists ($app): its credentials are replaced by the public half above"
     else echo "  make app '$name', whose one credential is the public half above"; fi
     printf '%s\n' "$rights" | while IFS=$'\t' read -r role scope; do echo "  give it: $role  on  ${scope##*/providers/}"; done
+    ! printf '%s\n' "$rights" | grep -q "^$DEPLOY_PUSH_ROLE	" \
+      || echo "  ('$DEPLOY_PUSH_ROLE' reads and sets a vault's secrets and cannot delete one; it is made in the subscription if it is not there yet)"
     printf "Go on? Type yes: "
   } >&2
   [ -t 0 ] || die "azure-key: changing Azure is confirmed at a terminal"
@@ -478,6 +483,15 @@ deploy_azure_apply() { # project env level certfile [prune]
   oid=$(az ad sp show --id "$app" --query id -o tsv 2>/dev/null | tr -d '\r') || oid=
   [ -n "$oid" ] || oid=$(az ad sp create --id "$app" --query id -o tsv | tr -d '\r')
   [ -n "$oid" ] || die "azure-key: could not make the app's service principal"
+  # The one role that is not Azure's own: read and set a vault's secrets, and nothing
+  # that takes one away. Made in the subscription the first time a list names it.
+  if printf '%s\n' "$rights" | grep -q "^$DEPLOY_PUSH_ROLE	"; then
+    if [ -z "$(az role definition list --custom-role-only true --name "$DEPLOY_PUSH_ROLE" --subscription "$sub" --query '[0].name' -o tsv 2>/dev/null | tr -d '\r')" ]; then
+      az role definition create --subscription "$sub" -o none --role-definition "$(printf '{"Name":"%s","Description":"Read and set Key Vault secrets. No delete, no purge, no recover.","Actions":["Microsoft.KeyVault/vaults/read"],"NotActions":[],"DataActions":["Microsoft.KeyVault/vaults/secrets/getSecret/action","Microsoft.KeyVault/vaults/secrets/setSecret/action","Microsoft.KeyVault/vaults/secrets/readMetadata/action"],"NotDataActions":[],"AssignableScopes":["/subscriptions/%s"]}' "$DEPLOY_PUSH_ROLE" "$sub")" \
+        || die "azure-key: could not make the role '$DEPLOY_PUSH_ROLE' (does your sign-in have the right to make roles in subscription $sub?)"
+      log "made the role '$DEPLOY_PUSH_ROLE' in subscription $sub (read and set secrets; no delete)"
+    fi
+  fi
   while IFS=$'\t' read -r role scope; do
     # A new service principal takes a moment to be known everywhere: try a few times.
     n=0
