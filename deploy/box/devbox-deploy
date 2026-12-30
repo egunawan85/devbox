@@ -264,6 +264,7 @@ def slips():
             if a["boot"] != boot or a["expires"] <= now or a["starts"] >= MAX_STARTS \
                     or a["uses"] >= slip_uses(a) \
                     or not NAME.match(a["project"]) or not NAME.match(a["env"]) \
+                    or not COMMIT.match(a.get("tip", "")) \
                     or not (COMMIT.match(a.get("commit", "")) or NAME.match(a.get("action", ""))):
                 raise ValueError
             a["path"] = p
@@ -284,12 +285,15 @@ def slip_uses(a):
 
 
 def slip_what(a):
-    return "commit %s" % a["commit"][:12] if a.get("commit") else "action '%s'" % a["action"]
+    w = "commit %s" % a["commit"][:12] if a.get("commit") else "action '%s'" % a["action"]
+    return w if a.get("commit") == a["tip"] else "%s, with the branch at %s" % (w, a["tip"][:12])
 
 
 def slips_for(project, env, action, level, takes_commit, commit=None):
-    """The slips that cover this run, soonest to run out first. A slip names one commit
-    or one action. One for a commit covers the actions that take a commit, for that
+    """The slips that cover this run, soonest to run out first. Every slip names the
+    commit the branch was at when it was made: what runs is the branch's own code, so a
+    slip covers a run only while the branch is still there (the caller checks that, once
+    it has the copy). A slip also names one commit or one action. One for a commit covers the actions that take a commit, for that
     commit only; one for an action covers that action. Either covers a plan action that
     takes no commit: a plan changes nothing."""
     out = []
@@ -303,6 +307,13 @@ def slips_for(project, env, action, level, takes_commit, commit=None):
         if ok:
             out.append(a)
     return sorted(out, key=lambda a: a["expires"])
+
+
+def revoked_since(project, env, since):
+    try:
+        return os.lstat(os.path.join(RUN, "lock", "%s.%s.revoked" % (project, env))).st_mtime >= int(since)
+    except OSError:
+        return False
 
 
 def slip_take(a):
@@ -321,11 +332,8 @@ def slip_back(a, st, since):
     that failed at once, or a use). Not if it was revoked meanwhile, has run out, or has
     nothing left."""
     path = a["path"]
-    try:
-        if os.lstat(os.path.join(RUN, "lock", "%s.%s.revoked" % (a["project"], a["env"]))).st_mtime >= since:
-            return False
-    except OSError:
-        pass
+    if revoked_since(a["project"], a["env"], since):
+        return False
     if a["expires"] <= time.time() or a["starts"] >= MAX_STARTS or a["uses"] >= slip_uses(a):
         return False
     tmp = os.path.join(os.path.dirname(path), "." + os.path.basename(path))
@@ -355,10 +363,12 @@ def show_slips():
 
 
 def op_allow(actor, args):
-    if len(args) != 4 or not args[2].isdigit() or args[3].partition("=")[0] not in ("commit", "action"):
-        die("usage: deploy-allow <project> <env> <seconds> commit=<40 hex>|action=<name>")
+    if len(args) != 5 or not args[2].isdigit() or args[3].partition("=")[0] not in ("commit", "action") \
+            or not args[4].startswith("tip=") or not COMMIT.match(args[4][4:]):
+        die("usage: deploy-allow <project> <env> <seconds> commit=<40 hex>|action=<name> tip=<40 hex>")
     project, env, secs = args[0], args[1], int(args[2])
     kind, _, val = args[3].partition("=")
+    tip = args[4][4:]
     P = load_list()
     if project not in P or env not in P[project]["envs"]:
         log(actor, "deploy-allow", "%s/%s" % (project[:64], env[:64]), "", "refused: not in the list")
@@ -381,13 +391,13 @@ def op_allow(actor, args):
         if acts[val][0] != "apply":
             die("'%s' changes nothing: any live slip for %s %s covers it" % (val, project, env), 1)
     now = int(time.time())
-    a = {"project": project, "env": env, "expires": now + secs, "boot": boot_id(), "made": now, "starts": 0, "uses": 0, kind: val}
+    a = {"project": project, "env": env, "expires": now + secs, "boot": boot_id(), "made": now, "starts": 0, "uses": 0, "tip": tip, kind: val}
     name = "%d-%s" % (now, _secrets.token_hex(4))
     tmp = os.path.join(ALLOW_DIR, "." + name)
     with open(tmp, "w") as f:
         json.dump(a, f)
     os.rename(tmp, os.path.join(ALLOW_DIR, name))
-    log(actor, "deploy-allow", "%s/%s" % (project, env), val[:12] if kind == "commit" else val, "%ds" % secs)
+    log(actor, "deploy-allow", "%s/%s" % (project, env), val[:12] if kind == "commit" else val, "%ds, branch at %s" % (secs, tip[:12]))
     print("allowed: %s %s, %s: %s, within %ds" % (
         project, env, slip_what(a), "its plan actions and up to %d applies" % MAX_USES if kind == "commit" else "one apply", secs))
     return 0
@@ -577,10 +587,12 @@ rm -rf "$D"
 git clone -q --no-checkout "$URL" "$D"
 cd "$D"
 git fetch -q --prune --tags --force origin "+refs/heads/$BR:refs/remotes/origin/$BR"
-c=$(git rev-parse --verify -q "${COMMIT:-origin/$BR}^{commit}") || { echo "no such commit: ${COMMIT:-origin/$BR}" >&2; exit 3; }
-git merge-base --is-ancestor "$c" "origin/$BR" || { echo "commit $c is not on $BR" >&2; exit 3; }
-git checkout -q -f -B "$BR" "origin/$BR"
-git reset -q --hard "origin/$BR"
+# The branch by its full name: a tag or branch pushed under a look-alike name is not it.
+R="refs/remotes/origin/$BR"
+c=$(git rev-parse --verify -q "${COMMIT:-$R}^{commit}") || { echo "no such commit: ${COMMIT:-$BR}" >&2; exit 3; }
+git merge-base --is-ancestor "$c" "$R" || { echo "commit $c is not on $BR" >&2; exit 3; }
+git checkout -q -f -B "$BR" "$R"
+git reset -q --hard "$R"
 git clean -q -fdx
 git branch -q --set-upstream-to="origin/$BR" >/dev/null 2>&1 || true
 git rev-parse HEAD
@@ -766,6 +778,7 @@ def cmd_run(actor, args):
     except OSError:
         die("another run for %s %s is going on -- see: devbox-deploy stop" % (project, envn), 1)
     slip, cands = None, []
+    t0 = time.time()       # a revoke from here on stops this run, and its slip is not put back
     takes_commit = "commit" in need
     if gated:
         cands = slips_for(project, envn, action, level, takes_commit)
@@ -869,13 +882,15 @@ def cmd_run(actor, args):
             raise RuntimeError("could not take a clean copy of %s (see above)" % project)
         tip, head = lines[-2], lines[-1]
         given["commit"] = head
-        if gated and takes_commit:
-            # The slip is for one commit: the one this run has taken, or it does not run.
-            cands = [a for a in cands if a["commit"] == head]
+        if gated:
+            # What runs is the branch's code as this copy has it: the slip is for the
+            # branch as the operator saw it, and for one commit where the action takes one.
+            cands = [a for a in cands if a["tip"] == tip and (not takes_commit or a["commit"] == head)]
             if not cands:
                 log(actor, "deploy:" + action, what, head[:12], "refused: the permission slip is for another commit")
-                raise RuntimeError("the permission slip for %s %s is not for commit %s -- on the operator's machine:  devbox deploy allow %s %s"
-                                   % (project, envn, head[:12], project, envn))
+                raise RuntimeError("the permission slip for %s %s is not for this: the branch is at %s%s -- on the operator's machine:  devbox deploy allow %s %s%s"
+                                   % (project, envn, tip[:12], ", the commit asked for is %s" % head[:12] if takes_commit and head != tip else "",
+                                      project, envn, "" if takes_commit or level == "plan" else " " + action))
             slip = cands[0]
         out.say("source: %s, branch %s as origin has it now (%s)" % (p["url"], p["branch"], tip[:12]))
         if head != tip:
@@ -917,15 +932,20 @@ def cmd_run(actor, args):
         argv = [PLACE.sub(lambda m: given[m.group(1)], x) for x in words]
         if "/" in argv[0]:
             argv[0] = os.path.join(src, argv[0])
+        # Said before the slip is looked at for the last time: writing to the caller can
+        # be made to wait, and nothing may wait between that look and the action.
+        out.say("running: %s" % " ".join(argv))
         if STOP["n"]:
             raise RuntimeError("stopped before the action began")
-        if slip is not None and slip["expires"] <= time.time():
-            raise RuntimeError("the permission slip ran out before the action began")
-        if level == "apply" and slip is not None:
-            # Taken now and put back when this apply has ended, counted: a run that is
-            # killed, or goes on after its caller left, has used all of it.
-            held = slip_take(slip)
-        out.say("running: %s" % " ".join(argv))
+        if slip is not None:
+            if slip["expires"] <= time.time():
+                raise RuntimeError("the permission slip ran out before the action began")
+            if revoked_since(project, envn, t0) or not os.path.exists(slip["path"]):
+                raise RuntimeError("the permission slip was revoked before the action began")
+            if level == "apply":
+                # Taken now and put back when this apply has ended, counted: a run that
+                # is killed, or goes on after its caller left, has used all of it.
+                held = slip_take(slip)
         began = time.time()
         rc = run_unit(unit, user, src, envfile, argv, out)
     except RuntimeError as e:
@@ -959,7 +979,7 @@ def cmd_run(actor, args):
         else:
             slip["uses"] += 1
         try:
-            back = slip_back(slip, held, began)
+            back = slip_back(slip, held, t0)
         except OSError:
             back = False
         if back:

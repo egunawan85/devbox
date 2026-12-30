@@ -103,7 +103,7 @@ m.RUN = os.path.join(d, "run"); m.ALLOW_DIR = os.path.join(d, "allow"); os.maked
 C1, C2 = "a" * 40, "b" * 40
 def slip(expires=None, starts=1, uses=0, name="s1", **what):
     path = os.path.join(m.ALLOW_DIR, name)
-    a = {"project": "p", "env": "prd", "expires": expires or time.time() + 600, "boot": "b", "made": 0, "starts": starts, "uses": uses}
+    a = {"project": "p", "env": "prd", "expires": expires or time.time() + 600, "boot": "b", "made": 0, "starts": starts, "uses": uses, "tip": C1}
     a.update(what or {"commit": C1})
     json.dump(a, open(path, "w")); a["path"] = path
     return a
@@ -135,9 +135,11 @@ t("for that commit and no other", f("deploy", "apply", True, C1) == [C1] and f("
 t("an apply that takes no commit needs a slip that names it", f("rollback", "apply", False) == ["rollback"] and f("clear-lock", "apply", False) == [])
 t("a plan that takes no commit goes by either", sorted(f("verify", "plan", False)) == sorted([C1, "rollback"]))
 t("another env's slip covers nothing", m.slips_for("p", "dev", "deploy", "apply", True) == [])
-json.dump({"project": "p", "env": "prd", "expires": time.time() + 600, "boot": "b", "made": 0, "starts": 0}, open(os.path.join(m.ALLOW_DIR, "old"), "w"))
+json.dump({"project": "p", "env": "prd", "expires": time.time() + 600, "boot": "b", "made": 0, "starts": 0, "uses": 0, "tip": C1}, open(os.path.join(m.ALLOW_DIR, "old"), "w"))
+json.dump({"project": "p", "env": "prd", "expires": time.time() + 600, "boot": "b", "made": 0, "starts": 0, "uses": 0, "commit": C1}, open(os.path.join(m.ALLOW_DIR, "old2"), "w"))
 m.slips()
 t("a slip that names neither a commit nor an action is thrown away", not os.path.exists(os.path.join(m.ALLOW_DIR, "old")))
+t("and one that does not say where the branch was", not os.path.exists(os.path.join(m.ALLOW_DIR, "old2")))
 src = open(os.environ["SRC"]).read()
 t("every run takes a new copy of the project", 'rm -rf "$D"\ngit clone' in src)
 t("signals a terminal can send do not end the command half way", all(x in src for x in ("SIGHUP", "SIGQUIT", "SIGTSTP", "RLIMIT_FSIZE")))
@@ -202,13 +204,20 @@ check "a slip longer than 8 hours is refused" '[ $rc -ne 0 ] && has "$s" "betwee
 s=$(render deploy_allow 'example;web' prd); rc=$?
 check "an odd project name is refused" '[ $rc -ne 0 ]' "$s"
 s=$(render deploy_allow example-web prd abcdef1 rollback); rc=$?
-check "a commit and an action together are refused" '[ $rc -ne 0 ] && has "$s" "not both"' "$s"
+check "a commit and an action together are refused" '[ $rc -ne 0 ] && has "$s" "one commit or one action"' "$s"
 FB=$(mktemp -d); printf '#!/bin/sh\nexit 1\n' > "$FB/gh"; cp "$FB/gh" "$FB/git"; chmod +x "$FB/gh" "$FB/git"
 s=$(PATH="$FB:$PATH" render deploy_allow example-web prd); rc=$?
 check "no slip is asked for when the newest commit cannot be found" '[ $rc -ne 0 ] && has "$s" "could not find the newest commit" && ! has "$s" "Request, for box"' "$s"
 printf '#!/bin/sh\necho "1111111111222222222233333333334444444444 Fix the example"\n' > "$FB/gh"
 s=$(PATH="$FB:$PATH" render deploy_commit https://github.com/example/example-web.git main)
 check "the newest commit comes from GitHub, with its first line" '[ "$s" = "1111111111222222222233333333334444444444 Fix the example" ]' "$s"
+printf '#!/bin/sh\nprintf "1111111111222222222233333333334444444444 Fix\\033[1A\\rthe example\\n"\n' > "$FB/gh"
+s=$(PATH="$FB:$PATH" render deploy_commit https://github.com/example/example-web.git main)
+check "control characters in a first line are not shown" '[ "$s" = "1111111111222222222233333333334444444444 Fix[1Athe example" ]' "$s"
+s=$(PATH="$FB:$PATH" render deploy_commit https://github.com/example/example-web.git main abcdef1); rc=$?
+check "an answer that is not the commit asked for is refused" '[ $rc -ne 0 ] && [ -z "$s" ]' "$s"
+s=$(PATH="$FB:$PATH" render deploy_commit https://github.com/example/example-web.git main 1111111)
+check "a short id is answered with the full one" 'has "$s" "1111111111222222222233333333334444444444"' "$s"
 printf '#!/bin/sh\necho "<html>not an id</html>"\n' > "$FB/gh"
 s=$(PATH="$FB:$PATH" render deploy_commit https://github.com/example/example-web.git main abcdef1); rc=$?
 check "a short id that cannot be looked up is refused" '[ $rc -ne 0 ] && [ -z "$s" ]' "$s"

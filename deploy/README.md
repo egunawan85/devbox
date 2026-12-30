@@ -674,13 +674,17 @@ devbox deploy allow example-web prd 30m
 devbox deploy allowed | revoke [project [env]]
 ```
 
-A slip is for one project and env, a limited time (at most 8 hours), and one of two things:
+A slip is for one project and env, a limited time (at most 8 hours), and **the branch as
+it is at the touch**. Your machine asks GitHub (with your own sign-in, never through the
+box) for the newest commit on the project's branch and shows its id and first line. What
+a run executes is the branch's own code, whichever commit it deploys, so a new commit on
+the branch ends the slip: nothing pushed after the touch runs under it.
 
-- **A commit.** Your machine asks GitHub (with your own sign-in, never through the box)
-  for the newest commit on the project's branch, and shows its id and first line before
-  the touch. The slip covers the actions that take a commit (plan, deploy), for that
-  commit only, and two applies of it: a deploy that failed part-way can be tried again
-  without a second touch. A commit pushed after the touch is not covered.
+It also names one of two things:
+
+- **A commit**, the newest unless you name an earlier one. The slip covers the actions
+  that take a commit (plan, deploy), for that commit only, and two applies of it: a
+  deploy that failed part-way can be tried again without a second touch.
 - **An action** that takes no commit and changes things (a rollback, clearing a lock):
   one run of it, with any values.
 

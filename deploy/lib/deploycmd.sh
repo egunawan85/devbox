@@ -244,15 +244,20 @@ deploy_commit() { # url branch [commit]
     git@github.com:*|https://github.com/*|ssh://git@github.com/*)
       repo=${url#git@github.com:}; repo=${repo#https://github.com/}; repo=${repo#ssh://git@github.com/}; repo=${repo%.git}
       if command -v gh >/dev/null 2>&1; then
-        out=$(gh api "repos/$repo/commits/${want:-$branch}" --jq '.sha + " " + (.commit.message | split("\n")[0])' 2>/dev/null) || out=
-        if printf '%s' "$out" | grep -Eq '^[0-9a-f]{40}( .*)?$'; then printf '%s\n' "$out"; return 0; fi
+        # The branch by its full name, so a tag of the same name is not taken for it; the
+        # first line is somebody's text: only its printable characters are shown.
+        out=$(gh api "repos/$repo/commits/${want:-heads/$branch}" --jq '.sha + " " + (.commit.message | split("\n")[0])' 2>/dev/null \
+              | head -1 | LC_ALL=C tr -cd '[:print:]' | cut -c1-120) || out=
+        if printf '%s' "$out" | grep -Eq '^[0-9a-f]{40}( .*)?$'; then
+          case "$out" in "$want"*) printf '%s\n' "$out"; return 0 ;; esac
+        fi
       fi ;;
   esac
   if [ -n "$want" ]; then
     [ "${#want}" = 40 ] || return 1
     printf '%s\n' "$want"; return 0
   fi
-  out=$(git ls-remote "$url" "refs/heads/$branch" 2>/dev/null | awk 'NR==1{print $1}') || out=
+  out=$(git ls-remote "$url" "refs/heads/$branch" 2>/dev/null | awk -v r="refs/heads/$branch" '$2 == r { print $1; exit }') || out=
   [ "${#out}" = 40 ] || return 1
   printf '%s\n' "$out"
 }
@@ -263,48 +268,63 @@ deploy_commit() { # url branch [commit]
 #   action (one that takes no commit, e.g. rollback) covers one run of it.
 #   time is 90s, 15m or 2h; default 2h, most 8h.
 deploy_allow() {
-  local project=${1:-} env=${2:-} t=2h secs n unit host until x commit= action= line url branch got id subject what
+  local project=${1:-} env=${2:-} t=2h secs n unit host until x commit= action= line url branch got tip subject id what csubject=
   local usage="usage: $(basename "$0") deploy allow <project> <env> [commit | action] [time, e.g. 30m or 2h]"
   deploy_name_ok "$project" && deploy_name_ok "$env" || die "$usage"
   shift 2
   [ $# -le 2 ] || die "$usage"
   for x in "$@"; do
+    # action=<name> and commit=<id> say which is meant, for a name that reads as the other
+    case "$x" in
+      action=*) [ -z "$action$commit" ] && deploy_name_ok "${x#action=}" || die "$usage"; action=${x#action=}; continue ;;
+      commit=*) x=${x#commit=}; printf '%s' "$x" | grep -Eq '^[0-9a-f]{7,40}$' || die "$usage" ;;
+    esac
     if printf '%s' "$x" | grep -Eq '^[0-9]+[smh]$'; then t=$x
-    elif printf '%s' "$x" | grep -Eq '^[0-9a-f]{7,40}$'; then commit=$x
-    elif deploy_name_ok "$x"; then action=$x
+    elif printf '%s' "$x" | grep -Eq '^[0-9a-f]{7,40}$'; then [ -z "$action$commit" ] || die "allow: name one commit or one action"; commit=$x
+    elif deploy_name_ok "$x"; then [ -z "$action$commit" ] || die "allow: name one commit or one action"; action=$x
     else die "$usage"; fi
   done
-  [ -z "$commit" ] || [ -z "$action" ] || die "allow: name a commit or an action, not both"
   n=${t%[smh]}; unit=${t#"$n"}
   case "$unit" in s) secs=$n ;; m) secs=$((n * 60)) ;; h) secs=$((n * 3600)) ;; esac
   [ "$secs" -ge 1 ] && [ "$secs" -le 28800 ] || die "allow: the time must be between 1 second and 8 hours"
+  # What a run executes is the branch's own code, whichever commit it deploys: every slip
+  # is for the branch as it is now, and is void once the branch moves.
+  line=$(deploy_list | awk -v p="$project" '$1 == "project" && $2 == p { print $3, ($4 == "" || $4 ~ /^#/ ? "main" : $4); exit }') || die "invalid deploy list (see above)"
+  [ -n "$line" ] || die "allow: '$project' is not in the deploy list"
+  url=${line% *}; branch=${line##* }
+  got=$(deploy_commit "$url" "$branch") \
+    || die "allow: could not find the newest commit on $branch of $url from this machine (sign in with gh, or check that git can reach it)"
+  tip=${got%% *}; subject=; [ "$got" = "$tip" ] || subject=${got#* }
   if [ -n "$action" ]; then
     what="action=$action"
-  else
-    line=$(deploy_list | awk -v p="$project" '$1 == "project" && $2 == p { print $3, ($4 == "" || $4 ~ /^#/ ? "main" : $4); exit }') || die "invalid deploy list (see above)"
-    [ -n "$line" ] || die "allow: '$project' is not in the deploy list"
-    url=${line% *}; branch=${line##* }
-    got=$(deploy_commit "$url" "$branch" "$commit") \
-      || die "allow: could not find ${commit:+commit $commit of }${commit:-the newest commit on $branch of} $url from this machine (sign in with gh, or name the commit by its full id)"
-    id=${got%% *}; subject=; [ "$got" = "$id" ] || subject=${got#* }
+  elif [ -n "$commit" ]; then
+    got=$(deploy_commit "$url" "$branch" "$commit") || die "allow: could not find commit $commit of $url from this machine (sign in with gh, or name it by its full id)"
+    id=${got%% *}; csubject=; [ "$got" = "$id" ] || csubject=${got#* }
     what="commit=$id"
+  else
+    id=$tip; what="commit=$tip"
   fi
   host=$(vaulthelper_host) || exit 1
   until=$(date -v "+${secs}S" '+%H:%M' 2>/dev/null || date -d "+${secs} seconds" '+%H:%M' 2>/dev/null || echo "?")
   {
     echo "Request, for box '$DROPLET_NAME' ($host):"
     if [ -n "$action" ]; then
-      echo "  let '$DEVBOX_USER' run '$action' on '$project' '$env', ONCE"
+      echo "  let '$DEVBOX_USER' run '$action' on '$project' '$env', once"
+    elif [ "$id" = "$tip" ]; then
+      echo "  let '$DEVBOX_USER' plan and deploy '$project' to '$env': the newest commit on $branch"
     else
-      echo "  let '$DEVBOX_USER' plan and deploy '$project' to '$env', this commit only:"
-      echo "    ${id:0:12}  ${subject:-(first line not known: GitHub was not asked)}"
-      [ -n "$commit" ] || echo "    (the newest on $branch now)"
-      echo "  a deploy that fails may be tried again once; nothing else is covered"
+      echo "  let '$DEVBOX_USER' plan and deploy '$project' to '$env': an earlier commit,"
+      echo "    ${id:0:12}  ${csubject:-(first line not known)}"
     fi
+    echo "  with $branch as it is now:"
+    echo "    ${tip:0:12}  ${subject:-(first line not known: GitHub was not asked)}"
+    echo "  a new commit on $branch ends this permission"
+    [ -n "$action" ] || echo "  a deploy may be run twice (a second try after a failure); nothing else is covered"
+    echo "  a run that fails in its first minute does not count, three times at most"
     echo "  within $t (until about $until), or until the box restarts or you revoke it"
     echo "Confirm with the vault admin key (Touch ID)…"
   } >&2
-  VAULT_ADMIN_FRESH=1 vault_admin "$host" deploy-allow "$project" "$env" "$secs" "$what" </dev/null \
+  VAULT_ADMIN_FRESH=1 vault_admin "$host" deploy-allow "$project" "$env" "$secs" "$what" "tip=$tip" </dev/null \
     || die "allow failed (see above) — nothing was allowed. (A box whose devbox-deploy is older than this machine's refuses: devbox configure --admin)"
 }
 
