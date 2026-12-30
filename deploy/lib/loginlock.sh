@@ -84,7 +84,7 @@ loginlock_cmd() {
   [ -t 0 ] || die "admin login-lock must be run on a terminal"
   if [ "$mode" = undo ]; then
     printf "Let '%s' log in to '%s' with the keys in its own authorized_keys file again? Type the box's name (%s): " "$DEVBOX_USER" "$host" "$DROPLET_NAME" >&2
-    read -r answer || true
+    answer=$(read_typed)
     [ "$answer" = "$DROPLET_NAME" ] || die "not done"
     loginlock_script undo | box_root "$host" || die "undo failed (see above)"
     return 0
@@ -101,7 +101,7 @@ loginlock_cmd() {
     echo "The way back: $(basename "$0") admin login-lock --undo   (or the admin user, or the provider's console)"
     printf "Type the box's name (%s) to go on: " "$DROPLET_NAME"
   } >&2
-  read -r answer || true
+  answer=$(read_typed)
   [ "$answer" = "$DROPLET_NAME" ] || die "not done"
   loginlock_script lock | box_root "$host" || die "the change was not made (see above)"
   echo "        proving a fresh login with the Touch ID key — macOS will ask for your fingerprint" >&2

@@ -323,7 +323,7 @@ lockout_cmd() {
     else
       printf "Give '%s' back its sudo, docker and linked secret files on '%s'? Type the box's name (%s): " "$DEVBOX_USER" "$host" "$DROPLET_NAME" >&2
     fi
-    read -r answer || true
+    answer=$(read_typed)
     [ "$answer" = "$DROPLET_NAME" ] || die "not done"
   fi
   log "going in as '$ADMIN_USER' — have a security key plugged in, and touch it when it blinks"

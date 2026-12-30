@@ -45,7 +45,7 @@ setup_may() {
   [ -t 0 ] || return 1
   local a=""
   printf '        %s? [y/N] ' "$1" >&2
-  read -r a || true
+  a=$(read_typed)
   case "$a" in y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
 }
 
@@ -97,7 +97,7 @@ setup_pick_pubkey() { # -> stdout: the chosen public key path, or nothing
   echo "        public keys in ~/.ssh:" >&2
   printf '%s\n' "$keys" | awk '{ printf "          %d) %s\n", NR, $0 }' >&2
   printf '        which one logs in to the box? [1-%s] ' "$n" >&2
-  read -r pick || true
+  pick=$(read_typed)
   case "$pick" in ''|*[!0-9]*) return 0 ;; esac
   printf '%s\n' "$keys" | sed -n "${pick}p"
 }

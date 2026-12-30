@@ -280,7 +280,7 @@ cmd_down() {
   if [ "$yes" -ne 1 ]; then
     printf 'Destroy box "%s" (%s) and firewall "%s"? [y/N] ' \
       "$DROPLET_NAME" "${ip:-none}" "$FIREWALL_NAME" >&2
-    read -r ans; case "$ans" in y|Y|yes) ;; *) die "aborted" ;; esac
+    ans=$(read_typed); case "$ans" in y|Y|yes) ;; *) die "aborted" ;; esac
   fi
   prov_destroy "$ip"
 }
@@ -556,6 +556,16 @@ admin_ssh_with() {
 }
 admin_ssh() { admin_ssh_with "$ADMIN_PUBKEY_FILES" "$@"; }
 
+# read_typed — the line the operator typed, without what the terminal itself put into it.
+# A terminal that reports focus sends ESC [ I and ESC [ O when its window is come back to
+# or left (after a sign-in in the browser, say); those land in front of the answer.
+read_typed() {
+  local l=""
+  [ ! -t 2 ] || printf '\033[?1004l' >&2
+  IFS= read -r l || true
+  printf '%s' "$l" | LC_ALL=C sed $'s/\033\\[[0-9;?]*[A-Za-z~]//g' | LC_ALL=C tr -d '\000-\037\177'
+}
+
 # What this machine has learnt about a box and does not ask it again: a file per fact,
 # outside the protected folder so that it is there whether or not that is open. Which way
 # root work goes, and whether the vault is locked, are answered from here: asked of the
@@ -639,7 +649,7 @@ cmd_admin() {
       if [ "${1:-}" = --console-ok ]; then
         [ -t 0 ] || die "admin check --console-ok must be run on a terminal"
         printf 'Have you opened the provider web console for %s and reached a root shell there, today? Type yes: ' "$DROPLET_NAME" >&2
-        read -r answer || true
+        answer=$(read_typed)
         [ "$answer" = yes ] || die "not recorded"
         admin_ssh "$ip" 'sudo sh -c "install -d -m 0755 /etc/devbox /etc/devbox/proofs && date -u +%Y-%m-%dT%H:%M:%SZ > /etc/devbox/proofs/console"' </dev/null \
           || die "could not record it — is a security key plugged in?"
@@ -654,7 +664,7 @@ cmd_admin() {
         tag=$(printf '%s' "$fp" | tr -c 'A-Za-z0-9' '_')
         if [ -t 0 ]; then
           printf '        plug in the security key for %s (and only that one), then press Enter ' "$f" >&2
-          read -r answer || true
+          answer=$(read_typed)
         fi
         # Only this key is offered, so the login proves this key and no other.
         if admin_ssh_with "$f" "$ip" "sudo -n true && sudo sh -c 'install -d -m 0755 /etc/devbox /etc/devbox/proofs && date -u +%Y-%m-%dT%H:%M:%SZ > /etc/devbox/proofs/admin-key-$tag'" </dev/null; then

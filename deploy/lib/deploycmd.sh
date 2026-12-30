@@ -463,7 +463,7 @@ deploy_azure_apply() { # project env level certfile [prune]
     printf "Go on? Type yes: "
   } >&2
   [ -t 0 ] || die "azure-key: changing Azure is confirmed at a terminal"
-  read -r answer || true
+  answer=$(read_typed)
   [ "$answer" = yes ] || die "not done — Azure is as it was"
   if [ -z "$app" ]; then
     app=$(az ad app create --display-name "$name" --sign-in-audience AzureADMyOrg --query appId -o tsv | tr -d '\r') && [ -n "$app" ] || die "azure-key: could not make the app (above)"
@@ -601,7 +601,7 @@ EOF2
     printf "Go on? Type yes: "
   } >&2
   [ -t 0 ] || die "github-key: changing the repository is confirmed at a terminal"
-  read -r answer || true
+  answer=$(read_typed)
   [ "$answer" = yes ] || die "not done — the repository is as it was"
   printf '%s\n' "$ids" | awk -F'\t' -v t="$title" -v w="$was" '$3 == t || $3 == w { print $1 }' | while read -r id; do
     gh api -X DELETE "repos/$repo/keys/$id" >/dev/null && log "took away the earlier key"
