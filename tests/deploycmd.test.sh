@@ -110,9 +110,9 @@ def slip(expires=None, starts=1, uses=0, name="s1", **what):
 a = slip(); st = m.slip_take(a)
 t("a slip taken for an apply is out of the folder", not os.path.exists(a["path"]))
 t("it is put back after a quick failure, with the start counted", m.slip_back(a, st, time.time()) and json.load(open(a["path"]))["starts"] == 1)
-a = slip(); st = m.slip_take(a); open(os.path.join(m.RUN, "lock", "p.prd.revoked"), "w").close()
+a = slip(); st = m.slip_take(a); open(m.revoke_mark("p", "prd"), "w").close()
 t("not if it was revoked meanwhile", not m.slip_back(a, st, time.time() - 5) and not os.path.exists(a["path"]))
-os.unlink(os.path.join(m.RUN, "lock", "p.prd.revoked"))
+os.unlink(m.revoke_mark("p", "prd"))
 a = slip(starts=m.MAX_STARTS); st = m.slip_take(a)
 t("nor when its starts are used", not m.slip_back(a, st, time.time()))
 a = slip(expires=time.time() + 600); st = m.slip_take(a); a["expires"] = time.time() - 1

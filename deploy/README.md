@@ -678,22 +678,30 @@ A slip is for one project and env, a limited time (at most 8 hours), and **the b
 it is at the touch**. Your machine asks GitHub (with your own sign-in, never through the
 box) for the newest commit on the project's branch and shows its id and first line. What
 a run executes is the branch's own code, whichever commit it deploys, so a new commit on
-the branch ends the slip: nothing pushed after the touch runs under it.
+the branch ends the slip: no code pushed to the branch after the touch runs under it.
+(What the branch's code reads when it runs is not held still: other branches, tags, and
+the notes the orca kit keeps in the repository. See "To look at again" below.)
 
 It also names one of two things:
 
 - **A commit**, the newest unless you name an earlier one. The slip covers the actions
-  that take a commit (plan, deploy), for that commit only, and two applies of it: a
-  deploy that failed part-way can be tried again without a second touch.
+  that take a commit (plan, deploy), for that commit only, with any other values. An
+  apply that succeeds uses the slip up; one that failed part-way can be tried once more
+  without a second touch.
 - **An action** that takes no commit and changes things (a rollback, clearing a lock):
   one run of it, with any values.
 
-Either kind also covers a plan action that takes no commit (a verify, a rollback plan):
-those change nothing.
+Either kind also covers a plan action that takes no commit (a verify, a rollback plan),
+any number of times: a plan is meant to change nothing, which is the project's to keep.
+
+A new slip takes the place of an older one of its kind for that project and env. `revoke`
+and `allowed` go the way `allow` does, by the vault admin key (a touch), not through the
+login user. A run that is going on when you revoke may already be past its last look at
+the slip: `devbox deploy stop` ends it.
 
 The slip is taken out when an apply begins and put back when it ends, counted. An apply
-that fails within its first minute and was not stopped is a failed start (three at most)
-and not a use; any other, however it ended, is a use. A slip is not put back when its
+whose command itself fails within its first minute is a failed start (three at most) and
+not a use; one that failed later, was stopped or was killed is a use. A slip is not put back when its
 uses are spent, when it ran out or was revoked while the apply was going on, or when the
 command was killed. A reboot removes every slip.
 Because the slip is made ahead of time, you can give the go-ahead and walk away.
@@ -814,8 +822,9 @@ A run can read its key while it runs. Rehearsed against a server (SSH) and a sta
 2. **Set it up**: `devbox deploy setup <project> <env>`, with `gh` and `az` signed in on
    your machine. It installs the list on the box if the box's is older, makes the keys on
    the box, shows what it will change on GitHub and in
-   Azure and asks, and delivers the settings files. Safe to run again; sign out of `az`
-   after. After a later change to the list, the same command again brings the box, GitHub
+   Azure and asks, and delivers the settings files. Safe to run again. If `az` is not
+   signed in it asks you to sign in, in a folder of its own, and ends that sign-in when it
+   is done. After a later change to the list, the same command again brings the box, GitHub
    and Azure in line with it; add `prune` to take away Azure rights the list no longer
    names.
 3. **Try a read action**, then a plan, then a deploy of the lowest env.
@@ -832,8 +841,8 @@ users have no use of the login user's home.
 ### What it does not prevent
 
 - **The command comes from the project's branch.** Whoever can put code on that branch
-  decides what runs with these logins: at once in an open env, inside a slip's window in a
-  touch env. Keep an env `touch` when that matters, and give its `base` login only what
+  decides what runs with these logins: at once in an open env; in a touch env, once you have
+  made a slip for the branch with that code on it. Keep an env `touch` when that matters, and give its `base` login only what
   reading needs.
 - **It is no barrier while the login user still holds logins of its own** that reach the
   same places (a cloud sign-in, a repository token, an SSH key), or has sudo or docker.
@@ -845,8 +854,9 @@ users have no use of the login user's home.
 
 - A login with write access to the repository cannot change a protected branch, but it
   can write the notes the orca kit keeps there (which build belongs to a commit, which
-  release an env runs, which commits passed the full check). A run in an open env could
-  change what a later run in a touch env trusts. A rule on the repository for who may
+  release an env runs, which commits passed the full check). A run in an open env, or
+  anyone else who can push to the repository, could change what a later run in a touch
+  env trusts, after the touch as well. A rule on the repository for who may
   write those notes would close it; that is the project's or the kit's to add.
 - A private key made here is good for as long as its certificate (ten years by default)
   and works from anywhere once copied. Only root on the box reads it; whoever controls
@@ -893,8 +903,9 @@ off.
 The image is `~/.config/devbox.sparseimage` (AES-256) and it opens **at**
 `~/.config/devbox`, so open it is the same folder: edit, add, delete and search as before.
 Closed, the folder is empty and the image is one scrambled file that is safe to copy
-anywhere as a backup. Commands that read the folder (`vault …`, `configure`, `up`) stop
-with "run: devbox secrets open" while it is closed.
+anywhere as a backup. Commands that read the folder (`vault …`, `configure`, `up`, `deploy allow`
+and `setup`) ask for its password and open it when it is closed; with no terminal they
+stop with "open it first: devbox secrets open".
 
 - `init` keeps the plain folder as `~/.config/devbox.plain-<date>`. It still holds
   everything; remove it yourself once you are happy with the protected one.

@@ -589,7 +589,8 @@ box_root() {
   # Said once per devbox command. A file, not a variable: callers run in subshells,
   # and $$ is the same in all of them. An old file (a reused
   # process number) does not count.
-  said="${TMPDIR:-/tmp}/devbox-root-said.$$.$host"
+  said="${DEVBOX_STATE:-$HOME/.config/devbox-state}/.root-said.$$.$host"
+  ( umask 077; mkdir -p "$(dirname "$said")" ) 2>/dev/null || true
   [ -n "$(find "$said" -mmin -10 2>/dev/null)" ] || log "root on $host goes through '$ADMIN_USER' — have a security key plugged in, and touch it when it blinks"
   : >"$said" 2>/dev/null || true
   rc=0
@@ -1039,7 +1040,9 @@ vault_load() {
   if vault_box_locked "$host"; then
     # Locked vault: the values go in through the vault admin key, not the login user.
     if ! vault_unsealed_locked "$host"; then
-      log "the vault is sealed: unsealing it first"
+      # Only for someone at a terminal: a sealed vault is not opened by a script's say-so.
+      [ -t 0 ] && [ -t 2 ] || die "vault is sealed — run: $(basename "$0") vault unseal"
+      log "the vault is sealed: unsealing it first (the touch that follows opens it)"
       vault_unseal_locked "$host"
     fi
     log "loading $f -> vault $VAULT_MOUNT/$proj on $host (locked vault)"
@@ -1147,7 +1150,7 @@ cmd_toolchain() {
   log "toolchain install complete"
 }
 
-usage() { sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,/^set -euo pipefail/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
 
 main() {
   # Global flags before the subcommand: -p/--profile selects the target (default 'linux').

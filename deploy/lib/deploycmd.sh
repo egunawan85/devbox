@@ -309,7 +309,7 @@ deploy_allow() {
   {
     echo "Request, for box '$DROPLET_NAME' ($host):"
     if [ -n "$action" ]; then
-      echo "  let '$DEVBOX_USER' run '$action' on '$project' '$env', once"
+      echo "  let '$DEVBOX_USER' run '$action' on '$project' '$env', once, with the values it chooses"
     elif [ "$id" = "$tip" ]; then
       echo "  let '$DEVBOX_USER' plan and deploy '$project' to '$env': the newest commit on $branch"
     else
@@ -319,8 +319,11 @@ deploy_allow() {
     echo "  with $branch as it is now:"
     echo "    ${tip:0:12}  ${subject:-(first line not known: GitHub was not asked)}"
     echo "  a new commit on $branch ends this permission"
-    [ -n "$action" ] || echo "  a deploy may be run twice (a second try after a failure); nothing else is covered"
+    [ -n "$action" ] || echo "  this covers every listed action that takes a commit, for that commit; a deploy that"
+    [ -n "$action" ] || echo "  fails may be tried once more, and one that succeeds ends this permission"
+    echo "  it also covers the listed plan actions that take no commit, any number of times"
     echo "  a run that fails in its first minute does not count, three times at most"
+    echo "  an earlier permission of this kind for '$project' '$env' is replaced"
     echo "  within $t (until about $until), or until the box restarts or you revoke it"
     echo "Confirm with the vault admin key (Touch ID)…"
   } >&2
@@ -669,9 +672,10 @@ EOF2
 # the Azure sign-in of each level, and the settings files. Each part asks before it changes
 # anything outside the box, and each is safe to run again. It installs the list on the box
 # first when the box's is older. `prune` also takes away Azure rights the list no longer names.
-# Setup signs this machine in to Azure when the list has `azure` lines to apply and az is
-# not signed in, and signs out again when it ends, however it ends. A sign-in that was
-# there already is left as it was found.
+# Setup signs in to Azure when the list has `azure` lines to apply and az is not signed
+# in, and ends that sign-in when it ends or is interrupted (a terminal that is killed
+# outright can leave its folder behind in the temporary files). A sign-in that was there
+# already is used and left as it was found.
 _DEPLOY_AZ_HERE=0
 deploy_az_begin() { # project env
   python3 -I "$SCRIPT_DIR/box/devbox-deploy" azure "$(deploy_list_file)" 2>/dev/null | awk -F'\t' -v p="$1" -v e="$2" '$1 == p && $2 == e { f = 1 } END { exit !f }' || return 0
@@ -681,17 +685,23 @@ deploy_az_begin() { # project env
     return 0
   fi
   [ -t 0 ] && [ -t 2 ] || return 0   # no terminal to sign in at: the Azure step says what to do
-  log "— signing in to Azure for this setup (az login); setup signs out when it ends"
-  _DEPLOY_AZ_HERE=1   # before the sign-in: one that is stopped half-way is signed out too
-  trap 'deploy_az_end; exit 130' INT TERM
+  log "— signing in to Azure for this setup (az login); it is signed out when setup ends"
+  # A sign-in of setup's own, in a folder of its own: az's usual folder (a sign-in there
+  # that only looked absent, say) is never touched, and removing the folder ends this one.
+  _DEPLOY_AZ_DIR=$(mktemp -d) || die "setup: could not make a folder for the Azure sign-in"
+  export AZURE_CONFIG_DIR="$_DEPLOY_AZ_DIR"
+  _DEPLOY_AZ_HERE=1   # before the sign-in: one that is stopped half-way is ended too
+  trap 'deploy_az_end; exit 130' INT TERM HUP
   az login --output none || { deploy_az_end; die "setup: the Azure sign-in did not go through"; }
 }
 deploy_az_end() {
   [ "$_DEPLOY_AZ_HERE" = 1 ] || return 0
   _DEPLOY_AZ_HERE=0
-  trap - INT TERM
-  if az logout >/dev/null 2>&1; then log "signed out of Azure on this machine"
-  else warn "could not sign out of Azure — run: az logout"; fi
+  trap - INT TERM HUP
+  az logout >/dev/null 2>&1 || true
+  case "${_DEPLOY_AZ_DIR:-}" in ?*) rm -rf "$_DEPLOY_AZ_DIR" ;; esac
+  unset AZURE_CONFIG_DIR
+  log "signed out of Azure (the sign-in setup made for itself is removed)"
 }
 
 deploy_setup() {
@@ -762,12 +772,21 @@ cmd_deploy() {
   local sub=${1:-} host a
   case "$sub" in
     ''|-*|help) die "usage: $(basename "$0") deploy <project> <env> <action> [name=value ...] | allow <project> <env> [commit | action] [time] | revoke [project [env]] | allowed | list | log [lines] | output [run] | stop [run] | credential <project> <env> <base|change> | azure-key <project> <env> <base|change> [renew] [app=<id> tenant=<id> [subscription=<id>]] | ssh-key <project> <env> <base|change> [renew] [host=<server>[:port] ...]" ;;
-    allow)      shift; deploy_allow "$@"; return ;;
+    allow)      shift; secrets_need_open; deploy_allow "$@"; return ;;
+    # Closing and showing slips go the way they are made, by the vault admin key: asked
+    # through the login user, the answer would be whatever that user's shell chose to say.
+    revoke|allowed)
+      shift; for a in "$@"; do deploy_name_ok "$a" || die "usage: $(basename "$0") deploy revoke [project [env]] | allowed"; done
+      [ "$sub" = revoke ] && [ $# -le 2 ] || [ $# -eq 0 ] || die "usage: $(basename "$0") deploy revoke [project [env]] | allowed"
+      host=$(vaulthelper_host) || exit 1
+      vault_admin_begin "$host"
+      vault_admin "$host" "deploy-$sub" "$@" </dev/null || die "$sub failed (see above)"
+      return ;;
     credential) shift; secrets_need_open; deploy_credential "$@"; return ;;
-    azure-key)  shift; deploy_azure_key "$@"; return ;;
-    ssh-key)    shift; deploy_ssh_key "$@"; return ;;
-    github-key) shift; deploy_github_key "$@"; return ;;
-    setup)      shift; deploy_setup "$@"; return ;;
+    azure-key)  shift; secrets_need_open; deploy_azure_key "$@"; return ;;
+    ssh-key)    shift; secrets_need_open; deploy_ssh_key "$@"; return ;;
+    github-key) shift; secrets_need_open; deploy_github_key "$@"; return ;;
+    setup)      shift; secrets_need_open; deploy_setup "$@"; return ;;
     log)        shift; vault_log "$@"; return ;;
   esac
   for a in "$@"; do case "$a" in -*|*[!A-Za-z0-9._/@+:=-]*) die "deploy: bad argument '$a'" ;; esac; done

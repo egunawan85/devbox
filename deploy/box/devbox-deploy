@@ -15,7 +15,9 @@ change it, its list or its logins.
     branch; it is handed to the command, which decides what to do with an earlier one.
   - An env is `open` or `touch`. In a touch env, `plan` and `apply` actions need a live
     permission slip made by the operator (`devbox deploy allow`, a touch). A slip is for
-    one project and env, a limited time, and one successful apply.
+    one project and env, a limited time, the branch as it was at the touch, and either
+    one commit (its plan, and an apply that may be tried a second time if it fails) or
+    one run of a named action. A new commit on the branch ends it.
   - Actions run as a locked user of their own for each project, env and kind of run
     (under a slip, or not). None can read another's files or processes, so one
     project's code cannot reach another's logins, and a run that needed no slip cannot
@@ -25,8 +27,8 @@ change it, its list or its logins.
   - Every run, refusal and slip is a line in the action log.
 
 WHAT IT CANNOT PREVENT: the command comes from the project's branch. Whoever can put code
-on that branch decides what runs with these logins -- at once in an open env, inside a
-slip's window in a touch env.
+on that branch decides what runs with these logins -- at once in an open env; in a touch
+env, once the operator has made a slip for the branch with that code on it.
 """
 import fcntl, hashlib, json, os, pwd, re, secrets as _secrets, shutil, signal, subprocess, sys, time
 
@@ -43,7 +45,7 @@ SELF = "/usr/local/sbin/devbox-deploy"
 USERS_DIR = STATE + "/u"       # one locked user for each project, env and kind of run
 MAX_ALLOW = 8 * 3600
 MAX_STARTS = 3         # applies that failed at once which one slip may start before it is used up
-MAX_USES = 2           # applies of its commit which one slip covers; a slip for a named action covers one
+MAX_USES = 2           # tries at the apply of its commit which one slip covers (a success ends it); a slip for a named action covers one
 MAX_RUN = 4 * 3600     # no step of a run goes on longer than this
 SLIP_GRACE = 60                # seconds: an apply that ran longer has used its slip, however it ended
 # The last folder holds links, made by configure, to tools the box has only as snaps
@@ -309,9 +311,15 @@ def slips_for(project, env, action, level, takes_commit, commit=None):
     return sorted(out, key=lambda a: a["expires"])
 
 
+def revoke_mark(project, env):
+    # Beside the slips, where the operator's user and root both write; slips() passes
+    # over names that begin with a dot.
+    return os.path.join(ALLOW_DIR, ".revoked.%s.%s" % (project, env))
+
+
 def revoked_since(project, env, since):
     try:
-        return os.lstat(os.path.join(RUN, "lock", "%s.%s.revoked" % (project, env))).st_mtime >= int(since)
+        return os.lstat(revoke_mark(project, env)).st_mtime >= since
     except OSError:
         return False
 
@@ -356,7 +364,7 @@ def show_slips():
         print("no permission slips: plan and apply actions in a touch env will be refused")
     for a in rows:
         left = int(a["expires"] - now)
-        print("%s %s: %s, %d of %d apply(s) left, %dm%02ds left%s" % (
+        print("%s %s: %s, %d of %d tries at an apply left, %dm%02ds left%s" % (
             a["project"], a["env"], slip_what(a), slip_uses(a) - a["uses"], slip_uses(a), left // 60, left % 60,
             ", %d failed start(s) of %d" % (a["starts"], MAX_STARTS) if a["starts"] else ""))
     return 0
@@ -390,6 +398,13 @@ def op_allow(actor, args):
             die("'%s' takes a commit: a slip for it names the commit, not the action" % val, 1)
         if acts[val][0] != "apply":
             die("'%s' changes nothing: any live slip for %s %s covers it" % (val, project, env), 1)
+    # A new slip takes the place of an older one of its kind: they do not add up.
+    for old in slips():
+        if old["project"] == project and old["env"] == env and (old.get("action") == val if kind == "action" else bool(old.get("commit"))):
+            try:
+                os.unlink(old["path"])
+            except OSError:
+                pass
     now = int(time.time())
     a = {"project": project, "env": env, "expires": now + secs, "boot": boot_id(), "made": now, "starts": 0, "uses": 0, "tip": tip, kind: val}
     name = "%d-%s" % (now, _secrets.token_hex(4))
@@ -399,7 +414,7 @@ def op_allow(actor, args):
     os.rename(tmp, os.path.join(ALLOW_DIR, name))
     log(actor, "deploy-allow", "%s/%s" % (project, env), val[:12] if kind == "commit" else val, "%ds, branch at %s" % (secs, tip[:12]))
     print("allowed: %s %s, %s: %s, within %ds" % (
-        project, env, slip_what(a), "its plan actions and up to %d applies" % MAX_USES if kind == "commit" else "one apply", secs))
+        project, env, slip_what(a), "its plan actions, and an apply (tried again once if it fails)" if kind == "commit" else "one apply", secs))
     return 0
 
 
@@ -409,15 +424,15 @@ def do_revoke(actor, args):
     n = 0
     # A slip that a run has taken for an apply is not in the folder: the mark tells that
     # run not to put it back.
-    try:
-        os.makedirs(os.path.join(RUN, "lock"), mode=0o700, exist_ok=True)
-        for name, pr in load_list().items():
-            for e in pr["envs"]:
-                if (not args or name == args[0]) and (len(args) < 2 or e == args[1]):
-                    with open(os.path.join(RUN, "lock", "%s.%s.revoked" % (name, e)), "w"):
-                        pass
-    except OSError:
-        pass
+    for name, pr in load_list().items():
+        for e in pr["envs"]:
+            if (not args or name == args[0]) and (len(args) < 2 or e == args[1]):
+                try:
+                    fd = os.open(revoke_mark(name, e), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+                    os.utime(fd)
+                    os.close(fd)
+                except OSError as err:
+                    sys.stderr.write("devbox-deploy: could not mark %s %s as revoked (%s): a run going on now may keep its slip -- stop it: devbox-deploy stop\n" % (name, e, err.strerror))
     for a in slips():
         if (not args or a["project"] == args[0]) and (len(args) < 2 or a["env"] == args[1]):
             try:
@@ -644,6 +659,30 @@ def on_stop(signum, frame):
     if STOP["unit"]:
         subprocess.call(["/usr/bin/systemctl"] + (["kill", "--signal=KILL"] if STOP["n"] > 1 else ["stop", "--no-block"]) + [STOP["unit"]],
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def own_scope():
+    """A run goes on in a unit that PID 1 made, not in whatever group of processes its
+    caller started it in: the caller owns that group's controls (freeze, a processor
+    limit, kill), and with them could hold this command still between its last look at
+    a slip and the action, or end the part of it that reports how the action went."""
+    want = "/system.slice/devbox-deploy-run-"
+    try:
+        with open("/proc/self/cgroup") as f:
+            here = [l.strip().split(":", 2)[2] for l in f if l.startswith("0::")]
+    except (OSError, IndexError):
+        here = []
+    if here and here[0].startswith(want):
+        return
+    if os.environ.get("DEVBOX_DEPLOY_SCOPED") == "1":
+        die("could not move into a unit of its own -- ask the operator", 1)
+    os.environ["DEVBOX_DEPLOY_SCOPED"] = "1"
+    unit = "devbox-deploy-run-%d-%s" % (os.getpid(), _secrets.token_hex(3))
+    try:
+        os.execv("/usr/bin/systemd-run", ["systemd-run", "--scope", "--quiet", "--collect", "--slice=system.slice",
+                                          "--unit=" + unit, "--", sys.executable, "-I", SELF] + sys.argv[1:])
+    except OSError as e:
+        die("could not start a unit of its own (%s) -- ask the operator" % e.strerror, 1)
 
 
 def stand_firm():
@@ -970,12 +1009,14 @@ def cmd_run(actor, args):
         except OSError:
             pass
         shutil.rmtree(home, ignore_errors=True)
-    # An apply that failed at once (and was not stopped) is a failed start; any other has
-    # used the slip once: it succeeded, or it may have changed things already. A slip for
-    # a commit covers MAX_USES applies of that commit, one for an action covers one.
+    # An apply that succeeded has used the slip up. One that failed at once (and was not
+    # stopped) is a failed start; any other failure is a use: it may have changed things
+    # already. A slip for a commit has MAX_USES uses, so that apply can be tried again.
     if held is not None:
-        if rc != 0 and not stopped and time.time() - began < SLIP_GRACE:
-            slip["starts"] += 1
+        if rc == 0:
+            slip["uses"] = slip_uses(slip)      # done: nothing is left to try again
+        elif not stopped and 0 < rc < 126 and time.time() - began < SLIP_GRACE:
+            slip["starts"] += 1         # the action itself said no, at once; not one that was killed
         else:
             slip["uses"] += 1
         try:
@@ -983,8 +1024,8 @@ def cmd_run(actor, args):
         except OSError:
             back = False
         if back:
-            out.say("the permission slip (%s) has %d apply(s) left" % (slip_what(slip), slip_uses(slip) - slip["uses"]))
-        elif rc != 0 or slip["uses"] < slip_uses(slip):
+            out.say("the permission slip (%s) has %d more try(s) at this apply" % (slip_what(slip), slip_uses(slip) - slip["uses"]))
+        elif rc != 0:
             out.say("the permission slip is used up, has run out or was revoked")
     log(actor, "deploy:" + action, what, head[:12], "ended %s: %d" % (rid, rc))
     out.say("run %s ended: %s" % (rid, "ok" if rc == 0 else "FAILED (%d)" % rc))
@@ -1080,7 +1121,7 @@ def main():
         table = {"op-allow": op_allow, "op-revoke": do_revoke, "op-status": lambda a, b: show_slips()}
         if cmd in table:
             return table[cmd](actor, args[1:])
-        sys.stderr.write("deploy-allow <project> <env> <seconds> | deploy-revoke [project [env]] | deploy-allowed\n")
+        sys.stderr.write("deploy-allow <project> <env> <seconds> commit=<id>|action=<name> tip=<id> | deploy-revoke [project [env]] | deploy-allowed\n")
         return 2
     if cmd in ("", "-h", "--help", "help"):
         sys.stderr.write(__doc__.split("\n\n")[0] + "\n")
@@ -1095,6 +1136,7 @@ def main():
         return cmd_output(actor, args[1:])
     if cmd == "stop":
         return cmd_stop(actor, args[1:])
+    own_scope()
     return cmd_run(actor, args)
 
 

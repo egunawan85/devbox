@@ -18,7 +18,7 @@
 #
 # Nothing is deleted: init keeps the plain folder beside it as ~/.config/devbox.plain-<date>
 # until the operator removes it. Commands that read the folder (vault …, configure, up)
-# stop with "run: devbox secrets open" while it is closed, instead of seeing an empty one.
+# open it at a terminal (its password), or stop, instead of seeing an empty one.
 #
 # It closes itself: DEVBOX_SECRETS_AUTOCLOSE minutes (default 30; 0 = never) after it was
 # opened or last used by a devbox command that reads it. A small background watcher does
