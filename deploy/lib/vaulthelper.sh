@@ -186,10 +186,16 @@ for f in /usr/local/bin/secrets-push /usr/local/sbin/devbox-secrets-push /etc/su
   if [ -e "$f" ] || [ -L "$f" ]; then rm -f "$f"; gone=1; fi
 done
 if [ -d /etc/devbox/push ]; then rm -rf /etc/devbox/push; gone=1; fi
-if id op-push >/dev/null 2>&1; then
-  pkill -KILL -U op-push 2>/dev/null || true
-  if userdel op-push 2>/dev/null; then gone=1; else echo "secrets-push: could not remove the user op-push" >&2; fi
+for u in op-push devbox-push; do   # its user, under the name it has now and its first one
+  id "$u" >/dev/null 2>&1 || continue
+  pkill -KILL -U "$u" 2>/dev/null || true
+  for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -U "$u" >/dev/null 2>&1 || break; sleep 0.3; done
+  if userdel "$u" 2>/dev/null; then gone=1; echo "secrets-push: removed the user $u"
+  else echo "secrets-push: could not remove the user $u (it owns no files and cannot log in; the next configure --admin tries again)" >&2; fi
+done
+if [ "$gone" = 1 ]; then
+  echo "secrets-push: the earlier push program and what it kept here are removed (a project's own push runs through devbox-deploy)"
+  echo "secrets-push: if you made an Azure login for it (an app named devbox-secrets-push), delete that app and its role assignments in Azure -- not the role 'Devbox Secrets Push', which devbox-deploy uses -- and remove push-credential.json and push.list from this profile's folder on your machine"
 fi
-[ "$gone" = 0 ] || echo "secrets-push: removed the earlier push program, its user, list and Azure login (a project's own push runs through devbox-deploy)"
 EOF2
 }

@@ -782,6 +782,12 @@ azure     example-web prd change Devbox_Secrets_Push /subscriptions/<id>/resourc
 - The project's command may end with a status of its own for "something would change"
   (the kit's is 2); the pipe reports any status but 0 as FAILED, with the number.
 
+An earlier version had a program of its own for this, `secrets-push`. `configure --admin`
+removes it from a box (the script, its user, its list and its Azure login's password).
+If you made that Azure login, delete it in Azure too: the app `devbox-secrets-push` and
+its role assignments (not the role `Devbox Secrets Push`, which is used above), and
+remove `push-credential.json` and `push.list` from the profile's folder on your machine.
+
 What it does not close:
 
 - **The branch's code is handed the secrets.** In an open env that is whoever can put

@@ -167,6 +167,14 @@ s=$(al example-web 0m); check "no time at all" 'has "$s" "between 1 second and 8
 s=$(al 'example;id' 5m); check "a bad entry name" 'has "$s" "bad entry name"' "$s"
 s=$(al example-web 'A;B' 5m); check "a bad key name" 'has "$s" "bad key name"' "$s"
 
+echo "the earlier secrets-push program"
+s=$(render admin_root_body)
+check "the root part takes it away: script, link, sudo rule, folder, user" \
+  'has "$s" "/usr/local/sbin/devbox-secrets-push" && has "$s" "/usr/local/bin/secrets-push" && has "$s" "/etc/sudoers.d/93-devbox-secrets-push" && has "$s" "rm -rf /etc/devbox/push" && has "$s" "for u in op-push devbox-push"'
+check "and nothing installs it any more" '! has "$s" "secrets-push: installed"'
+g=$(render secretspush_gone_script)
+check "the removal is a script bash accepts, and says what to delete in Azure" 'printf "%s\n" "$g" | bash -n && has "$g" "devbox-secrets-push), delete that app"'
+
 echo
 echo "vaulthelper: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
