@@ -778,6 +778,7 @@ deploy_setup() {
 # line (an open quote, bracket or `, or a \ at the end), since a line inside one could
 # pass for a setting; or a line ends in a bare carriage return.
 deploy_keep_lines() {
+  [ -f "$1" ] && [ -r "$1" ] || { echo "setup: cannot read $1" >&2; return 1; }
   if ! LC_ALL=C tr -d '\000' < "$1" | cmp -s - "$1"; then
     echo "setup: $1 holds a NUL byte: keep= takes a master of plain lines alone" >&2; return 1
   fi
@@ -827,7 +828,7 @@ deploy_keep_lines() {
       sub(/^[ \t]*(export[ \t]+)?/, "", t)
       if (!match(t, /^[A-Za-z_][A-Za-z0-9_]*=/)) { odd = at(odd, NR); next }
       name = substr(t, 1, RLENGTH - 1); v = substr(t, RLENGTH + 1)
-      if (index(v, "$(") || index(v, "`") || index(v, "${") || index(v, "$" sq)) { odd = at(odd, NR); next }   # a command inside a value: not a plain line
+      if (index(v, "$(") || index(v, "`") || index(v, "${") || index(v, "$[") || index(v, "$" sq)) { odd = at(odd, NR); next }   # a command inside a value: not a plain line
       if (scan(v)) { long = at(long, NR); next }
       if (!(name in want)) next
       if (!word(v)) { more = at(more, NR); badname[name] = 1; delete out[name]; next }
@@ -837,7 +838,7 @@ deploy_keep_lines() {
       for (i = 1; i <= n; i++) if (!(k[i] in out) && !(k[i] in badname)) miss = miss " " k[i]
       whole = (cr != "" || odd != "" || long != "")
       if (cr != "")   print "setup: " file ": a bare carriage return on line " cr ": keep= cannot tell the lines apart" > "/dev/stderr"
-      if (odd != "")  print "setup: " file ": line " odd " is not a blank, a comment or a plain NAME=value (no command in it): keep= takes a master of those alone" > "/dev/stderr"
+      if (odd != "")  print "setup: " file ": line " odd " is not a blank, a comment or a plain NAME=value (no command or shell expansion on it): keep= takes a master of those alone" > "/dev/stderr"
       if (long != "") print "setup: " file ": a value runs past line " long ": keep= needs every value of the master on one line" > "/dev/stderr"
       if (more != "") print "setup: " file ": line " more " holds more than one plain value: write it NAME=value, or NAME=\"a value\", in plain characters" > "/dev/stderr"
       if (miss != "" && !whole) print "setup: " file " sets none of:" miss "   (named by keep= in the deploy list)" > "/dev/stderr"
@@ -907,7 +908,7 @@ deploy_settings_place() {
       # are still delivered, as they are, whole file and all: say so, since the list no
       # longer accounts for them.
       if [ -d "$dir/repo" ] && [ -n "$(find "$dir/repo" -type l -print -quit)" ]; then
-        warn "$dir/repo holds links the deploy list does not name: they are still what the box is handed for that login, whole files included. Remove them if the list was meant to replace them, then run setup again"
+        warn "$dir/repo holds links the deploy list does not name: they are still what the box is handed for that login, whole files included. If the list was meant to replace them, take them away here and on the box with: $(basename "$0") deploy setup $project $env prune"
       fi
       return 0
     fi
@@ -960,7 +961,7 @@ deploy_settings_drop() {
 }
 
 deploy_setup_run() {
-  local project=${1:-} env=${2:-} prune=${3:-} rows level mode did=0 l host
+  local project=${1:-} env=${2:-} prune=${3:-} rows level mode did=0 l host dir made
   deploy_name_ok "$project" && deploy_name_ok "$env" && { [ $# -eq 2 ] || { [ $# -eq 3 ] && [ "$prune" = prune ]; }; } \
     || die "usage: $(basename "$0") deploy setup <project> <env> [prune]"
   deploy_list >/dev/null || die "invalid deploy list (see above)"
@@ -976,8 +977,24 @@ deploy_setup_run() {
   rows=$(python3 -I "$SCRIPT_DIR/box/devbox-deploy" extras "$(deploy_list_file)" | awk -F'\t' -v p="$project" -v e="$env" '$2 == p && $3 == e') || die "invalid deploy list"
   # Settings files setup delivered before, for a login the list gives none now, are still
   # to be taken off the box: that is work even when the list has no line left for it.
-  [ -n "$rows" ] || [ -f "$(deploy_settings_made "$project" "$env" base)" ] || [ -f "$(deploy_settings_made "$project" "$env" change)" ] \
-    || die "setup: the deploy list has no github, azure or settings lines for $project $env"
+  # With prune, links in a login's repo/ that the list does not account for (put there by
+  # hand, or by a setup older than the record) are taken for setup's to remove: recorded
+  # here, so that the steps below take them away and off the box, and try again if that fails.
+  if [ "$prune" = prune ]; then
+    for level in base change; do
+      dir="$(deploy_cred_root)/$project/$env/$level"; made=$(deploy_settings_made "$project" "$env" "$level")
+      [ ! -f "$made" ] && [ -d "$dir/repo" ] && [ -n "$(find "$dir/repo" -type l -print -quit)" ] \
+        && [ -z "$(printf '%s\n' "$rows" | awk -F'\t' -v l="$level" '$1 == "settings" && $4 == l')" ] || continue
+      ( umask 077; mkdir -p "$(dirname "$made")" ) || die "setup: could not make $(dirname "$made")"
+      ( cd "$dir/repo" && find . -type l | sed 's#^\./##' ) > "$made" || die "setup: could not write $made"
+      log "— prune: $project $env ($level) is given no settings by the list: its $(grep -c . "$made") link(s) go, here and on the box"
+    done
+  fi
+  if [ -z "$rows" ] && [ ! -f "$(deploy_settings_made "$project" "$env" base)" ] && [ ! -f "$(deploy_settings_made "$project" "$env" change)" ]; then
+    # Nothing to do, but links an older setup left are still pointed out before it says so.
+    deploy_settings_place "$project" "$env" base; deploy_settings_place "$project" "$env" change
+    die "setup: the deploy list has no github, azure or settings lines for $project $env"
+  fi
   for l in $(printf '%s\n' "$rows" | awk -F'\t' '$1 == "github" { print $4 ":" $5 }'); do
     level=${l%%:*}; mode=${l##*:}
     log "— the repository key ($level, $mode)"
