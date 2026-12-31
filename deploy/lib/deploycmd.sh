@@ -30,8 +30,10 @@
 #   env     NAME=value lines for the run's environment (e.g. GH_TOKEN)
 #   home/   files for the run's home (e.g. home/.ssh/id_ed25519)
 #   repo/   settings files placed in the project copy before the action runs (e.g.
-#           repo/deploy/config/.env.provision.prd). Here a link to the master file in
-#           the secrets folder is followed, so there is one master copy.
+#           repo/deploy/config/.env.provision.prd). Here a link is followed: to the
+#           master file in the secrets folder, so there is one master copy, or for a
+#           `settings` line with keep= to a copy of the named settings alone, made anew
+#           from the master by each setup or delivery.
 # On the box they are root-only and do not depend on the vault being unsealed; a run is
 # handed a copy of just its own.
 #
@@ -356,6 +358,12 @@ deploy_credential() {
   level=$(deploy_login "$level") || die "usage: $(basename "$0") deploy credential <project> <env> <base|change>"
   deploy_cred_renamed "$project" "$env"
   dir="$(deploy_cred_root)/$project/$env/$level"
+  # What the list says of this login's settings files is made anew first, so that a line
+  # with keep= never sends more than it names, whichever command delivers.
+  if [ -f "$(deploy_list_file)" ] && [ -n "$(deploy_settings_rows "$project" "$env" 2>/dev/null)" ]; then
+    deploy_settings_check "$project" "$env"
+    deploy_settings_place "$project" "$env" "$level" || true
+  fi
   [ -d "$dir" ] || die "no login folder at $dir — put an 'env' file (NAME=value lines), a 'home/' tree and/or a 'repo/' tree there"
   [ -f "$dir/env" ] || [ -d "$dir/home" ] || [ -d "$dir/repo" ] || die "$dir holds none of: an 'env' file, a 'home' folder, a 'repo' folder"
   # Links are followed under repo/ only (to the master settings files); each must lead to a file.
@@ -748,34 +756,151 @@ deploy_setup() {
   return "$rc"
 }
 
-# deploy_keep_lines <master> <NAME,NAME...> — the master's lines that set one of those
-# names, as they are written, and no other line (no comment, no other setting). Fails,
-# naming it, when a name is set nowhere in the master (a deploy would miss it), or when a
-# kept value opens a quote its line does not close (the rest of it would be left behind).
+# deploy_keep_lines <master> <NAME,NAME...> — one line `NAME=value` for each of those
+# names, from the master's last line that sets it, and nothing else of the master: no
+# comment (one after the value is dropped), no other setting, nothing more a line holds.
+# A kept value is one word: plain (no blank, quote or shell sign), or whole in "..." or
+# '...'. It prints nothing and fails, naming what it found, when: a name is set nowhere;
+# a kept line holds more than its one value; any value of the master, kept or not, runs
+# past its line (an open quote, an open $( or a \ at the end), since a line inside one
+# could pass for a setting; or the file's lines do not end in a newline.
 deploy_keep_lines() {
-  awk -v keep="$2" -v file="$1" '
+  awk -v keep="$2" -v file="$1" -v sq="'" '
+    function scan(v,    i, c, n, st, depth, prev) {   # -> 1 when the value runs past its line
+      n = length(v); st = ""; depth = 0; prev = " "
+      for (i = 1; i <= n; i++) {
+        c = substr(v, i, 1)
+        if (st == "") {
+          if (c == "\\") { if (i == n) return 1; i++; prev = "x"; continue }
+          if (c == "\"") st = "d"
+          else if (c == sq) st = "s"
+          else if (c == "#" && (prev == " " || prev == "\t")) break
+          else if (c == "$" && substr(v, i + 1, 1) == "(") depth++
+          else if (c == ")" && depth > 0) depth--
+        } else if (st == "d") {
+          if (c == "\\") { if (i == n) return 1; i++ }
+          else if (c == "\"") st = ""
+        } else if (c == sq) st = ""
+        prev = c
+      }
+      return (st != "" || depth > 0)
+    }
+    function word(v,    i, c, n, q, rest) {            # -> the one value of a kept line into W, or 0
+      n = length(v); q = substr(v, 1, 1); W = ""
+      if (q == "\"" || q == sq) {
+        for (i = 2; i <= n; i++) { c = substr(v, i, 1); if (c == q) break; if (q == "\"" && c == "\\") return 0 }
+        if (i > n) return 0
+      } else {
+        for (i = 1; i <= n; i++) { c = substr(v, i, 1); if (index(" \t;&|<>()$`\\\"" sq, c)) break }
+        i--
+      }
+      W = substr(v, 1, i); rest = substr(v, i + 1)
+      if (rest ~ /^[ \t]*$/ || rest ~ /^[ \t]+#/) return 1
+      return 0
+    }
     BEGIN { n = split(keep, k, ","); for (i = 1; i <= n; i++) want[k[i]] = 1 }
     {
-      t = $0; sub(/\r$/, "", t); sub(/^[ \t]*(export[ \t]+)?/, "", t)
+      t = $0; sub(/\r$/, "", t)
+      if (index(t, "\r")) { cr = 1; next }
+      ex = (t ~ /^[ \t]*export[ \t]+/) ? "export " : ""
+      sub(/^[ \t]*(export[ \t]+)?/, "", t)
       if (!match(t, /^[A-Za-z_][A-Za-z0-9_]*=/)) next
-      name = substr(t, 1, RLENGTH - 1); if (!(name in want)) next
-      v = substr(t, RLENGTH + 1); q = substr(v, 1, 1)
-      if ((q == "\"" || q == "\047") && index(substr(v, 2), q) == 0) { bad = bad " " name; next }
-      print $0; seen[name] = 1
+      name = substr(t, 1, RLENGTH - 1); v = substr(t, RLENGTH + 1)
+      if (scan(v)) { if (index(long " ", " " name " ") == 0) long = long " " name; next }
+      if (!(name in want)) next
+      if (!word(v)) { if (index(more " ", " " name " ") == 0) more = more " " name; delete out[name]; next }
+      out[name] = ex name "=" W
     }
     END {
-      for (i = 1; i <= n; i++) if (!(k[i] in seen) && index(bad " ", " " k[i] " ") == 0) miss = miss " " k[i]
-      if (bad != "")  print "setup: in " file ", the value of" bad " opens a quote its line does not close" > "/dev/stderr"
-      if (miss != "") print "setup: " file " sets none of:" miss "   (named by keep= in the deploy list)" > "/dev/stderr"
-      exit (bad != "" || miss != "") ? 1 : 0
+      for (i = 1; i <= n; i++) if (!(k[i] in out) && index(more " ", " " k[i] " ") == 0) miss = miss " " k[i]
+      if (cr)         print "setup: " file " has lines that do not end in a newline (a bare carriage return): keep= cannot tell its lines apart" > "/dev/stderr"
+      if (long != "") print "setup: in " file ", a value runs past its line (" substr(long, 2) "): keep= needs every value of the master on one line" > "/dev/stderr"
+      if (more != "") print "setup: in " file ", the line of" more " holds more than one plain or quoted value: write it NAME=value, or NAME=\"a value\"" > "/dev/stderr"
+      if (miss != "" && long == "" && !cr) print "setup: " file " sets none of:" miss "   (named by keep= in the deploy list)" > "/dev/stderr"
+      if (cr || long != "" || more != "" || miss != "") exit 1
+      for (i = 1; i <= n; i++) print out[k[i]]
     }' "$1"
 }
 
+# deploy_settings_rows <project> <env> — the list's settings lines for it, tab-separated:
+# settings, project, env, level, path, master[, names kept].
+deploy_settings_rows() {
+  python3 -I "$SCRIPT_DIR/box/devbox-deploy" extras "$(deploy_list_file)" \
+    | awk -F'\t' -v p="$1" -v e="$2" '$1 == "settings" && $2 == p && $3 == e'
+}
+
+# deploy_settings_check <project> <env> — every master the list names is there, and every
+# keep= can be met, for both logins: asked before anything is changed, so that a wrong
+# name leaves the box, GitHub and Azure as they were.
+deploy_settings_check() {
+  local rows l path master keep
+  rows=$(deploy_settings_rows "$1" "$2") || die "invalid deploy list"
+  [ -n "$rows" ] || return 0
+  secrets_need_open
+  while IFS=$'\t' read -r _ _ _ l path master keep; do
+    [ -f "$DEVBOX_HOME/$master" ] || die "setup: no such file $DEVBOX_HOME/$master (named by a settings line)"
+    [ -z "$keep" ] || deploy_keep_lines "$DEVBOX_HOME/$master" "$keep" >/dev/null \
+      || die "nothing was changed: the login delivered before, if any, is still what the box hands a run of $1 $2"
+  done <<EOF2
+$rows
+EOF2
+}
+
+# deploy_settings_place <project> <env> <level> — that login's repo/ made anew from the
+# list: a link to the master for a whole file, and for a line with keep= a link to a copy
+# of the named settings alone. The copies are made each time, and kept beside the login
+# folders (<login folders>/.kept, inside the secrets folder unless DEPLOY_CRED_DIR points
+# elsewhere), never in one. -> 0 when the list gives this login settings files, 1 when none.
+deploy_settings_place() {
+  local project=$1 env=$2 level=$3 rows dir kept l path master keep n=0
+  rows=$(deploy_settings_rows "$project" "$env" | awk -F'\t' -v l="$level" '$4 == l') || die "invalid deploy list"
+  dir="$(deploy_cred_root)/$project/$env/$level"
+  kept="$(deploy_cred_root)/.kept/$project/$env/$level"
+  # The links made before are taken away and made again; a real file someone put there by
+  # hand is theirs, and is not removed without their saying so.
+  if [ -d "$dir/repo" ]; then
+    [ -z "$(find "$dir/repo" -type f -print -quit)" ] \
+      || die "setup: $dir/repo holds real files, not links setup made — move them to the secrets folder and name them in 'settings' lines, or remove them"
+    find "$dir/repo" -type l -delete
+    find "$dir/repo" -depth -type d -empty -delete
+  fi
+  rm -rf "$kept"
+  [ -n "$rows" ] || return 1
+  secrets_need_open
+  while IFS=$'\t' read -r _ _ _ l path master keep; do
+    [ -f "$DEVBOX_HOME/$master" ] || die "setup: no such file $DEVBOX_HOME/$master (named by a settings line)"
+    mkdir -p "$dir/repo/$(dirname "$path")"
+    if [ -n "$keep" ]; then
+      ( umask 077; mkdir -p "$kept/$(dirname "$path")" && deploy_keep_lines "$DEVBOX_HOME/$master" "$keep" > "$kept/$path" ) \
+        || { rm -rf "$kept"; find "$dir/repo" -type l -delete; die "setup: nothing delivered for $project $env ($level): what the box had before is still what it hands a run"; }
+      ln -sf "$kept/$path" "$dir/repo/$path"
+      log "  $path: $(printf '%s' "$keep" | tr ',' ' ' | wc -w | tr -d ' ') setting(s) of $master, and nothing else of it"
+    else
+      ln -sf "$DEVBOX_HOME/$master" "$dir/repo/$path"
+    fi
+    n=$((n + 1))
+  done <<EOF2
+$rows
+EOF2
+  return 0
+}
+
+# deploy_settings_drop <project> <env> <level> — take from the box the settings files
+# delivered for a login the list gives none any more.
+deploy_settings_drop() {
+  local host
+  host=$(vaulthelper_host) || exit 1
+  log "— $1 $2 ($3): the list gives this login no settings files now: taking the delivered ones off $host"
+  printf "set -eu\nd='/etc/devbox/deploy/cred/%s/%s/%s'\nrm -rf \"\$d/repo\"\nrmdir \"\$d\" 2>/dev/null || true\necho \"deploy: removed the settings files of the '%s' login of %s %s\"\n" "$1" "$2" "$3" "$3" "$1" "$2" \
+    | box_root "$host" || die "could not remove them (see above)"
+}
+
 deploy_setup_run() {
-  local project=${1:-} env=${2:-} prune=${3:-} rows level mode path master dir did=0 l host keep kept
+  local project=${1:-} env=${2:-} prune=${3:-} rows level mode dir did=0 l host had
   deploy_name_ok "$project" && deploy_name_ok "$env" && { [ $# -eq 2 ] || { [ $# -eq 3 ] && [ "$prune" = prune ]; }; } \
     || die "usage: $(basename "$0") deploy setup <project> <env> [prune]"
   deploy_list >/dev/null || die "invalid deploy list (see above)"
+  deploy_settings_check "$project" "$env"
   # The box first, when what it has is not what this machine would send now (a changed list).
   host=$(vaulthelper_host) || exit 1
   if admin_stale "$host"; then
@@ -796,41 +921,20 @@ deploy_setup_run() {
     ( deploy_azure_key "$project" "$env" "$level" $prune ) || die "setup stopped at the Azure sign-in"
     did=1
   done
-  for level in $(printf '%s\n' "$rows" | awk -F'\t' '$1 == "settings" { print $4 }' | sort -u); do
-    secrets_need_open
+  for level in base change; do
     dir="$(deploy_cred_root)/$project/$env/$level"
-    # The links setup made before are taken away and made again; a real file someone put
-    # there by hand is theirs, and is not removed without their saying so.
-    if [ -d "$dir/repo" ]; then
-      [ -z "$(find "$dir/repo" -type f -print -quit)" ] \
-        || die "setup: $dir/repo holds real files, not links setup made — move them to the secrets folder and name them in 'settings' lines, or remove them"
-      find "$dir/repo" -type l -delete
-      find "$dir/repo" -depth -type d -empty -delete
+    had=0; { [ -d "$dir/repo" ] || [ -d "$(deploy_cred_root)/.kept/$project/$env/$level" ]; } && had=1
+    if [ -n "$(printf '%s\n' "$rows" | awk -F'\t' -v l="$level" '$1 == "settings" && $4 == l')" ]; then
+      log "— the settings files ($level)"
+      deploy_credential "$project" "$env" "$level"   # makes repo/ anew from the list first
+      did=1
+    elif [ "$had" = 1 ]; then
+      # Its last settings line is gone from the list: what was delivered for it goes too.
+      deploy_settings_place "$project" "$env" "$level" || true
+      if [ -f "$dir/env" ] || [ -d "$dir/home" ]; then deploy_credential "$project" "$env" "$level"
+      else deploy_settings_drop "$project" "$env" "$level"; fi
+      did=1
     fi
-    # A line with keep= gets a copy holding those settings alone, made anew each time and
-    # kept beside the login folders (inside the secrets folder), never in one: the link in
-    # repo/ leads to it. The master is not changed.
-    kept="$(deploy_cred_root)/.kept/$project/$env/$level"
-    rm -rf "$kept"
-    while IFS=$'\t' read -r _ _ _ l path master keep; do
-      [ "$l" = "$level" ] || continue
-      [ -f "$DEVBOX_HOME/$master" ] || die "setup: no such file $DEVBOX_HOME/$master (named by a settings line)"
-      mkdir -p "$dir/repo/$(dirname "$path")"
-      if [ -n "$keep" ]; then
-        ( umask 077; mkdir -p "$kept/$(dirname "$path")" ) || die "setup: could not make $kept"
-        ( umask 077; deploy_keep_lines "$DEVBOX_HOME/$master" "$keep" > "$kept/$path" ) \
-          || { rm -rf "$kept"; die "setup: nothing delivered for $project $env ($level)"; }
-        ln -sf "$kept/$path" "$dir/repo/$path"
-        log "  $path: $(printf '%s' "$keep" | tr ',' ' ' | wc -w | tr -d ' ') setting(s) of $master, and nothing else of it"
-      else
-        ln -sf "$DEVBOX_HOME/$master" "$dir/repo/$path"
-      fi
-    done <<EOF2
-$(printf '%s\n' "$rows" | awk -F'\t' '$1 == "settings"')
-EOF2
-    log "— the settings files ($level)"
-    deploy_credential "$project" "$env" "$level"
-    did=1
   done
   [ "$did" = 1 ] && log "setup of $project $env is done — try a read action: $(basename "$0") deploy $project $env <action>"
 }

@@ -685,7 +685,7 @@ Master on your machine, in the protected folder:
 |---|---|
 | `env` | `NAME=value` lines for the run's environment. `GH_TOKEN` also becomes git's password for https remotes (through the run's own `~/.gitconfig`). |
 | `home/` | files for the run's home, e.g. `home/.ssh/id_ed25519`, `home/.ssh/known_hosts` |
-| `repo/` | settings files placed in the project copy, e.g. `repo/deploy/config/.env.provision.prd`. A link to the master file in the secrets folder is followed, so there is one master copy. |
+| `repo/` | settings files placed in the project copy, e.g. `repo/deploy/config/.env.provision.prd`. A link is followed: to the master file in the secrets folder, so there is one master copy, or, for a `settings` line with `keep=`, to a copy of the named settings alone (under `deploy-cred/.kept/`, made anew at each delivery). |
 
 Deliver a folder with `devbox deploy credential <project> <env> <base|change>`. On the box
 it is readable by root alone (`/etc/devbox/deploy/cred`) and does not depend on the vault
@@ -824,9 +824,23 @@ What it does not close:
    where it goes in the project, and its master under the profile's folder. A last word
    `keep=NAME,NAME` hands over those settings of the master and nothing else of it, so a
    master that also holds a platform token (one a setup job needs and a deploy does not)
-   stays one file: setup makes the copy on your machine each time it runs, and refuses
-   when a named setting is not in the master. Change the master or the names, and run
-   setup again. `vaultfile` gives one action a file of secrets from the box's vault
+   stays one file:
+
+   ```
+   settings example-web prd base deploy/config/.env.provision.prd secrets/example-web/provision.prd keep=ENV,VAULT,SITE_HOST
+   ```
+
+   Your machine makes the copy, one line `NAME=value` for each name, each time a login is
+   delivered (`setup`, or `credential`); the master is not changed. It refuses, before it
+   changes anything, when a named setting is not in the master, when a kept line holds
+   more than its one value, or when any value of the master runs past its line. Change
+   the master or the names, and run setup again: the box has what was delivered last.
+   Taking a login's last `settings` line away removes what was delivered for it at the
+   next setup. `keep=` does not take back a token that a whole file already carried to
+   the box: runs since then were handed it, so change that token. And a master under
+   `secrets/` is also loaded into the box's vault with the rest of that folder: the
+   session sees it only if `secrets.map` names it. `vaultfile` gives one action a file
+   of secrets from the box's vault
    (above).
 2. **Set it up**: `devbox deploy setup <project> <env>`, with `gh` and `az` signed in on
    your machine. It installs the list on the box if the box's is older, makes the keys on
