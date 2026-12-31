@@ -748,8 +748,31 @@ deploy_setup() {
   return "$rc"
 }
 
+# deploy_keep_lines <master> <NAME,NAME...> — the master's lines that set one of those
+# names, as they are written, and no other line (no comment, no other setting). Fails,
+# naming it, when a name is set nowhere in the master (a deploy would miss it), or when a
+# kept value opens a quote its line does not close (the rest of it would be left behind).
+deploy_keep_lines() {
+  awk -v keep="$2" -v file="$1" '
+    BEGIN { n = split(keep, k, ","); for (i = 1; i <= n; i++) want[k[i]] = 1 }
+    {
+      t = $0; sub(/\r$/, "", t); sub(/^[ \t]*(export[ \t]+)?/, "", t)
+      if (!match(t, /^[A-Za-z_][A-Za-z0-9_]*=/)) next
+      name = substr(t, 1, RLENGTH - 1); if (!(name in want)) next
+      v = substr(t, RLENGTH + 1); q = substr(v, 1, 1)
+      if ((q == "\"" || q == "\047") && index(substr(v, 2), q) == 0) { bad = bad " " name; next }
+      print $0; seen[name] = 1
+    }
+    END {
+      for (i = 1; i <= n; i++) if (!(k[i] in seen) && index(bad " ", " " k[i] " ") == 0) miss = miss " " k[i]
+      if (bad != "")  print "setup: in " file ", the value of" bad " opens a quote its line does not close" > "/dev/stderr"
+      if (miss != "") print "setup: " file " sets none of:" miss "   (named by keep= in the deploy list)" > "/dev/stderr"
+      exit (bad != "" || miss != "") ? 1 : 0
+    }' "$1"
+}
+
 deploy_setup_run() {
-  local project=${1:-} env=${2:-} prune=${3:-} rows level mode path master dir did=0 l host
+  local project=${1:-} env=${2:-} prune=${3:-} rows level mode path master dir did=0 l host keep kept
   deploy_name_ok "$project" && deploy_name_ok "$env" && { [ $# -eq 2 ] || { [ $# -eq 3 ] && [ "$prune" = prune ]; }; } \
     || die "usage: $(basename "$0") deploy setup <project> <env> [prune]"
   deploy_list >/dev/null || die "invalid deploy list (see above)"
@@ -784,11 +807,24 @@ deploy_setup_run() {
       find "$dir/repo" -type l -delete
       find "$dir/repo" -depth -type d -empty -delete
     fi
-    while IFS=$'\t' read -r _ _ _ l path master; do
+    # A line with keep= gets a copy holding those settings alone, made anew each time and
+    # kept beside the login folders (inside the secrets folder), never in one: the link in
+    # repo/ leads to it. The master is not changed.
+    kept="$(deploy_cred_root)/.kept/$project/$env/$level"
+    rm -rf "$kept"
+    while IFS=$'\t' read -r _ _ _ l path master keep; do
       [ "$l" = "$level" ] || continue
       [ -f "$DEVBOX_HOME/$master" ] || die "setup: no such file $DEVBOX_HOME/$master (named by a settings line)"
       mkdir -p "$dir/repo/$(dirname "$path")"
-      ln -sf "$DEVBOX_HOME/$master" "$dir/repo/$path"
+      if [ -n "$keep" ]; then
+        ( umask 077; mkdir -p "$kept/$(dirname "$path")" ) || die "setup: could not make $kept"
+        ( umask 077; deploy_keep_lines "$DEVBOX_HOME/$master" "$keep" > "$kept/$path" ) \
+          || { rm -rf "$kept"; die "setup: nothing delivered for $project $env ($level)"; }
+        ln -sf "$kept/$path" "$dir/repo/$path"
+        log "  $path: $(printf '%s' "$keep" | tr ',' ' ' | wc -w | tr -d ' ') setting(s) of $master, and nothing else of it"
+      else
+        ln -sf "$DEVBOX_HOME/$master" "$dir/repo/$path"
+      fi
     done <<EOF2
 $(printf '%s\n' "$rows" | awk -F'\t' '$1 == "settings"')
 EOF2

@@ -821,8 +821,13 @@ What it does not close:
    leave out every flag that weakens a check. `github` gives that env and level a key of
    its own for the repository, read-only or `write`. `azure` gives its Azure sign-in one
    right on one resource. `settings` names a file the deploy reads that is not in git:
-   where it goes in the project, and its master under the profile's folder. `vaultfile`
-   gives one action a file of secrets from the box's vault (above).
+   where it goes in the project, and its master under the profile's folder. A last word
+   `keep=NAME,NAME` hands over those settings of the master and nothing else of it, so a
+   master that also holds a platform token (one a setup job needs and a deploy does not)
+   stays one file: setup makes the copy on your machine each time it runs, and refuses
+   when a named setting is not in the master. Change the master or the names, and run
+   setup again. `vaultfile` gives one action a file of secrets from the box's vault
+   (above).
 2. **Set it up**: `devbox deploy setup <project> <env>`, with `gh` and `az` signed in on
    your machine. It installs the list on the box if the box's is older, makes the keys on
    the box, shows what it will change on GitHub and in

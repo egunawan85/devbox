@@ -85,6 +85,8 @@ t("the logins are named base and change, and their earlier names still read", no
 t("any other name for a login is refused", bool(m.parse_list(gb + "github p dev all write\n")[1]))
 t("a github key needs the repository written for ssh", bool(m.parse_list(base + "github p dev read write\n")[1]))
 t("a settings path may not climb out", bool(m.parse_list(gb + "settings p dev read ../x secrets/x\n")[1]) and bool(m.parse_list(gb + "settings p dev read .git/config secrets/x\n")[1]))
+t("a settings line may keep named settings alone", m.parse_list(gb + "settings p dev base a/b secrets/p/y keep=ENV,VAULT_1\n")[0]["p"]["settings"] == [("dev", "base", "a/b", "secrets/p/y", "ENV,VAULT_1")])
+t("keep= needs names, each once, and nothing else is taken for it", all(bool(m.parse_list(gb + "settings p dev base a/b secrets/p/y " + w + "\n")[1]) for w in ("keep=", "keep=A,A", "keep=1X", "keep=A,", "keep=A-B", "only=A", "keep=A extra", "keep=../x")))
 import tempfile
 d = tempfile.mkdtemp(); f = os.path.join(d, "e")
 m.write_envfile(f, {"A": 'x"y\\z', "GH": "$TOKEN"})
@@ -315,6 +317,37 @@ check "a login folder under its earlier name takes the new one" '[ -d "$DH/deplo
 rm "$DH/deploy-cred/example-web/prd/change/home/x"; mkdir -p "$DH/deploy-cred/example-web/prd/change/repo"; ln -s /no/such/file "$DH/deploy-cred/example-web/prd/change/repo/x"
 s=$(render deploy_credential example-web prd change); rc=$?
 check "a settings link that leads nowhere is refused" '[ $rc -ne 0 ] && has "$s" "does not lead to a file"' "$s"
+
+echo "settings kept by name"
+M="$DH/secrets/example-web"; mkdir -p "$M"
+printf '# facts\nENV=prd\nexport VAULT="kv-example"\n  SITE_HOST=example.test # note\nPLATFORM_TOKEN=fake-token-000000\nNOTE="first\nsecond"\nENVX=no\n' > "$M/provision.prd"
+keepl() { render deploy_keep_lines "$M/provision.prd" "$1"; }
+s=$(keepl ENV,VAULT,SITE_HOST); rc=$?
+check "the named settings are passed on as written, and nothing else" '[ $rc -eq 0 ] && [ "$s" = "$(printf "ENV=prd\nexport VAULT=\"kv-example\"\n  SITE_HOST=example.test # note")" ]' "$s"
+check "a setting whose name only begins the same is not taken" '! has "$s" "ENVX"'
+s=$(keepl ENV,NOPE); rc=$?
+check "a name the master does not set is refused, by name" '[ $rc -ne 0 ] && has "$s" "sets none of: NOPE"' "$s"
+s=$(keepl ENV,NOTE); rc=$?
+check "a kept value that runs past its line is refused" '[ $rc -ne 0 ] && has "$s" "NOTE opens a quote"' "$s"
+good; printf 'settings example-web prd base deploy/config/.env.provision.prd secrets/example-web/provision.prd keep=ENV,VAULT\nsettings example-web prd base deploy/config/whole secrets/example-web/provision.prd\n' >> "$L"; cp "$L" "$DH/deploy.list"
+setup_stub() { HOME="$H" DEVBOX_CONF="$CONF" DEVBOX_PROFILE=example SCRIPT_DIR="$ROOT/deploy" bash -c '
+    set -euo pipefail
+    . "$SCRIPT_DIR/lib/common.sh"; . "$SCRIPT_DIR/lib/setup.sh"; . "$SCRIPT_DIR/lib/secretsdir.sh"
+    . "$SCRIPT_DIR/lib/vaultlock.sh"; . "$SCRIPT_DIR/lib/vaulthelper.sh"; . "$SCRIPT_DIR/lib/deploycmd.sh"
+    DEVBOX_PROFILE=example; CONF=$DEVBOX_CONF; load_conf; . "$SCRIPT_DIR/os/linux.sh"
+    vaulthelper_host() { echo box.example; }; admin_stale() { return 1; }; secrets_need_open() { :; }; deploy_credential() { echo "delivered $*"; }
+    deploy_setup_run "$@"' _ "$@" 2>&1; }
+s=$(setup_stub example-web prd); rc=$?
+K="$DH/deploy-cred/.kept/example-web/prd/base/deploy/config/.env.provision.prd"; R="$DH/deploy-cred/example-web/prd/base/repo/deploy/config"
+check "setup delivers a login whose kept file holds those settings alone" '[ $rc -eq 0 ] && has "$s" "delivered example-web prd base" && [ "$(cat "$R/.env.provision.prd")" = "$(printf "ENV=prd\nexport VAULT=\"kv-example\"")" ]' "$s"
+check "the copy is kept beside the login folders, for the owner alone, and the master is as it was" '[ -L "$R/.env.provision.prd" ] && [ "$(readlink "$R/.env.provision.prd")" = "$K" ] && [ "$(stat -f %Lp "$K" 2>/dev/null || stat -c %a "$K")" = 600 ] && grep -q PLATFORM_TOKEN "$M/provision.prd"'
+check "a line without keep= still leads to the whole master" '[ "$(readlink "$R/whole")" = "$DH/secrets/example-web/provision.prd" ]'
+check "setup says how many settings went, never a value" 'has "$s" "2 setting(s) of secrets/example-web/provision.prd" && ! has "$s" "kv-example"' "$s"
+s=$(setup_stub example-web prd); rc=$?
+check "it is made anew each time, with no complaint about its own copy" '[ $rc -eq 0 ] && [ -f "$K" ]' "$s"
+good; printf 'settings example-web prd base deploy/config/.env.provision.prd secrets/example-web/provision.prd keep=ENV,GONE\n' >> "$L"; cp "$L" "$DH/deploy.list"
+s=$(setup_stub example-web prd); rc=$?
+check "a missing name stops setup before anything is delivered, and leaves no part copy" '[ $rc -ne 0 ] && has "$s" "sets none of: GONE" && ! has "$s" "delivered example-web" && [ ! -e "$K" ]' "$s"
 
 echo
 echo "deploycmd: $pass passed, $fail failed"

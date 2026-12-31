@@ -63,6 +63,7 @@ WORD = re.compile(r"[A-Za-z0-9_.,:/=@%+{}-]+\Z")
 GUID = re.compile(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\Z")
 RELPATH = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._/-]{0,255}\Z")
 ROLE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,95}\Z")
+SETTING = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
 SCOPE = re.compile(r"/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[A-Za-z0-9._()-]{1,90}/providers/[A-Za-z0-9._()/-]{3,300}\Z")
 PLACE = re.compile(r"\{([a-z][a-z0-9_]*)\}")
 LEVELS = ("read", "plan", "apply")
@@ -142,11 +143,19 @@ def parse_list(text):
         elif kind == "settings":
             # A settings file that is not in the repository: where a run finds it in its copy,
             # and its master under the operator's secrets folder.
-            if len(a) != 5 or a[1] not in p["envs"] or a[2] not in LOGINS:
-                err(n, "needs: settings <project> <env> base|change <path in the project> <file under the profile's folder>"); continue
-            if not all(plain_path(x) for x in a[3:]) or a[3].split("/")[0] == ".git":
+            # A last word keep=NAME[,NAME...] hands a run those settings of the master alone:
+            # the operator's machine makes that copy when it delivers the login.
+            if len(a) not in (5, 6) or a[1] not in p["envs"] or a[2] not in LOGINS:
+                err(n, "needs: settings <project> <env> base|change <path in the project> <file under the profile's folder> [keep=NAME[,NAME...]]"); continue
+            if not all(plain_path(x) for x in a[3:5]) or a[3].split("/")[0] == ".git":
                 err(n, "both paths are plain and relative (no .., no leading /)"); continue
-            p["settings"].append((a[1], LOGINS[a[2]], a[3], a[4]))
+            if len(a) == 6:
+                names = a[5][5:].split(",") if a[5].startswith("keep=") else []
+                if not names or len(names) > 64 or len(set(names)) != len(names) or not all(SETTING.match(x) for x in names):
+                    err(n, "the last word is keep=NAME[,NAME...]: settings' names (letters, digits, _), each once, 64 at most"); continue
+                p["settings"].append((a[1], LOGINS[a[2]], a[3], a[4], ",".join(names)))
+            else:
+                p["settings"].append((a[1], LOGINS[a[2]], a[3], a[4]))
         elif kind == "vaultfile":
             # A file of secrets, taken from the box's vault when a run of the named
             # action begins and written into that run's copy: for no other action.
