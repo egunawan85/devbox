@@ -831,12 +831,15 @@ What it does not close:
    ```
 
    Your machine makes the copy, one line `NAME=value` for each name, each time a login is
-   delivered (`setup`, or `credential`); the master is not changed. It refuses, before it
-   changes anything, when a named setting is not in the master, when a kept line holds
-   more than its one value, or when any value of the master runs past its line. Change
-   the master or the names, and run setup again: the box has what was delivered last.
-   Taking a login's last `settings` line away removes what was delivered for it at the
-   next setup. `keep=` does not take back a token that a whole file already carried to
+   delivered (`setup`, or `credential`); the master is not changed. Such a master is
+   blanks, comments and `NAME=value` lines, each value on its own line in plain
+   characters. It refuses, before it changes anything and by line number alone, when a
+   named setting is not in the master, when a kept line holds more than its one value,
+   when a line is of another shape, or when any value runs past its line. Change the
+   master or the names, and run setup again: the box has what was delivered last. Taking
+   a login's last `settings` line away removes, at the next setup, what setup delivered
+   for it (a `repo/` you filled by hand is yours, and is left alone). One place in the
+   project is named by one `settings` line of an env. `keep=` does not take back a token that a whole file already carried to
    the box: runs since then were handed it, so change that token. And a master under
    `secrets/` is also loaded into the box's vault with the rest of that folder: the
    session sees it only if `secrets.map` names it. `vaultfile` gives one action a file

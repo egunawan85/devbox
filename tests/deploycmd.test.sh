@@ -323,7 +323,7 @@ M="$DH/secrets/example-web"; mkdir -p "$M"
 printf '# facts\nENV=prd\nexport VAULT="kv-example"\n  SITE_HOST=example.test # note\nPLATFORM_TOKEN=fake-token-000000\nNOTE="first\nsecond"\nENVX=no\n' > "$M/provision.prd"
 keepl() { render deploy_keep_lines "$M/provision.prd" "$1"; }
 s=$(keepl ENV,VAULT,SITE_HOST); rc=$?
-check "a master holding a value over several lines is refused whole, kept or not" '[ $rc -ne 0 ] && has "$s" "runs past its line (NOTE)" && ! has "$s" "ENV=prd"' "$s"
+check "a master holding a value over several lines is refused whole, kept or not, by line number" '[ $rc -ne 0 ] && has "$s" "a value runs past line 6" && ! has "$s" "ENV=prd" && ! has "$s" "NOTE"' "$s"
 printf '# facts\nENV=old\nexport VAULT="kv-example" # the vault\n  SITE_HOST=example.test # note\nPLATFORM_TOKEN=fake-token-000000\nENV=prd\nENVX=no\n' > "$M/provision.prd"
 s=$(keepl ENV,VAULT,SITE_HOST); rc=$?
 check "each named setting is one line NAME=value, from its last line, with no comment" '[ $rc -eq 0 ] && [ "$s" = "$(printf "ENV=prd\nexport VAULT=\"kv-example\"\nSITE_HOST=example.test")" ]' "$s"
@@ -341,8 +341,18 @@ s=$(keepf 'ENV=prd\rPLATFORM_TOKEN=fake\rX=1\n' ENV); rc=$?
 check "a file whose lines end in a bare carriage return is refused" '[ $rc -ne 0 ] && has "$s" "carriage return" && ! has "$s" "fake"' "$s"
 for c in 'PLATFORM_TOKEN="fake\nENV=inside"\nENV=real\n' 'ENV=a\\\nPLATFORM_TOKEN=fake\n' 'T=$(cat\nENV=x)\nENV=real\n' 'T=a"b\nENV=x"\nENV=real\n'; do
   s=$(keepf "$c" ENV); rc=$?
-  check "a line inside another value cannot pass for a setting: $(printf '%s' "$c" | cut -c1-20)" '[ $rc -ne 0 ] && has "$s" "runs past its line" && ! has "$s" "ENV="' "$s"
+  check "a line inside another value cannot pass for a setting: $(printf '%s' "$c" | cut -c1-20)" '[ $rc -ne 0 ] && has "$s" "runs past line" && ! has "$s" "ENV="' "$s"
 done
+for c in 'T+="a\nENV=x"\nB=1\n' 'readonly T="a\nENV=x"\n' 'my.key="a\nENV=x"\n' '\357\273\277T="a\nENV=x"\n' 'T=`a\nENV=x`\n' 'T=(\nENV=x\n)\n' 'T=#"a\nENV=x"\n' 'declare -x T=1\nENV=x\n'; do
+  s=$(keepf "$c" ENV); rc=$?
+  check "a master with a line of another shape is refused whole: $(printf '%s' "$c" | tr -d '\357\273\277' | cut -c1-14)" '[ $rc -ne 0 ] && ! has "$s" "ENV="' "$s"
+done
+for c in 'ENV=prd\013PLATFORM_TOKEN=fake\n' 'ENV=prd\014PLATFORM_TOKEN=fake\n' 'ENV=prd\302\240#PLATFORM_TOKEN=fake\n' 'ENV="a\tb"\n'; do
+  s=$(keepf "$c" ENV); rc=$?
+  check "a kept value holding a character that is not plain text is refused" '[ $rc -ne 0 ] && has "$s" "line 1 holds more than one plain value" && ! has "$s" "fake"' "$s"
+done
+s=$(keepf 'K="MIIfake\nLASTFAKEBASE64=="\nENV=x\n' ENV); rc=$?
+check "what it says of a refused master is line numbers, never a piece of a value" '[ $rc -ne 0 ] && ! has "$s" "LASTFAKE" && ! has "$s" "MIIfake"' "$s"
 s=$(keepf 'ENV=it#s\r\nA=\047q q\047\r\nB=\n' ENV,A,B); rc=$?
 check "plain, quoted and empty values pass, and a line ending of Windows is not kept" '[ $rc -eq 0 ] && [ "$s" = "$(printf "ENV=it#s\nA=\047q q\047\nB=")" ]' "$s"
 good; printf 'settings example-web prd base deploy/config/.env.provision.prd secrets/example-web/provision.prd keep=ENV,VAULT\nsettings example-web prd base deploy/config/whole secrets/example-web/provision.prd\n' >> "$L"; cp "$L" "$DH/deploy.list"
@@ -351,7 +361,7 @@ setup_stub() { HOME="$H" DEVBOX_CONF="$CONF" DEVBOX_PROFILE=example SCRIPT_DIR="
     . "$SCRIPT_DIR/lib/common.sh"; . "$SCRIPT_DIR/lib/setup.sh"; . "$SCRIPT_DIR/lib/secretsdir.sh"
     . "$SCRIPT_DIR/lib/vaultlock.sh"; . "$SCRIPT_DIR/lib/vaulthelper.sh"; . "$SCRIPT_DIR/lib/deploycmd.sh"
     DEVBOX_PROFILE=example; CONF=$DEVBOX_CONF; load_conf; . "$SCRIPT_DIR/os/linux.sh"
-    vaulthelper_host() { echo box.example; }; admin_stale() { return 1; }; admin_configure() { echo "configured"; }; secrets_need_open() { :; }
+    vaulthelper_host() { echo box.example; }; admin_stale() { return 0; }; admin_configure() { echo "configured"; }; secrets_need_open() { :; }
     box_root() { echo "sent to $1:"; cat; }
     "$@"' _ "$@" 2>&1; }
 packed() { printf '%s\n' "$1" | awk '/^DEVBOX_DEPLOY_CRED$/ { exit } f { print } /DEVBOX_DEPLOY_CRED.$/ { f = 1 }' | base64 -d 2>/dev/null | tar -xOf - "$2" 2>/dev/null; }
@@ -372,12 +382,46 @@ good; printf 'settings example-web prd base deploy/config/.env.provision.prd sec
 s=$(setup_stub deploy_setup_run example-web prd); rc=$?
 check "a missing name, in either login, stops setup before anything is changed or sent" '[ $rc -ne 0 ] && has "$s" "sets none of: GONE" && has "$s" "nothing was changed" && ! has "$s" "sent to" && ! has "$s" "configured"' "$s"
 check "and the copy made before is left as it was" '[ "$(cat "$K")" = "$(printf "ENV=prd\nexport VAULT=\"kv-example\"")" ]'
-good; printf 'settings example-web prd change deploy/config/.env.provision.prd secrets/example-web/provision.prd keep=ENV\n' >> "$L"; cp "$L" "$DH/deploy.list"
+# a list that does not pass, with a link to the whole master left from before
+good; printf 'settings example-web prd base deploy/config/.env.provision.prd secrets/example-web/provision.prd keep=ENV, VAULT\n' >> "$L"; cp "$L" "$DH/deploy.list"
+rm -f "$R/.env.provision.prd"; ln -s "$M/provision.prd" "$R/.env.provision.prd"
+s=$(setup_stub deploy_credential example-web prd base); rc=$?
+check "with a list that does not pass, the delivery command sends nothing" '[ $rc -ne 0 ] && ! has "$s" "sent to" && has "$s" "invalid deploy list"' "$s"
+# a folder made by hand, for a login the list gives no settings
+HM="$DH/deploy-cred/example-web/prd/change/repo"; rm -rf "$HM"; mkdir -p "$HM"; printf 'A=1\n' > "$SCRATCH/hand"; ln -s "$SCRATCH/hand" "$HM/byhand"
+good; printf 'settings example-web prd base deploy/config/.env.provision.prd secrets/example-web/provision.prd keep=ENV\n' >> "$L"; cp "$L" "$DH/deploy.list"
 s=$(setup_stub deploy_setup_run example-web prd); rc=$?
-check "a login the list gives no settings any more has its delivered ones taken off the box" '[ $rc -eq 0 ] && has "$s" "rm -rf \"\$d/repo\"" && has "$s" "cred/example-web/prd/base" && [ ! -e "$K" ] && [ ! -e "$R/.env.provision.prd" ]' "$s"
+check "setup goes through, the box first" '[ $rc -eq 0 ] && has "$s" "configured"' "$s"
+check "a link put by hand in a login the list gives no settings is left alone, and nothing is taken off the box for it" '[ -L "$HM/byhand" ] && ! has "$s" "\$d/repo"' "$s"
+s=$(setup_stub deploy_credential example-web prd change); rc=$?
+check "and the delivery command still sends it" '[ $rc -eq 0 ] && [ "$(packed "$s" repo/byhand)" = "A=1" ]' "$s"
+rm -rf "$DH/deploy-cred/example-web/prd/change"
+# the line moves to the other login
+good; printf 'settings example-web prd change deploy/config/.env.provision.prd secrets/example-web/provision.prd keep=ENV\n' >> "$L"; cp "$L" "$DH/deploy.list"
+s=$(HOME="$H" DEVBOX_CONF="$CONF" DEVBOX_PROFILE=example SCRIPT_DIR="$ROOT/deploy" bash -c '
+    set -euo pipefail
+    . "$SCRIPT_DIR/lib/common.sh"; . "$SCRIPT_DIR/lib/setup.sh"; . "$SCRIPT_DIR/lib/secretsdir.sh"
+    . "$SCRIPT_DIR/lib/vaultlock.sh"; . "$SCRIPT_DIR/lib/vaulthelper.sh"; . "$SCRIPT_DIR/lib/deploycmd.sh"
+    DEVBOX_PROFILE=example; CONF=$DEVBOX_CONF; load_conf; . "$SCRIPT_DIR/os/linux.sh"
+    vaulthelper_host() { echo box.example; }; admin_stale() { return 1; }; secrets_need_open() { :; }
+    box_root() { cat >/dev/null; echo "the box could not be reached"; return 1; }
+    deploy_setup_run example-web prd' 2>&1); rc=$?
+check "when taking the old files off the box fails, setup fails" '[ $rc -ne 0 ] && has "$s" "run this again"' "$s"
+s=$(setup_stub deploy_setup_run example-web prd); rc=$?
+check "and the next setup tries again: a login the list gives no settings any more has its delivered ones taken off the box" '[ $rc -eq 0 ] && has "$s" "rm -rf \"\$d/repo\"" && has "$s" "cred/example-web/prd/base" && [ ! -e "$K" ] && [ ! -e "$R/.env.provision.prd" ]' "$s"
 check "and the other login gets its own" 'has "$s" "delivering the '"'"'change'"'"' login"' "$s"
-good; printf 'settings example-web prd base a/b secrets/example-web/provision.prd keep=ENV\nsettings example-web prd base a/b secrets/example-web/provision.prd\n' >> "$L"; chk
-check "one login is not given the same path twice" '[ $rc -ne 0 ] && has "$out" "twice"' "$out"
+s=$(setup_stub deploy_setup_run example-web prd); rc=$?
+check "once the box has dropped them, it is not asked again" '[ $rc -eq 0 ] && ! has "$s" "\$d/repo"' "$s"
+# the project's only line goes
+good; cp "$L" "$DH/deploy.list"
+s=$(setup_stub deploy_setup_run example-web prd); rc=$?
+check "taking the last line of all away still takes the delivered file off the box" '[ $rc -eq 0 ] && has "$s" "cred/example-web/prd/change" && has "$s" "\$d/repo"' "$s"
+s=$(setup_stub deploy_setup_run example-web prd); rc=$?
+check "after which there is nothing for setup to do" '[ $rc -ne 0 ] && has "$s" "no github, azure or settings lines"' "$s"
+good; printf 'settings example-web prd base a/b secrets/example-web/provision.prd keep=ENV\nsettings example-web prd change a/b secrets/example-web/provision.prd\n' >> "$L"; chk
+check "one place in the copy is not given twice, by either login" '[ $rc -ne 0 ] && has "$out" "twice"' "$out"
+good; printf 'settings example-web prd base a/b secrets/example-web/provision.prd\nsettings example-web prd base a/B/c secrets/example-web/provision.prd\n' >> "$L"; chk
+check "nor a path inside another, capitals aside" '[ $rc -ne 0 ] && has "$out" "inside another"' "$out"
 
 echo
 echo "deploycmd: $pass passed, $fail failed"
