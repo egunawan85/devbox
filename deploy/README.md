@@ -835,10 +835,14 @@ What it does not close:
    blanks, comments and `NAME=value` lines, each value on its own line in plain
    characters. It refuses, before it changes anything and by line number alone, when a
    named setting is not in the master, when a kept line holds more than its one value,
-   when a line is of another shape, or when any value runs past its line. Change the
+   when a line is of another shape or has a command in it, or when a value runs past its
+   line. Change the
    master or the names, and run setup again: the box has what was delivered last. Taking
    a login's last `settings` line away removes, at the next setup, what setup delivered
-   for it (a `repo/` you filled by hand is yours, and is left alone). One place in the
+   for it. A login the list gives settings has its `repo/` made anew at each delivery, so
+   a link you put there by hand goes; one the list gives none keeps a `repo/` you filled
+   by hand, and setup says so when it finds links there that the list does not name (as
+   after moving a line that an older setup delivered: remove them, and run setup again). One place in the
    project is named by one `settings` line of an env. `keep=` does not take back a token that a whole file already carried to
    the box: runs since then were handed it, so change that token. And a master under
    `secrets/` is also loaded into the box's vault with the rest of that folder: the

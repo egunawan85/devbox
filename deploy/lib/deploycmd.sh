@@ -365,6 +365,8 @@ deploy_credential() {
   if [ -f "$(deploy_list_file)" ]; then
     deploy_settings_check "$project" "$env"
     deploy_settings_place "$project" "$env" "$level"
+  elif [ -f "$(deploy_settings_made "$project" "$env" "$level")" ]; then
+    die "no deploy list at $(deploy_list_file), and this login's settings files were made from one: nothing is sent without it"
   fi
   if [ "$SETTINGS_ARE" = gone ] && ! { [ -f "$dir/env" ] || [ -d "$dir/home" ] || [ -d "$dir/repo" ]; }; then
     deploy_settings_drop "$project" "$env" "$level"
@@ -776,6 +778,9 @@ deploy_setup() {
 # line (an open quote, bracket or `, or a \ at the end), since a line inside one could
 # pass for a setting; or a line ends in a bare carriage return.
 deploy_keep_lines() {
+  if ! LC_ALL=C tr -d '\000' < "$1" | cmp -s - "$1"; then
+    echo "setup: $1 holds a NUL byte: keep= takes a master of plain lines alone" >&2; return 1
+  fi
   LC_ALL=C awk -v keep="$2" -v file="$1" -v sq="'" '
     function scan(v,    i, c, n, st, depth, prev) {   # -> 1 when the value runs past its line
       n = length(v); st = ""; depth = 0; prev = "x"
@@ -822,6 +827,7 @@ deploy_keep_lines() {
       sub(/^[ \t]*(export[ \t]+)?/, "", t)
       if (!match(t, /^[A-Za-z_][A-Za-z0-9_]*=/)) { odd = at(odd, NR); next }
       name = substr(t, 1, RLENGTH - 1); v = substr(t, RLENGTH + 1)
+      if (index(v, "$(") || index(v, "`") || index(v, "${") || index(v, "$" sq)) { odd = at(odd, NR); next }   # a command inside a value: not a plain line
       if (scan(v)) { long = at(long, NR); next }
       if (!(name in want)) next
       if (!word(v)) { more = at(more, NR); badname[name] = 1; delete out[name]; next }
@@ -831,7 +837,7 @@ deploy_keep_lines() {
       for (i = 1; i <= n; i++) if (!(k[i] in out) && !(k[i] in badname)) miss = miss " " k[i]
       whole = (cr != "" || odd != "" || long != "")
       if (cr != "")   print "setup: " file ": a bare carriage return on line " cr ": keep= cannot tell the lines apart" > "/dev/stderr"
-      if (odd != "")  print "setup: " file ": line " odd " is not a blank, a comment or NAME=value: keep= takes a master of those alone" > "/dev/stderr"
+      if (odd != "")  print "setup: " file ": line " odd " is not a blank, a comment or a plain NAME=value (no command in it): keep= takes a master of those alone" > "/dev/stderr"
       if (long != "") print "setup: " file ": a value runs past line " long ": keep= needs every value of the master on one line" > "/dev/stderr"
       if (more != "") print "setup: " file ": line " more " holds more than one plain value: write it NAME=value, or NAME=\"a value\", in plain characters" > "/dev/stderr"
       if (miss != "" && !whole) print "setup: " file " sets none of:" miss "   (named by keep= in the deploy list)" > "/dev/stderr"
@@ -850,7 +856,8 @@ deploy_settings_rows() {
   printf '%s\n' "$all" | awk -F'\t' -v p="$1" -v e="$2" '$1 == "settings" && $2 == p && $3 == e'
 }
 # Where setup records the links it made in a login's repo/ (one path a line): what it
-# may take away again. A link or file someone put there by hand is not on it.
+# may take away again when the list gives that login no settings any more. (While the
+# list does give it some, its repo/ is setup's: made anew whole, other links removed.)
 deploy_settings_made() { printf '%s' "$(deploy_cred_root)/.made/$1/$2/$3"; }
 
 # deploy_settings_check <project> <env> — every master the list names is there, every
@@ -895,7 +902,15 @@ deploy_settings_place() {
   made=$(deploy_settings_made "$project" "$env" "$level")
   SETTINGS_ARE=none
   if [ -z "$rows" ]; then
-    [ -f "$made" ] || return 0
+    if [ ! -f "$made" ]; then
+      # Links nobody recorded: put there by hand, or by a setup older than the record. They
+      # are still delivered, as they are, whole file and all: say so, since the list no
+      # longer accounts for them.
+      if [ -d "$dir/repo" ] && [ -n "$(find "$dir/repo" -type l -print -quit)" ]; then
+        warn "$dir/repo holds links the deploy list does not name: they are still what the box is handed for that login, whole files included. Remove them if the list was meant to replace them, then run setup again"
+      fi
+      return 0
+    fi
     while IFS= read -r path; do
       [ -n "$path" ] || continue
       if [ -L "$dir/repo/$path" ]; then rm -f "$dir/repo/$path" || die "setup: could not remove $dir/repo/$path"; fi
@@ -921,12 +936,13 @@ deploy_settings_place() {
     if [ -n "$keep" ]; then
       ( umask 077; mkdir -p "$kept/$(dirname "$path")" && deploy_keep_lines "$DEVBOX_HOME/$master" "$keep" > "$kept/$path" ) \
         || { rm -rf "$kept"; find "$dir/repo" -type l -delete; die "setup: nothing delivered for $project $env ($level): what the box had before is still what it hands a run"; }
+      printf '%s\n' "$path" >> "$made" || die "setup: could not write $made"
       ln -s "$kept/$path" "$dir/repo/$path" || die "setup: could not make the link $dir/repo/$path"
       log "  $path: $(printf '%s' "$keep" | tr ',' ' ' | wc -w | tr -d ' ') setting(s) of $master, and nothing else of it"
     else
+      printf '%s\n' "$path" >> "$made" || die "setup: could not write $made"
       ln -s "$DEVBOX_HOME/$master" "$dir/repo/$path" || die "setup: could not make the link $dir/repo/$path"
     fi
-    printf '%s\n' "$path" >> "$made" || die "setup: could not write $made"
   done <<EOF2
 $rows
 EOF2
@@ -948,6 +964,7 @@ deploy_setup_run() {
   deploy_name_ok "$project" && deploy_name_ok "$env" && { [ $# -eq 2 ] || { [ $# -eq 3 ] && [ "$prune" = prune ]; }; } \
     || die "usage: $(basename "$0") deploy setup <project> <env> [prune]"
   deploy_list >/dev/null || die "invalid deploy list (see above)"
+  deploy_cred_renamed "$project" "$env"
   deploy_settings_check "$project" "$env"
   # The box first, when what it has is not what this machine would send now (a changed list).
   host=$(vaulthelper_host) || exit 1
@@ -981,6 +998,8 @@ deploy_setup_run() {
       # Its last settings line is gone from the list: what was delivered for it goes too.
       deploy_credential "$project" "$env" "$level"
       did=1
+    else
+      deploy_settings_place "$project" "$env" "$level"   # nothing to make: it points out links the list does not name
     fi
   done
   [ "$did" = 1 ] && log "setup of $project $env is done — try a read action: $(basename "$0") deploy $project $env <action>"

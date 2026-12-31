@@ -333,7 +333,7 @@ check "a name the master does not set is refused, by name, and nothing is printe
 keepf() { printf "$1" > "$SCRATCH/km"; render deploy_keep_lines "$SCRATCH/km" "$2"; }
 for c in 'export ENV=prd PLATFORM_TOKEN=fake\n' 'ENV=prd; PLATFORM_TOKEN=fake\n' 'ENV=prd|x\n' 'ENV="a" "b"\n' 'ENV=$(x)\n'; do
   s=$(keepf "$c" ENV); rc=$?
-  check "more than one value on a kept line is refused: $(printf '%s' "$c" | cut -c1-24)" '[ $rc -ne 0 ] && has "$s" "holds more than one" && ! has "$s" "fake"' "$s"
+  check "more than one value on a kept line is refused: $(printf '%s' "$c" | cut -c1-24)" '[ $rc -ne 0 ] && { has "$s" "holds more than one" || has "$s" "no command in it"; } && ! has "$s" "fake" && ! has "$s" "ENV="' "$s"
 done
 s=$(keepf 'ENV=prd # was PLATFORM_TOKEN=fake\n' ENV); rc=$?
 check "what follows the value as a comment is dropped" '[ $rc -eq 0 ] && [ "$s" = "ENV=prd" ]' "$s"
@@ -341,7 +341,7 @@ s=$(keepf 'ENV=prd\rPLATFORM_TOKEN=fake\rX=1\n' ENV); rc=$?
 check "a file whose lines end in a bare carriage return is refused" '[ $rc -ne 0 ] && has "$s" "carriage return" && ! has "$s" "fake"' "$s"
 for c in 'PLATFORM_TOKEN="fake\nENV=inside"\nENV=real\n' 'ENV=a\\\nPLATFORM_TOKEN=fake\n' 'T=$(cat\nENV=x)\nENV=real\n' 'T=a"b\nENV=x"\nENV=real\n'; do
   s=$(keepf "$c" ENV); rc=$?
-  check "a line inside another value cannot pass for a setting: $(printf '%s' "$c" | cut -c1-20)" '[ $rc -ne 0 ] && has "$s" "runs past line" && ! has "$s" "ENV="' "$s"
+  check "a line inside another value cannot pass for a setting: $(printf '%s' "$c" | cut -c1-20)" '[ $rc -ne 0 ] && { has "$s" "runs past line" || has "$s" "no command in it"; } && ! has "$s" "ENV="' "$s"
 done
 for c in 'T+="a\nENV=x"\nB=1\n' 'readonly T="a\nENV=x"\n' 'my.key="a\nENV=x"\n' '\357\273\277T="a\nENV=x"\n' 'T=`a\nENV=x`\n' 'T=(\nENV=x\n)\n' 'T=#"a\nENV=x"\n' 'declare -x T=1\nENV=x\n'; do
   s=$(keepf "$c" ENV); rc=$?
@@ -355,7 +355,7 @@ s=$(keepf 'K="MIIfake\nLASTFAKEBASE64=="\nENV=x\n' ENV); rc=$?
 check "what it says of a refused master is line numbers, never a piece of a value" '[ $rc -ne 0 ] && ! has "$s" "LASTFAKE" && ! has "$s" "MIIfake"' "$s"
 s=$(keepf 'ENV=it#s\r\nA=\047q q\047\r\nB=\n' ENV,A,B); rc=$?
 check "plain, quoted and empty values pass, and a line ending of Windows is not kept" '[ $rc -eq 0 ] && [ "$s" = "$(printf "ENV=it#s\nA=\047q q\047\nB=")" ]' "$s"
-good; printf 'settings example-web prd base deploy/config/.env.provision.prd secrets/example-web/provision.prd keep=ENV,VAULT\nsettings example-web prd base deploy/config/whole secrets/example-web/provision.prd\n' >> "$L"; cp "$L" "$DH/deploy.list"
+good; printf 'settings example-web prd base deploy/config/.env.provision.prd secrets/example-web/provision.prd keep=ENV,VAULT\nsettings example-web prd base deploy/config/whole secrets/example-web/plain.prd\n' >> "$L"; cp "$L" "$DH/deploy.list"; printf 'REGION=example\n' > "$M/plain.prd"
 setup_stub() { HOME="$H" DEVBOX_CONF="$CONF" DEVBOX_PROFILE=example SCRIPT_DIR="$ROOT/deploy" bash -c '
     set -euo pipefail
     . "$SCRIPT_DIR/lib/common.sh"; . "$SCRIPT_DIR/lib/setup.sh"; . "$SCRIPT_DIR/lib/secretsdir.sh"
@@ -368,9 +368,9 @@ packed() { printf '%s\n' "$1" | awk '/^DEVBOX_DEPLOY_CRED$/ { exit } f { print }
 s=$(setup_stub deploy_setup_run example-web prd); rc=$?
 K="$DH/deploy-cred/.kept/example-web/prd/base/deploy/config/.env.provision.prd"; R="$DH/deploy-cred/example-web/prd/base/repo/deploy/config"
 check "setup delivers a login whose kept file holds those settings alone" '[ $rc -eq 0 ] && has "$s" "delivering the '"'"'base'"'"' login" && [ "$(packed "$s" repo/deploy/config/.env.provision.prd)" = "$(printf "ENV=prd\nexport VAULT=\"kv-example\"")" ]' "$s"
-check "nothing else of the master is in what is sent" '! packed "$s" repo/deploy/config/.env.provision.prd | grep -q "PLATFORM_TOKEN\|SITE_HOST"'
+check "nothing else of that master is anywhere in what is sent" '! printf "%s\n" "$s" | awk "/^DEVBOX_DEPLOY_CRED\$/ { exit } f { print } /DEVBOX_DEPLOY_CRED.\$/ { f = 1 }" | base64 -d 2>/dev/null | LC_ALL=C grep -aq "PLATFORM_TOKEN\|SITE_HOST\|fake-token"'
 check "the copy is kept beside the login folders, for the owner alone, and the master is as it was" '[ -L "$R/.env.provision.prd" ] && [ "$(readlink "$R/.env.provision.prd")" = "$K" ] && [ "$(stat -c %a "$K" 2>/dev/null || stat -f %Lp "$K")" = 600 ] && grep -q PLATFORM_TOKEN "$M/provision.prd"'
-check "a line without keep= still leads to the whole master" '[ "$(readlink "$R/whole")" = "$DH/secrets/example-web/provision.prd" ]'
+check "a line without keep= still leads to its whole master" '[ "$(readlink "$R/whole")" = "$DH/secrets/example-web/plain.prd" ]'
 check "setup says how many settings went, never a value" 'has "$s" "2 setting(s) of secrets/example-web/provision.prd" && ! has "$(printf "%s" "$s" | grep -v "^[A-Za-z0-9+/=]*$")" "kv-example"' "$s"
 s=$(setup_stub deploy_setup_run example-web prd); rc=$?
 check "it is made anew each time, with no complaint about its own copy" '[ $rc -eq 0 ] && [ -f "$K" ]' "$s"
@@ -418,6 +418,26 @@ s=$(setup_stub deploy_setup_run example-web prd); rc=$?
 check "taking the last line of all away still takes the delivered file off the box" '[ $rc -eq 0 ] && has "$s" "cred/example-web/prd/change" && has "$s" "\$d/repo"' "$s"
 s=$(setup_stub deploy_setup_run example-web prd); rc=$?
 check "after which there is nothing for setup to do" '[ $rc -ne 0 ] && has "$s" "no github, azure or settings lines"' "$s"
+# links from a setup older than the record, for a login the list now gives nothing
+good; printf 'settings example-web prd change deploy/config/x secrets/example-web/provision.prd keep=ENV\n' >> "$L"; cp "$L" "$DH/deploy.list"
+rm -rf "$DH/deploy-cred/.made" "$DH/deploy-cred/example-web"; mkdir -p "$R"; ln -s "$M/provision.prd" "$R/.env.provision.prd"
+s=$(setup_stub deploy_setup_run example-web prd); rc=$?
+check "links the list does not name, in a login it gives nothing, are pointed out" '[ $rc -eq 0 ] && has "$s" "holds links the deploy list does not name"' "$s"
+rm -rf "$DH/deploy-cred/example-web/prd/base"
+mkdir -p "$DH/deploy-cred/example-web/prd/change/repo/deploy"; printf 'A=1\n' > "$DH/deploy-cred/example-web/prd/change/repo/deploy/real"
+s=$(setup_stub deploy_setup_run example-web prd); rc=$?
+check "a real file in a repo/ that setup would make anew stops it before anything is changed" '[ $rc -ne 0 ] && has "$s" "holds real files" && ! has "$s" "configured" && ! has "$s" "sent to"' "$s"
+rm -rf "$DH/deploy-cred/example-web"
+s=$(keepf 'T="$(echo "\nENV=x\nB=")"\n' ENV); rc=$?
+check "a command inside a value is not a plain line" '[ $rc -ne 0 ] && ! has "$s" "ENV="' "$s"
+printf 'T=a\000"\nENV=x\nB=\000"\n' > "$SCRATCH/km"; s=$(render deploy_keep_lines "$SCRATCH/km" ENV); rc=$?
+check "nor is a master with a NUL byte" '[ $rc -ne 0 ] && has "$s" "NUL" && ! has "$s" "ENV="' "$s"
+good; printf 'settings example-web prd base a/b secrets/example-web/provision.prd keep=ENV\nsettings example-web prd change c/d secrets/example-web/provision.prd\n' >> "$L"; chk
+check "one master is not named trimmed on one line and whole on another" '[ $rc -ne 0 ] && has "$out" "whole on another"' "$out"
+for c in 'T=${X:-\nENV=x\nB=}\n' "T=\$'x\\\\'\nENV=x\nB=' '\n"; do
+  s=$(keepf "$c" ENV); rc=$?
+  check "a value with a shell expansion in it is not a plain line" '[ $rc -ne 0 ] && ! has "$s" "ENV="' "$s"
+done
 good; printf 'settings example-web prd base a/b secrets/example-web/provision.prd keep=ENV\nsettings example-web prd change a/b secrets/example-web/provision.prd\n' >> "$L"; chk
 check "one place in the copy is not given twice, by either login" '[ $rc -ne 0 ] && has "$out" "twice"' "$out"
 good; printf 'settings example-web prd base a/b secrets/example-web/provision.prd\nsettings example-web prd base a/B/c secrets/example-web/provision.prd\n' >> "$L"; chk
