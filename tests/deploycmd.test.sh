@@ -243,7 +243,7 @@ render() {
   HOME="$H" DEVBOX_CONF="$CONF" DEVBOX_PROFILE=example SCRIPT_DIR="$ROOT/deploy" bash -c '
     set -euo pipefail
     . "$SCRIPT_DIR/lib/common.sh"; . "$SCRIPT_DIR/lib/setup.sh"; . "$SCRIPT_DIR/lib/secretsdir.sh"
-    . "$SCRIPT_DIR/lib/vaultlock.sh"; . "$SCRIPT_DIR/lib/vaulthelper.sh"; . "$SCRIPT_DIR/lib/secretspush.sh"; . "$SCRIPT_DIR/lib/deploycmd.sh"
+    . "$SCRIPT_DIR/lib/vaultlock.sh"; . "$SCRIPT_DIR/lib/vaulthelper.sh"; . "$SCRIPT_DIR/lib/deploycmd.sh"
     DEVBOX_PROFILE=example; CONF=$DEVBOX_CONF; load_conf; . "$SCRIPT_DIR/os/linux.sh"; "$@"' _ "$@" 2>&1
 }
 

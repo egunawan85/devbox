@@ -130,15 +130,17 @@ Each requirement is observable — you can check whether a given box satisfies i
   survive a restart. Every action is one line, without values, in a root-owned
   append-only log. A command run under an allowance holds the value and can leak it;
   the helper cannot prevent that.
-- **A12** _Optional, with A11._ **`secrets-push <project> <env> [--confirm]`.** One
-  root-owned script the login user may start through one sudo rule. It accepts only the
-  project/env pairs in a list delivered from the operator machine, each with one fixed
-  Azure Key Vault and named secrets. It shows a plan (new / changed / same, no values)
-  and sets values only with `--confirm`; it never deletes. It reads OpenBao as root,
-  then drops for good to the locked user `op-push`, the only reader of the Azure
-  credential — a service principal whose custom role allows get, list and set of
-  secrets only, with an expiry date both sides warn about 30 days ahead. No allowance
-  is needed. Runs and sets are logged.
+- **A12** _Optional, with A17._ **A project's secrets to its Key Vault, through
+  `devbox-deploy`.** A project's own push command (the orca kit's) runs as listed
+  actions, a plan and the push. A `vaultfile` line of the deploy list gives a named plan
+  or apply action a file of secrets from the box's vault, read as root when that run
+  begins and written into its copy; no other action is given it, and the copy is
+  removed when the run ends. In a touch env only a slip that names such an action
+  covers it. The Azure right to set secrets is a role of the tool's own (read and set,
+  no delete), refused on the `base` login of a touch env. The run's output hides the
+  values it was given, as a best effort. (The separate `secrets-push` program an
+  earlier version installed, with its user, list and Azure login, is removed from a
+  box by `configure --admin`.)
 - **A14** _Optional, with A10._ **Login lock.** `devbox admin login-lock` moves the login
   user's accepted keys to a root-owned file holding the Touch ID key alone and points
   sshd at it, so older keys stop working and a session cannot add one. It proves a fresh
@@ -168,7 +170,7 @@ Each requirement is observable — you can check whether a given box satisfies i
   slip is a line in the action log.
 - **A13** _Operator-started._ **Final lock-out.** `devbox admin lockout`, run as the
   admin user, removes the login user's root-equivalent groups and its unrestricted sudo
-  rule (keeping the rules for `devbox-vault` and `secrets-push`), removes the linked
+  rule (keeping the rules for `devbox-vault` and `devbox-deploy`), removes the linked
   secret files and their getter, moves old vault copies to a root-only folder, turns off
   agent forwarding for the login user, and ends its sessions. It refuses until the admin
   keys and console recovery are proven, the vault is locked, root runs no file the login

@@ -43,7 +43,7 @@ EOT
 render() {
   HOME="$H" DEVBOX_CONF="$CONF" DEVBOX_PROFILE=example SCRIPT_DIR="$ROOT/deploy" bash -c '
     set -euo pipefail
-    for l in common setup secretsdir vaultlock vaulthelper secretspush lockout loginlock; do . "$SCRIPT_DIR/lib/$l.sh"; done
+    for l in common setup secretsdir vaultlock vaulthelper lockout loginlock; do . "$SCRIPT_DIR/lib/$l.sh"; done
     DEVBOX_PROFILE=example; CONF=$DEVBOX_CONF; load_conf
     box_root() { echo "BOX_ROOT $1"; cat >/dev/null; }
     ssh_box()  { echo "SSH_BOX $*"; cat >/dev/null; }
@@ -96,7 +96,7 @@ way() { # $1 = extra conf lines, then env assignments and a command, run with bo
   printf '%s\n' "$extra" | conf
   HOME="$H" DEVBOX_CONF="$CONF" DEVBOX_PROFILE=example SCRIPT_DIR="$ROOT/deploy" bash -c '
     set -euo pipefail
-    for l in common setup secretsdir vaultlock vaulthelper secretspush lockout loginlock; do . "$SCRIPT_DIR/lib/$l.sh"; done
+    for l in common setup secretsdir vaultlock vaulthelper lockout loginlock; do . "$SCRIPT_DIR/lib/$l.sh"; done
     DEVBOX_PROFILE=example; CONF=$DEVBOX_CONF; load_conf
     ssh_box()   { echo "LOGIN_WAY $*"; cat >/dev/null; return "${LOGIN_RC:-0}"; }
     admin_ssh() { echo "ADMIN_WAY $*"; cat >/dev/null; return "${ADMIN_RC:-0}"; }

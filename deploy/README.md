@@ -366,8 +366,8 @@ devbox vault unseal    # open it again
 ```
 
 With `AUTOSEAL_TTL` set in the conf (for example `5min` or `8h`), a root-owned timer
-seals it that long after each unseal. While sealed, `devbox-vault` and `secrets-push`
-answer "the vault is sealed"; linked files already made stay until logout, and a command
+seals it that long after each unseal. While sealed, `devbox-vault` and a `devbox-deploy`
+action that is given files of secrets answer "the vault is sealed"; linked files already made stay until logout, and a command
 already running under `devbox-vault run` keeps the values it was given. Pick a time that
 covers a working session: an allowance cannot outlive the seal.
 
@@ -405,7 +405,7 @@ login user's own sudo.
 **What it changes**
 
 - removes the login user from `sudo`, `docker`, `lxd`, `adm` and `disk`, and removes its
-  "sudo anything" rule. The rules for `devbox-vault` and `secrets-push` stay;
+  "sudo anything" rule. The rules for `devbox-vault` and `devbox-deploy` stay;
 - removes the linked secret files and the getter that fed them. From here on a value
   reaches a command only through `devbox-vault run`;
 - moves the old vault copies (data, tokens) out of the login user's home into a root-only
@@ -445,7 +445,7 @@ the lock-out until it is moved:
 | `devbox configure` (ordinary part) | nothing root | works |
 | `devbox configure --admin`, `admin configure` | root | goes in as the admin (a touch) |
 | `devbox vault unseal / load / refresh / status / allow` | the vault admin key | works |
-| `devbox push`, `secrets-push`, `devbox-vault` | their own sudo rules | work |
+| `devbox-vault`, `devbox-deploy` | their own sudo rules | work |
 | `devbox toolchain` (Docker, Playwright libraries, AppArmor profile) | root | goes in as the admin (a touch) |
 | Appliance layout and idle monitor (`lin-test` profiles) | the login user's sudo | not affected: those boxes are not locked out |
 | Tests that start containers | the docker group | work on the login user's own rootless daemon (`DOCKER_DEFAULT=rootless`); a test that needs a privileged port or the host's own network does not |
@@ -543,79 +543,6 @@ allowance, then `devbox-vault run <entry> -- <your command>`. Checking that a se
 present and well-formed needs no allowance.
 
 As with the rest: **not a barrier while the login user has sudo or docker.**
-
-## `secrets-push` — from the box's vault to a project's Azure Key Vault
-
-> **On its way out.** A project whose kit has a push of its own runs that through
-> `devbox-deploy` (see "Pushing a project's secrets to its Key Vault"): one list of which
-> value goes where, kept in the project. This separate program stays until that has been
-> proven on a real project.
-
-Optional; installed by `configure --admin` when the profile has a push list.
-
-```sh
-secrets-push example-web prd             # on the box: show the plan, change nothing
-secrets-push example-web prd --confirm   # set what is new or changed
-devbox push example-web prd [--confirm]  # the same, from the laptop
-```
-
-The plan lists each secret as `new`, `changed` or `same`, never a value. `--confirm`
-works the plan out again and sets the new and changed ones. **Nothing is ever deleted
-from Key Vault**: the program has no delete in it and its Azure role does not allow one.
-A secret that is in Key Vault but not in the list is left alone.
-
-It needs no allowance. An allowance would also let the login user `run` commands with
-those values, which exposes more than a push to a fixed Key Vault does. What limits it
-is the list, the plan, and the log (every run and every secret set is a line in
-`devbox vault log`).
-
-**The list.** The master is `~/.config/devbox/<profile>/push.list` on your laptop (in
-the protected folder, never committed); `configure --admin` delivers it. One secret per
-line:
-
-```
-# <project>  <env>  <key vault>  <vault entry>            <key>        <secret name>
-example-web  prd    example-kv   example-web.deploy.prd   DB_PASSWORD  db-password
-example-web  prd    example-kv   example-web.cert.pem     __file__     tls-cert
-example-web  dev    example-kv-d example-web.deploy.dev   *            *      # every key; A_B becomes A-B
-```
-
-A project and env always go to one Key Vault. Only listed pairs are accepted.
-
-**The Azure login.** A service principal with a custom role that can get, list and set
-secrets and nothing else — no delete, no purge, no recover, no access to keys or
-certificates. Create it once (names are examples; the Key Vault must use Azure RBAC):
-
-```sh
-az role definition create --role-definition '{
-  "Name": "Devbox Secrets Push", "Description": "Get, list and set Key Vault secrets. No delete.",
-  "Actions": [], "NotActions": [],
-  "DataActions": [
-    "Microsoft.KeyVault/vaults/secrets/getSecret/action",
-    "Microsoft.KeyVault/vaults/secrets/setSecret/action",
-    "Microsoft.KeyVault/vaults/secrets/readMetadata/action"
-  ],
-  "AssignableScopes": ["/subscriptions/<subscription id>"]
-}'
-az ad sp create-for-rbac --name devbox-secrets-push --years 1 \
-  --role "Devbox Secrets Push" \
-  --scopes /subscriptions/<subscription id>/resourceGroups/<group>/providers/Microsoft.KeyVault/vaults/example-kv
-```
-
-Scope it to each listed Key Vault and nothing wider. Put the result in
-`~/.config/devbox/<profile>/push-credential.json`:
-
-```json
-{ "tenant": "<tenant>", "client_id": "<appId>", "client_secret": "<password>", "expires": "2027-12-31" }
-```
-
-then `devbox push credential`. On the box it is readable only by the locked user
-`op-push`; `secrets-push` reads the vault as root, then gives up root and talks to
-Azure as that user. `expires` is the date the secret runs out: `devbox vault status`,
-`devbox push` and `secrets-push` itself warn from 30 days before.
-
-Not yet tried against real Azure: the rehearsal used a stand-in for Azure's login and
-Key Vault on a throwaway box. Run the first real one without `--confirm`.
 
 ## `devbox-deploy` — deploying with logins the login user cannot read
 

@@ -1131,7 +1131,7 @@ vault_status() {
   [ "$OS" = windows ] && { win_vault_status; return; }   # PowerShell-native path (os/windows.sh)
   local host; host=$(vault_host)
   ssh_box "$host" 'exit 0'   # pin host key; 'exit 0' is a no-op in both bash and PowerShell
-  if vault_box_locked "$host"; then vault_status_locked "$host"; push_cred_warn; return; fi
+  if vault_box_locked "$host"; then vault_status_locked "$host"; return; fi
   ssh_box "$host" 'export BAO_ADDR="http://127.0.0.1:8200"
     s=$(curl -fsS "$BAO_ADDR/v1/sys/seal-status" 2>/dev/null) || { echo "OpenBao: not running — run: devbox vault up"; exit 0; }
     echo "OpenBao: running (localhost-only); initialized=$(printf "%s" "$s" | jq -r .initialized) sealed=$(printf "%s" "$s" | jq -r .sealed)"'
@@ -1207,7 +1207,6 @@ main() {
     doctor)    cmd_doctor "$@" ;;
     toolchain) cmd_toolchain "$@" ;;
     vault)     cmd_vault "$@" ;;
-    push)      cmd_push "$@" ;;
     deploy)    cmd_deploy "$@" ;;
     down)      cmd_down "$@" ;;
     help|-h|--help) usage ;;

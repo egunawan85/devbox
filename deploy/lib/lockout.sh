@@ -1,5 +1,5 @@
 # lockout.sh — `devbox admin lockout`: the final step, started by the operator. Spec A13.
-# Sourced by the `devbox` entrypoint after secretspush.sh.
+# Sourced by the `devbox` entrypoint after deploycmd.sh.
 #
 # Everything before this puts the pieces out of the login user's reach *on paper*: while
 # that user has passwordless sudo or the docker group it is root and can read all of it.
@@ -7,7 +7,7 @@
 #
 #   - removes the login user from the groups that amount to root (sudo, docker, lxd, adm,
 #     disk) and removes its "sudo anything" rule. The rules for devbox-vault and
-#     secrets-push stay;
+#     devbox-deploy stay;
 #   - removes the linked secret files and the getter that fed them;
 #   - moves the old copies of the vault (data, tokens) out of the login user's home into a
 #     root-only folder — moved, not deleted;
@@ -102,9 +102,8 @@ verify() {
   done
   rules=$(sudo -l -U "$LOGIN" 2>/dev/null | sed -n 's/^ *(\(.*\)$/(\1/p' \
           | grep -vx '(root) NOPASSWD: /usr/local/sbin/devbox-vault' \
-          | grep -vx '(root) NOPASSWD: /usr/local/sbin/devbox-secrets-push' \
           | grep -vx '(root) NOPASSWD: /usr/local/sbin/devbox-deploy' || true)
-  if [ -z "$rules" ]; then ok "$LOGIN's only sudo rules are devbox-vault, secrets-push and devbox-deploy"; else no "$LOGIN has other sudo rules: $(echo $rules)"; fi
+  if [ -z "$rules" ]; then ok "$LOGIN's only sudo rules are devbox-vault and devbox-deploy"; else no "$LOGIN has other sudo rules: $(echo $rules)"; fi
   check "$LOGIN cannot become root with sudo"          '! as_login sudo -n true'
   check "$LOGIN cannot use the system docker daemon"   '! command -v docker || ! as_login env -u DOCKER_HOST docker -H unix:///var/run/docker.sock ps'
   for f in /var/lib/devbox-vaultop/app-token /var/lib/devbox-bao/data /var/log/devbox-bao/audit.log \
@@ -115,8 +114,8 @@ verify() {
   done
   check "$LOGIN cannot reach the vault's socket"        '! as_login curl -s --max-time 3 --unix-socket /run/devbox-bao/bao.sock http://bao/v1/sys/seal-status'
   check "nothing listens on the old vault port"         '! ss -ltn | grep -q ":8200 "'
-  for f in /usr/local/sbin/devbox-vault /usr/local/sbin/devbox-secrets-push /usr/local/sbin/devbox-vault-admin \
-           /usr/local/sbin/devbox-deploy /etc/devbox/deploy/list /etc/devbox/vault-rules /etc/devbox/push/list /etc/devbox /etc/sudoers.d /etc/ssh/authorized_keys.d \
+  for f in /usr/local/sbin/devbox-vault /usr/local/sbin/devbox-vault-admin \
+           /usr/local/sbin/devbox-deploy /etc/devbox/deploy/list /etc/devbox/vault-rules /etc/devbox /etc/sudoers.d /etc/ssh/authorized_keys.d \
            /var/log/devbox-vault/actions.log; do
     [ -e "$f" ] || continue
     check "$LOGIN cannot change $f" '! as_login test -w "$f"'
@@ -237,7 +236,7 @@ for g in $ROOTGROUPS; do
 done
 for f in /etc/sudoers.d/*; do
   [ -f "$f" ] || continue
-  case "$(basename "$f")" in 92-devbox-vault|93-devbox-secrets-push|95-devbox-deploy) continue ;; esac
+  case "$(basename "$f")" in 92-devbox-vault|95-devbox-deploy) continue ;; esac
   grep -Eq "^[[:space:]]*$LOGIN[[:space:]]" "$f" || continue
   cp -p "$f" "$B/sudoers.d/"
   t=$(mktemp); grep -Ev "^[[:space:]]*$LOGIN[[:space:]]" "$f" > "$t" || true

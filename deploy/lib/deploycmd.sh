@@ -1,5 +1,5 @@
 # deploycmd.sh — `devbox-deploy` on the box, and `devbox deploy …` on the operator machine.
-# Sourced by the `devbox` entrypoint after secretspush.sh. Spec A17.
+# Sourced by the `devbox` entrypoint after vaulthelper.sh. Spec A17.
 #
 # A project's deploy needs logins that can change production (a cloud login, a repository
 # token, an SSH key to a server). While those sit in the login user's home, every session

@@ -44,7 +44,7 @@ EOT
 render() {
   HOME="$H" DEVBOX_CONF="$CONF" DEVBOX_PROFILE=example SCRIPT_DIR="$ROOT/deploy" bash -c '
     set -euo pipefail
-    for l in common setup secretsdir vaultlock vaulthelper secretspush lockout; do . "$SCRIPT_DIR/lib/$l.sh"; done
+    for l in common setup secretsdir vaultlock vaulthelper lockout; do . "$SCRIPT_DIR/lib/$l.sh"; done
     DEVBOX_PROFILE=example; CONF=$DEVBOX_CONF; load_conf; "$@"' _ "$@" 2>&1
 }
 
@@ -62,7 +62,7 @@ check "it names the login user, the admin and the repository" 'has "$s" "LOGIN='
 check "no confirmation is given unless asked for" 'has "$s" "DEPLOYS_OK='\''0'\''" && has "$s" "DOCKER_OK='\''0'\''" && has "$s" "KEEP_FWD='\''0'\''"'
 check "it refuses before it changes: the refusals come first" '[ "$(printf "%s\n" "$s" | grep -n "nothing was changed" | head -1 | cut -d: -f1)" -lt "$(printf "%s\n" "$s" | grep -n "gpasswd -d" | head -1 | cut -d: -f1)" ]'
 check "a failed check undoes the change" 'has "$s" "check(s) FAILED -- undoing everything"'
-check "the helpers'\'' own sudo rules are kept" 'has "$s" "92-devbox-vault|93-devbox-secrets-push|95-devbox-deploy) continue"'
+check "the helpers'\'' own sudo rules are kept" 'has "$s" "92-devbox-vault|95-devbox-deploy) continue"'
 check "old vault copies are moved, not deleted" 'has "$s" "mv \"\$HOMEDIR/\$f\" \"\$B/old-vault/\$n\""'
 s=$(render admin_root_body)
 check "configure --admin removes links from root'\''s PATH into the login user'\''s home" 'has "$s" "it pointed into"'
@@ -77,7 +77,7 @@ EOT
 render2() {
   HOME="$H" DEVBOX_CONF="$CONF" DEVBOX_PROFILE=example SCRIPT_DIR="$ROOT/deploy" bash -c '
     set -euo pipefail
-    for l in common setup secretsdir vaultlock vaulthelper secretspush lockout loginlock; do . "$SCRIPT_DIR/lib/$l.sh"; done
+    for l in common setup secretsdir vaultlock vaulthelper lockout loginlock; do . "$SCRIPT_DIR/lib/$l.sh"; done
     DEVBOX_PROFILE=example; CONF=$DEVBOX_CONF; load_conf; "$@"' _ "$@" 2>&1
 }
 for m in lock undo; do

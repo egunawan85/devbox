@@ -174,3 +174,22 @@ vault_log() {
   host=$(vaulthelper_host) || exit 1
   ssh_box "$host" "tail -n $n /var/log/devbox-vault/actions.log | jq -r '[.t, .who, .act, .entry, .key, .result] | @tsv'" </dev/null
 }
+
+# What an earlier version installed for a push to Key Vault of its own (a script, a
+# user, a list, an Azure login with a password): taken away wherever it is found. A
+# project's own push runs through devbox-deploy now, with the files the list gives it.
+secretspush_gone_script() {
+  cat <<'EOF2'
+set -eu
+gone=0
+for f in /usr/local/bin/secrets-push /usr/local/sbin/devbox-secrets-push /etc/sudoers.d/93-devbox-secrets-push; do
+  if [ -e "$f" ] || [ -L "$f" ]; then rm -f "$f"; gone=1; fi
+done
+if [ -d /etc/devbox/push ]; then rm -rf /etc/devbox/push; gone=1; fi
+if id op-push >/dev/null 2>&1; then
+  pkill -KILL -U op-push 2>/dev/null || true
+  if userdel op-push 2>/dev/null; then gone=1; else echo "secrets-push: could not remove the user op-push" >&2; fi
+fi
+[ "$gone" = 0 ] || echo "secrets-push: removed the earlier push program, its user, list and Azure login (a project's own push runs through devbox-deploy)"
+EOF2
+}
