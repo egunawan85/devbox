@@ -713,7 +713,8 @@ given and is not a secret. `renew` makes a new pair.
 
   A role's name is written with `_` for its spaces; the resource is written whole, and a
   whole subscription or resource group is refused. A right the app has that the list does
-  not name is reported, and taken away with `prune`. Not signed in: the command says how,
+  not name is reported, and taken away with `prune` (which, given to `setup`, also clears
+  settings links the list does not name: see below). Not signed in: the command says how,
   and is run again. Without `azure` lines it only prints the public half, to hand to Azure
   yourself (then `app=<id> tenant=<id>`). Sign out again when done (`az logout`): that
   sign-in is your own, and can do far more than the app. Rehearsed against a stand-in
@@ -858,7 +859,9 @@ What it does not close:
    signed in it asks you to sign in, in a folder of its own, and ends that sign-in when it
    is done. After a later change to the list, the same command again brings the box, GitHub
    and Azure in line with it; add `prune` to take away Azure rights the list no longer
-   names.
+   names, and with them, for a login the list gives no settings, every link in its `repo/`
+   (yours by hand included) and the settings files the box holds for it, whether or not
+   a trace of them is left on your machine.
 3. **Try a read action**, then a plan, then a deploy of the lowest env.
 4. **Remove the login user's own way in** to the same places — its cloud sign-in, token,
    SSH key. Until then this is a convenience, not a barrier.

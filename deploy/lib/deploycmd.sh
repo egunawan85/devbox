@@ -714,7 +714,9 @@ EOF2
 # list itself, from the list's `github`, `azure` and `settings` lines: the repository key,
 # the Azure sign-in of each level, and the settings files. Each part asks before it changes
 # anything outside the box, and each is safe to run again. It installs the list on the box
-# first when the box's is older. `prune` also takes away Azure rights the list no longer names.
+# first when the box's is older. `prune` also takes away what the list no longer names:
+# Azure rights, and, for a login the list gives no settings, every link in its repo/ and
+# the settings files the box holds for it.
 # Setup signs in to Azure when the list has `azure` lines to apply and az is not signed
 # in, and ends that sign-in when it ends or is interrupted (a terminal that is killed
 # outright can leave its folder behind in the temporary files). A sign-in that was there
@@ -961,7 +963,7 @@ deploy_settings_drop() {
 }
 
 deploy_setup_run() {
-  local project=${1:-} env=${2:-} prune=${3:-} rows level mode did=0 l host dir made
+  local project=${1:-} env=${2:-} prune=${3:-} rows level mode did=0 l host dir made links
   deploy_name_ok "$project" && deploy_name_ok "$env" && { [ $# -eq 2 ] || { [ $# -eq 3 ] && [ "$prune" = prune ]; }; } \
     || die "usage: $(basename "$0") deploy setup <project> <env> [prune]"
   deploy_list >/dev/null || die "invalid deploy list (see above)"
@@ -983,14 +985,23 @@ deploy_setup_run() {
   if [ "$prune" = prune ]; then
     for level in base change; do
       dir="$(deploy_cred_root)/$project/$env/$level"; made=$(deploy_settings_made "$project" "$env" "$level")
-      [ ! -f "$made" ] && [ -d "$dir/repo" ] && [ -n "$(find "$dir/repo" -type l -print -quit)" ] \
-        && [ -z "$(printf '%s\n' "$rows" | awk -F'\t' -v l="$level" '$1 == "settings" && $4 == l')" ] || continue
+      [ -z "$(printf '%s\n' "$rows" | awk -F'\t' -v l="$level" '$1 == "settings" && $4 == l')" ] || continue
+      [ ! -L "$dir/repo" ] || die "setup: $dir/repo is itself a link: prune does not follow it. Make it a folder, or remove it"
+      links=""
+      if [ -d "$dir/repo" ]; then
+        [ -z "$(find "$dir/repo" -name '*
+*' -print -quit)" ] || die "setup: $dir/repo holds a name with a line break in it: remove it by hand"
+        links=$(cd "$dir/repo" && find . -type l | sed 's#^\./##') || die "setup: could not read $dir/repo"
+      fi
+      [ -n "$links" ] || [ -f "$made" ] || continue
+      # The record as it was, and every link there now: written whole or not at all.
       ( umask 077; mkdir -p "$(dirname "$made")" ) || die "setup: could not make $(dirname "$made")"
-      ( cd "$dir/repo" && find . -type l | sed 's#^\./##' ) > "$made" || die "setup: could not write $made"
-      log "— prune: $project $env ($level) is given no settings by the list: its $(grep -c . "$made") link(s) go, here and on the box"
+      { if [ -f "$made" ]; then cat "$made"; fi; printf '%s\n' "$links"; } | { grep . || true; } | sort -u > "$made.new" \
+        && mv "$made.new" "$made" || die "setup: could not write $made"
+      log "— prune: $project $env ($level) is given no settings by the list: its $(grep -c . "$made" || true) link(s) go, here and on the box"
     done
   fi
-  if [ -z "$rows" ] && [ ! -f "$(deploy_settings_made "$project" "$env" base)" ] && [ ! -f "$(deploy_settings_made "$project" "$env" change)" ]; then
+  if [ -z "$rows" ] && [ "$prune" != prune ] && [ ! -f "$(deploy_settings_made "$project" "$env" base)" ] && [ ! -f "$(deploy_settings_made "$project" "$env" change)" ]; then
     # Nothing to do, but links an older setup left are still pointed out before it says so.
     deploy_settings_place "$project" "$env" base; deploy_settings_place "$project" "$env" change
     die "setup: the deploy list has no github, azure or settings lines for $project $env"
@@ -1014,6 +1025,13 @@ deploy_setup_run() {
     elif [ -f "$(deploy_settings_made "$project" "$env" "$level")" ]; then
       # Its last settings line is gone from the list: what was delivered for it goes too.
       deploy_credential "$project" "$env" "$level"
+      did=1
+    elif [ "$prune" = prune ]; then
+      # No settings for it in the list, and none on this machine: the box is still told, since
+      # what an earlier delivery left there has no trace here. Safe to repeat.
+      dir="$(deploy_cred_root)/$project/$env/$level"
+      if [ -f "$dir/env" ] || [ -d "$dir/home" ]; then deploy_credential "$project" "$env" "$level"
+      else deploy_settings_drop "$project" "$env" "$level"; fi
       did=1
     else
       deploy_settings_place "$project" "$env" "$level"   # nothing to make: it points out links the list does not name

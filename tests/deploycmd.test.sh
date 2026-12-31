@@ -426,7 +426,15 @@ check "links the list does not name, in a login it gives nothing, are pointed ou
 s=$(setup_stub deploy_setup_run example-web prd prune); rc=$?
 check "with prune they go, and the box drops what it had for that login" '[ $rc -eq 0 ] && [ ! -e "$R/.env.provision.prd" ] && has "$s" "/etc/devbox/deploy/cred/example-web/prd/base" && has "$s" "\$d/repo" && [ ! -e "$DH/deploy-cred/.made/example-web/prd/base" ]' "$s"
 s=$(setup_stub deploy_setup_run example-web prd prune); rc=$?
-check "and a second prune finds nothing more to take" '[ $rc -eq 0 ] && ! has "$s" "/etc/devbox/deploy/cred/example-web/prd/base"' "$s"
+check "a later prune, with no trace left here, still tells the box to drop that login's settings" '[ $rc -eq 0 ] && has "$s" "/etc/devbox/deploy/cred/example-web/prd/base" && has "$s" "\$d/repo" && ! has "$s" "/etc/devbox/deploy/cred/example-web/prd/change\x27"' "$s"
+# a record, and a link beside it that nobody recorded
+mkdir -p "$R" "$DH/deploy-cred/.made/example-web/prd"; ln -s "$M/provision.prd" "$R/a"; ln -s "$M/provision.prd" "$R/b"; printf 'deploy/config/a\n' > "$DH/deploy-cred/.made/example-web/prd/base"
+s=$(setup_stub deploy_setup_run example-web prd prune); rc=$?
+check "prune takes the links nobody recorded along with the recorded ones" '[ $rc -eq 0 ] && [ ! -e "$R/a" ] && [ ! -e "$R/b" ] && [ ! -e "$DH/deploy-cred/.made/example-web/prd/base" ]' "$s"
+mkdir -p "$R"; ln -s "$M/provision.prd" "$R/a"; printf 'GH=1\n' > "$DH/deploy-cred/example-web/prd/base/env"
+s=$(setup_stub deploy_setup_run example-web prd prune); rc=$?
+check "a login that also has an env file is sent again without them" '[ $rc -eq 0 ] && [ ! -e "$R/a" ] && has "$s" "delivering the '"'"'base'"'"' login" && [ -z "$(packed "$s" repo/deploy/config/a)" ] && [ "$(packed "$s" env)" = "GH=1" ]' "$s"
+rm -f "$DH/deploy-cred/example-web/prd/base/env"
 mv "$DH/deploy.list" "$DH/deploy.list.away"
 s=$(setup_stub deploy_credential example-web prd change); rc=$?
 check "with no list where one made this login's settings, the delivery command sends nothing" '[ $rc -ne 0 ] && has "$s" "nothing is sent without it" && ! has "$s" "sent to"' "$s"
