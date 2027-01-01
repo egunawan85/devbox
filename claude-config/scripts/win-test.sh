@@ -274,7 +274,9 @@ state=$(az vm get-instance-view -g "$RESOURCE_GROUP" -n "$VM_NAME" \
           --query "instanceView.statuses[?starts_with(code,'PowerState')].code | [0]" -o tsv 2>/dev/null || true)
 if [ "$state" != "PowerState/running" ]; then
   echo "win-test: starting $VM_NAME (was: ${state:-unknown})…"
-  az vm start -g "$RESOURCE_GROUP" -n "$VM_NAME" >/dev/null
+  # (--no-wait: the loop below waits for ssh; and waiting asks Azure about the operation at
+  # the subscription's own address, which a sign-in for this one machine may not be let read.)
+  az vm start --no-wait -g "$RESOURCE_GROUP" -n "$VM_NAME" >/dev/null
 fi
 
 # --- 2. wait for SSH ------------------------------------------------------------

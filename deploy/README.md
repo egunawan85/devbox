@@ -454,9 +454,9 @@ lock-out does **not** stop):
 | `devbox toolchain` (Docker, Playwright libraries, AppArmor profile) | root | goes in as the admin (a touch) |
 | Appliance layout and idle monitor (`lin-test` profiles) | the login user's sudo | not affected: those boxes are not locked out |
 | Tests that start containers | the docker group | work on the login user's own rootless daemon (`DOCKER_DEFAULT=rootless`); a test that needs a privileged port or the host's own network does not |
-| Deployments run from the box | the login user's sudo, docker, linked secret files | go through `devbox-deploy`, with that project's own logins. What a deploy took from a linked secret file is no longer there for a run by hand |
+| Deployments run from the box | the login user's sudo, docker, linked secret files | go through `devbox-deploy`, with that project's own logins. What a deploy took from a linked secret file is no longer there for a run by hand (a development command that reads such a file gets it for its length with `devbox-vault run <entry> --file`, under an allowance) |
 | Anything else a session did with a linked secret file, sudo or the system's Docker (a project's own admin commands, setting a server up) | those | **stops**: each becomes an action in the deploy list, or a job you run from your machine |
-| What the login user can still reach with sign-ins and keys of its own: a cloud sign-in kept in its home (`~/.azure`, a `gh` or `doctl` login, a registry or cluster login), a key in `~/.ssh` that a server accepts, a token in a real file in a checkout (a `.env` that is not a link) | those sign-ins and keys | **still works: the lock-out does not take these away.** Sign each one out on the box, and take the box's key off each server (not its read access to its own repository, which the lock-out needs), or a session can still deploy, restart or read with them. A copy a session made earlier of a secret file is the same: the lock-out removes the linked files, not copies, so change any value that may have been copied |
+| What the login user can still reach with sign-ins and keys of its own: a cloud sign-in kept in its home (`~/.azure` — see `devbox test-login`, below, for that one; a `gh` or `doctl` login, a registry or cluster login), a key in `~/.ssh` that a server accepts, a token in a real file in a checkout (a `.env` that is not a link) | those sign-ins and keys | **still works: the lock-out does not take these away.** Sign each one out on the box, and take the box's key off each server (not its read access to its own repository, which the lock-out needs), or a session can still deploy, restart or read with them. A copy a session made earlier of a secret file is the same: the lock-out removes the linked files, not copies, so change any value that may have been copied |
 | `devbox ssh`, the repo pull in configure | agent forwarding | work without forwarding once the box has its own read access to the repository |
 
 **Not covered, and worth knowing**
@@ -473,6 +473,68 @@ lock-out does **not** stop):
 - The root token used to mint the box's token still lives in `vault-keys.json` on the
   laptop.
 
+### After it: the Azure sign-in the login user keeps (`devbox test-login`)
+
+The lock-out takes the login user's sudo and docker. It does not take a sign-in kept in
+that user's home, and the one that matters most is Azure: `az login` as yourself, on the
+box, is your own reach in Azure (a project's key vault, a command on a production
+server) in the hands of whatever runs as that user. The runners for the test machines
+are why it was there: they ask Azure how a machine is and start it.
+
+`devbox test-login` replaces it with a sign-in that can do those two things, on the
+machines you name, and nothing else:
+
+```sh
+devbox test-login discover   # what the box's runners say their machines are (check them: the login user can write those files)
+$EDITOR ~/.config/devbox/<profile>/test-machines   # a line each: <subscription id> <resource group> <machine name>
+devbox test-login setup      # a key on the box, an app in Azure, the role on each machine; proved from the box
+devbox test-login use        # sign the login user out of Azure on the box -- yours included -- and in with the narrow one
+devbox test-login status     # which Azure sign-in the login user has there
+```
+
+- The key is made on the box, as the login user, and stays in that user's home: sessions
+  use it, which is the point. Azure is given its public half. Whoever runs as that user
+  can start those machines and see how they are: the admin user's name and public keys,
+  tags, and what a machine's extensions print. Keep secrets out of those on a test
+  machine.
+- The role is `Devbox Test Machines`: read a machine, read its state, start it. Not stop,
+  delete, resize, run a command on it, read its network, a disk or a vault. It is given
+  on each machine by name, never on a resource group or a subscription. (A machine turns
+  itself off when idle, by its own identity.) One role for the directory, assignable in
+  each subscription the file names.
+- `discover` shows what the box's runners say; that is the login user's to write, so it
+  proves nothing. The file is yours: a name in it is a machine you have checked.
+- `setup` says what it will do and asks; it refuses a machine Azure does not have, a role
+  of that name that allows anything else, and two apps of the box's name; it points out
+  an app of that name this machine did not make. It leaves the login user's sign-in as
+  it was and proves the new one from the box, in a configuration of its own, signing in
+  anew until every machine is seen (a new app and a new right take a few minutes).
+  Only a sign-in proved that way is one `use` will take.
+- `use` is the change, and is yours to start. It proves the narrow sign-in once more (it
+  must see every machine), then signs `az` on the box out of everything and in with it,
+  and says so only when `az` lists no person's sign-in any more.
+- **What `use` cannot do, and what finishes it.** It removes your sign-in from `az`'s
+  files on the box. A copy a session made earlier still works until Azure ends it:
+  **revoke your sign-in sessions in Entra** afterwards. That is the step that ends your
+  sign-in's reach from the box for certain. And what the box reports about itself
+  (`status`) is its login user's to say: what the narrow sign-in may do is in Azure
+  (`az role assignment list --all --assignee <the app>`).
+- **What stops working on the box after `use`**: every `devbox -p <a test machine's
+  profile> …` that asks Azure: `up`, `down`, `status`, `ssh`, `toolchain` (which is also
+  how win-test's runner is brought up to date). Those were done there with your sign-in.
+  For one of them, sign in on the box for the moment it takes (`az login` there), do it,
+  and then take your sign-in off again: `devbox test-login use`. After a machine was made
+  again (`down`, `up`) that is `setup` first and then `use`, since the role went with its
+  resource group; after one was taken down for good, take its line out of the file, then
+  `setup`, then `use`. Until `use` has gone through, your sign-in is still on the box:
+  it says so when it refuses. The test runs
+  themselves (`/lin-test`, `/win-test`) go on as before: run one after `use`, since a
+  machine being started is the proof that matters (setup proves looking, not starting).
+- Azure may end an app's credential after a year. When the runners stop signing in, run
+  `setup` again: it gives the app the box's key anew.
+- Other sign-ins in that home (`gh`, a registry, a cloud key in a file) are not touched
+  by this.
+
 ## `devbox-vault` — working with secrets without reading them
 
 Comes with the locked vault (`configure --admin` installs it). On the box, the login
@@ -487,6 +549,7 @@ devbox-vault match example-web API_KEY     # "is this the stored value?" — ask
 devbox-vault match example-web API_KEY --same-as example-api API_KEY   # are two stored values equal?
 devbox-vault run example-web -- npm start  # run a command with the values in its environment
 devbox-vault run example-web DB_URL -- ./migrate.sh    # ...or with only the keys named
+devbox-vault run example-web --file -- make smoke      # ...or as the file the project reads, where it looks for it
 devbox-vault status                        # what is allowed now, and for how long
 devbox-vault revoke [entry]                # close what is allowed (anyone may close)
 ```
@@ -527,9 +590,37 @@ time. Inside `run`:
 - each key becomes an environment variable of the command; a whole-file entry becomes a
   private in-memory file whose path is in `DEVBOX_SECRET_FILE`, removed when the command
   ends;
+- with `--file`, the entry is a file where the project looks for it, and nothing of it
+  goes into the environment. A project's scripts open a fixed path (`deploy/config/.env.dev`)
+  and are not changed for this: for as long as the command runs there is a link at that
+  path to the private in-memory file, and it is taken away when the command ends. The
+  run says where it put it.
+  - The path is the entry's line in the login user's copy of your `secrets.map`
+    (`~/.config/devbox/secrets.map`, kept current by `devbox configure`); an entry with
+    several lines is placed at each. Run from a worktree of the project the map names,
+    the file goes to the same place in the worktree, since that is where the command
+    will look. `--file=<path>` names any other place, from the folder the command is run
+    in.
+  - An entry of settings becomes `NAME=value` lines, the allowed keys and no others (it
+    says so when that is not the whole entry); a whole-file entry is the file as you
+    keep it.
+  - It is never put over a file that is there, nor over a link of somebody's own: only
+    over a link of its own kind that leads nowhere (an earlier run's, or one of the
+    linked files of before). The link is made as the login user, never as root.
+  - While it runs, whatever runs as the login user can read the file: that is how it was
+    all day with the linked files, and is now for one command under one allowance;
+- several entries for one command are named in one run, with `+` between them
+  (`devbox-vault run example-web --file + example-api API_KEY -- make smoke`): each needs
+  its own allowance, and the run ends when the first of them does. A run started from
+  inside another is refused;
+- a run is watched to its end whatever becomes of its output (sent to a file, or to a
+  reader that went away), and a helper that was killed outright leaves a private folder
+  the next run clears away;
 - the command runs as the login user, in the folder and with the environment it was
   called from;
-- exact values (6 characters or longer) are replaced by `***` in what it prints;
+- exact values (6 characters or longer) are replaced by `***` in what it prints, and so
+  is a value without its quotes or the comment after it, and each long line of a value
+  of several lines;
 - when the time is up or you revoke, the command and everything it started are stopped;
   whatever it left running in the background is stopped when it ends;
 - a restart of the box closes everything that was allowed.
@@ -544,10 +635,13 @@ run, allow and revoke: when, who, which entry and key, and the result. Never a v
 a candidate. It is root-owned and append-only (`chattr +a`): the login user can read it
 but not change it, and the helpers themselves can only add lines.
 
-**Everyday development without linked `.env` files.** Today the linked files are still
-there. After the final lock-out they are gone, and the pattern becomes: ask for an
-allowance, then `devbox-vault run <entry> -- <your command>`. Checking that a setting is
-present and well-formed needs no allowance.
+**Everyday development without linked `.env` files.** Until the final lock-out the
+linked files are there. After it they are gone (and the next `devbox configure` takes
+away the service that made them and the links they left), and the pattern becomes: ask
+for an allowance, then `devbox-vault run <entry> -- <your command>`, or with `--file`
+for a script that reads the file. Checking that a setting is present and well-formed
+needs no allowance, but it does need the vault open: it seals itself `AUTOSEAL_TTL`
+after each unseal, so a session asks you to unseal when it wants to check.
 
 As with the rest: **not a barrier while the login user has sudo or docker.**
 
@@ -695,6 +789,40 @@ action  example-web rollback apply deploy/release.sh rollback {env} {release} --
 A command is plain words, starts with a program name or a path inside the project, and is
 run without a shell. `{env}`, `{project}`, `{commit}` and any other `{name}` are filled in;
 `commit` defaults to the head of the branch and also selects the copy.
+
+A project that uses one of orca's kits names the kit instead of listing its commands:
+
+```
+project example-web git@github.com:example/example-web.git
+env     example-web prd touch
+kit     example-web linux deploy/kit        # the family, and the kit's folder in the project
+action  example-web live plan scripts/live.sh {env} {what}     # what is the project's own, under its own name
+```
+
+The `kit` line stands for the actions that family brings, each at the level this box
+gives it, as if they were listed (`devbox-deploy list` shows them all):
+
+| Family | Actions | |
+|---|---|---|
+| `linux` | `releases`, `verify` | read: no slip |
+| | `plan`, `rollback-plan`, `rollback-db-plan`, `secrets-plan`, `status`, `logs`, `restart-plan`, `backups` | plan: a slip, and one to look covers them (but `secrets-plan` where it is given files) |
+| | `deploy`, `rollback`, `rollback-db`, `secrets-push`, `restart`, `backup` | apply: a slip that names it |
+| `windows` | `releases` | read |
+| | `verify`, `plan`, `rollback-plan` | plan (`plan` takes a commit: the commit's slip. It is not a look: it builds the commit and puts the build in the store) |
+| | `deploy`, `rollback`, `clear-lock` | apply (`clear-lock` takes over a release lock a session that died left behind; its slip names it) |
+
+- What a command is belongs to the kit; which of them this box offers, and at which
+  level, is said once here (`KITS` in `deploy/box/devbox-deploy`), for every project of
+  that family. A kit gains a command: it is added there, and every such project has it
+  after the next `devbox configure --admin`.
+- `logs` shows its output and keeps none (as an `unkept` line would say).
+- Not offered by any kit line, on purpose: restoring a database, the restore drill, and
+  what sets a server up (provision, harden, tunnel, uptime). Those are yours to run.
+- `without=a,b` leaves some of the kit's actions out. A project's own action may not take
+  a kit action's name: leave the kit's out first, or use another name.
+- The lines that are a project's own facts stay: its envs, its `azure` and `github`
+  lines, its `settings` and `vaultfile` lines (which files `secrets-plan` and
+  `secrets-push` are given).
 
 An `unkept` line names read or plan actions whose own output is shown to whoever runs
 them and of which this command keeps no copy: `unkept example-web logs`. Every other
@@ -1236,6 +1364,17 @@ go back, change the line to `system` and run `devbox toolchain`.
   A program that is not started from an ssh session (a user timer) must set the variable
   itself.
 
+The same root-owned file also sets the login user's `PATH`, so that tools a project
+installs for that user alone are found by every program and not only by a shell that read
+the user's startup files: `~/.local/bin` (where `devbox toolchain` has corepack put
+`pnpm` and `yarn`), `~/.dotnet` and `~/.dotnet/tools`. They come after the system's own
+folders, so nothing in that home hides a tool the box manages; and it is for the login
+user alone, so the admin's and root's `PATH` hold nothing of that home. With
+`DOCKER_DEFAULT=system` the file is `96-devbox-path.conf` and holds the `PATH` only
+(sshd obeys one `SetEnv` line for a user, so the two values share a line and a file).
+Like the Docker setting it applies to logins made after the change: a tmux server, or an
+editor's remote server, started before it keeps its old `PATH` until it is restarted.
+
 The rootless start script is Docker's own (`contrib/dockerd-rootless.sh`, tag
 `docker-v29.1.3`, Apache-2.0), kept unchanged in `deploy/box/` because Ubuntu's package
 leaves it out; root installs it to `/usr/local/bin`, and the unit to `/etc/systemd/user`.
@@ -1417,7 +1556,9 @@ exposure of Case-2 file materialization.
 - SSH on **port 2222**, key-only, no root login, agent forwarding allowed.
 - Firewall: **inbound tcp/2222 only**, outbound open.
 - Toolchain: `git`, `gh`, Node LTS, Claude Code CLI, Azure CLI (installed by `configure` —
-  the box operates Azure-hosted peer deployments like win-test; `az login` is yours).
+  the box operates Azure-hosted peer deployments like win-test; the sign-in is yours to
+  give. On a box that is locked out, give it the narrow one, `devbox test-login`, and
+  not your own: whatever runs as the login user holds whichever is there).
 - Test prerequisites (installed by `toolchain`, which `up` runs): Docker Engine and its
   buildx (BuildKit) component, with `eddyg` in the `docker` group, the shared libraries
   for Playwright's Chromium, and the `playwright-chromium` AppArmor userns grant — see

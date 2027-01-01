@@ -1261,6 +1261,7 @@ main() {
     toolchain) cmd_toolchain "$@" ;;
     vault)     cmd_vault "$@" ;;
     deploy)    cmd_deploy "$@" ;;
+    test-login) cmd_test_login "$@" ;;
     down)      cmd_down "$@" ;;
     help|-h|--help) usage ;;
     *) usage; die "unknown command: $sub" ;;

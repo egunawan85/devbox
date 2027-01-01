@@ -330,7 +330,7 @@ trap 'echo "lin-test: interrupted" >&2; exit 130' INT TERM HUP
 # Returns 1, having said why, when the box cannot be started or reached: the run then
 # moves to another appliance. Nothing here ever stops a box.
 wake_box() {
-  local state ready=0 cold=0 i t0 tries=$(( (BOOT_TIMEOUT_S + 4) / 5 ))
+  local state ready=0 cold=0 off_again=0 i t0 tries=$(( (BOOT_TIMEOUT_S + 4) / 5 ))
   t0=$(date +%s)
   state=$(power_state)
   # Caught mid-way through turning itself off: a start issued now can be lost, so let the
@@ -343,7 +343,7 @@ wake_box() {
   if [ "$state" != "PowerState/running" ]; then
     cold=1
     echo "lin-test: starting $VM_NAME (was: ${state:-unknown})…"
-    az vm start "${AZ_SUB[@]}" -g "$RESOURCE_GROUP" -n "$VM_NAME" >/dev/null || { echo "lin-test: az vm start failed for $VM_NAME" >&2; return 1; }
+    az vm start --no-wait "${AZ_SUB[@]}" -g "$RESOURCE_GROUP" -n "$VM_NAME" >/dev/null || { echo "lin-test: az vm start failed for $VM_NAME" >&2; return 1; }
   fi
   echo "lin-test: waiting for ssh $REMOTE:$SSH_PORT…"
   for i in $(seq 1 "$tries"); do
@@ -355,7 +355,14 @@ wake_box() {
       state=$(power_state)
       if [ "$state" = "PowerState/deallocated" ] || [ "$state" = "PowerState/stopped" ]; then
         echo "lin-test: $VM_NAME turned itself off meanwhile; starting it again…"
-        az vm start "${AZ_SUB[@]}" -g "$RESOURCE_GROUP" -n "$VM_NAME" >/dev/null || { echo "lin-test: az vm start failed for $VM_NAME" >&2; return 1; }
+        # The start is only asked for, not waited for: a machine that is still off after it
+        # was asked twice was refused by Azure (no room, a quota), which is not an ssh fault.
+        off_again=$(( ${off_again:-0} + 1 ))
+        if [ "$cold" = 1 ] && [ "$off_again" -ge 2 ]; then
+          echo "lin-test: Azure took the request to start $VM_NAME and the machine is still off: the start itself failed there (its activity log in Azure says why)" >&2
+          return 1
+        fi
+        az vm start --no-wait "${AZ_SUB[@]}" -g "$RESOURCE_GROUP" -n "$VM_NAME" >/dev/null || { echo "lin-test: az vm start failed for $VM_NAME" >&2; return 1; }
         cold=1
       fi
     fi

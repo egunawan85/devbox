@@ -88,6 +88,59 @@ def plain_path(x):
     return bool(RELPATH.match(x)) and all(c not in ("", ".", "..") for c in x.split("/"))
 
 
+# The actions a kit brings, so that a project that uses one names the kit and not each
+# command: `kit <project> <family> <the kit's folder in the project>`. What a command IS
+# is the kit's to say (orca's kits, whose scripts these are); which of them this box
+# offers, and at which level, is said here, once for every project of that family.
+#   read   runs without a slip, with the base login;
+#   plan   needs a slip and changes nothing (one to look covers it);
+#   apply  needs a slip that names it, or the commit it takes.
+# {kit} is the folder the line names. What a project has of its own (a command of its own
+# scripts, a kit command with its own words) it lists as an `action`, under another name.
+# Not here on purpose: restoring a database, the restore drill, and everything that sets
+# a server up (provision, harden, tunnel, uptime). Those are the operator's own to run.
+KITS = {
+    # orca's Linux kit: a server reached over ssh, its records in a key vault.
+    "linux": (
+        ("releases",         "read",  "{kit}/release/release.sh list {env}"),
+        ("verify",           "read",  "{kit}/release/release.sh verify {env}"),
+        ("plan",             "plan",  "{kit}/release/release.sh deploy {env}"),
+        ("deploy",           "apply", "{kit}/release/release.sh deploy {env} --confirm"),
+        ("rollback-plan",    "plan",  "{kit}/release/release.sh rollback {env} {release}"),
+        ("rollback",         "apply", "{kit}/release/release.sh rollback {env} {release} --confirm"),
+        ("rollback-db-plan", "plan",  "{kit}/release/release.sh rollback {env} {release} --database-changed"),
+        ("rollback-db",      "apply", "{kit}/release/release.sh rollback {env} {release} --confirm --database-changed"),
+        ("secrets-plan",     "plan",  "{kit}/provision.sh {env} kv-push"),
+        ("secrets-push",     "apply", "{kit}/provision.sh {env} kv-push --confirm"),
+        ("status",           "plan",  "{kit}/ops.sh status {env}"),
+        ("logs",             "plan",  "{kit}/ops.sh logs {env} {service}"),
+        ("restart-plan",     "plan",  "{kit}/ops.sh restart {env} {service}"),
+        ("restart",          "apply", "{kit}/ops.sh restart {env} {service} --confirm"),
+        ("backup",           "apply", "{kit}/ops.sh backup {env}"),
+        ("backups",          "plan",  "{kit}/ops.sh restore {env}"),
+    ),
+    # orca's Windows kit: a machine reached through Azure, its builds in a storage container.
+    # Its `plan` is not a look: without --apply, deploy.sh still builds the commit, puts the
+    # build in the store and writes a note on origin. That is why it takes a commit here
+    # (the commit's slip, which the deploy needs anyway) and must never become a read.
+    # `clear-lock` takes over the release lock a session that died left on the server: the
+    # kit does that where a command takes the lock, and reading the database record is the
+    # one that takes it and changes nothing else. (deploy ... --clear-lock without --apply
+    # ends before the lock is taken, so it clears nothing.)
+    "windows": (
+        ("releases",      "read",  "{kit}/release/deploy.sh list {env}"),
+        ("verify",        "plan",  "{kit}/release/deploy.sh verify {env}"),
+        ("plan",          "plan",  "{kit}/release/deploy.sh deploy {env} {commit}"),
+        ("deploy",        "apply", "{kit}/release/deploy.sh deploy {env} {commit} --apply"),
+        ("rollback-plan", "plan",  "{kit}/release/deploy.sh rollback {env} {release}"),
+        ("rollback",      "apply", "{kit}/release/deploy.sh rollback {env} {release} --apply"),
+        ("clear-lock",    "apply", "{kit}/release/deploy.sh database-record {env} --clear-lock"),
+    ),
+}
+# A kit's actions whose own output is shown and not kept (as an `unkept` line would say).
+KIT_UNKEPT = {"linux": ("logs",)}
+
+
 def parse_list(text):
     """-> (projects, errors). projects[name] = {url, branch, envs{env: gate},
     actions{name: (level, [words])}}"""
@@ -112,14 +165,38 @@ def parse_list(text):
                 err(n, "bad repository url"); continue
             if not BRANCH.match(br) or ".." in br:
                 err(n, "bad branch name"); continue
-            P[a[0]] = {"url": a[1], "branch": br, "envs": {}, "actions": {}, "azure": [], "github": [], "settings": [], "vaultfiles": [], "unkept": {}}
+            P[a[0]] = {"url": a[1], "branch": br, "envs": {}, "actions": {}, "azure": [], "github": [], "settings": [], "vaultfiles": [], "unkept": {}, "kit": None}
             continue
-        if kind not in ("env", "action", "azure", "github", "settings", "vaultfile", "unkept"):
-            err(n, "unknown line (project | env | action | azure | github | settings | vaultfile | unkept)"); continue
+        if kind not in ("env", "action", "azure", "github", "settings", "vaultfile", "unkept", "kit"):
+            err(n, "unknown line (project | env | kit | action | azure | github | settings | vaultfile | unkept)"); continue
         if not a or a[0] not in P:
             err(n, "names a project that has no 'project' line above it"); continue
         p = P[a[0]]
-        if kind == "unkept":
+        if kind == "kit":
+            # The kit's own actions, as if each were listed (KITS, above). without=a,b
+            # leaves some out: a project that does not use that part of the kit.
+            without = []
+            if len(a) == 4 and a[3].startswith("without="):
+                without = a[3][8:].split(",")
+                a = a[:3]
+            if len(a) != 3 or a[1] not in KITS or not plain_path(a[2]):
+                err(n, "needs: kit <project> %s <the kit's folder in the project> [without=<action>[,<action>...]]" % "|".join(sorted(KITS))); continue
+            if p["kit"]:
+                err(n, "project %s names a kit twice" % a[0]); continue
+            names = [x[0] for x in KITS[a[1]]]
+            if len(set(without)) != len(without) or any(x not in names for x in without):
+                err(n, "without= names actions of the %s kit, each once (%s)" % (a[1], " ".join(names))); continue
+            taken = [x for x in names if x not in without and x in p["actions"]]
+            if taken:
+                err(n, "the kit brings an action the project lists already: %s (list the project's own under another name, or leave the kit's out with without=)" % " ".join(taken)); continue
+            p["kit"] = (a[1], a[2])
+            for name, level, words in KITS[a[1]]:
+                if name in without:
+                    continue
+                p["actions"][name] = (level, [x.replace("{kit}", a[2]) for x in words.split()])
+                if name in KIT_UNKEPT.get(a[1], ()):
+                    p["unkept"][name] = n
+        elif kind == "unkept":
             # Actions whose own output is shown to the caller and written nowhere: a log
             # may say something of a customer, and a run's file is kept.
             acts = a[1].split(",") if len(a) == 2 else []
@@ -193,7 +270,7 @@ def parse_list(text):
             if len(a) < 4 or not NAME.match(a[1]) or a[2] not in LEVELS:
                 err(n, "needs: action <project> <name> read|plan|apply <command ...>"); continue
             if a[1] in p["actions"] or a[1] in RESERVED:
-                err(n, "action name %s is taken" % a[1]); continue
+                err(n, "action name %s is taken%s" % (a[1], " (the project's kit brings one of that name)" if p["kit"] and a[1] in [x[0] for x in KITS[p["kit"][0]]] else "")); continue
             words = a[3:]
             if not all(WORD.match(x) for x in words):
                 err(n, "the command may hold only plain words (letters, digits and _.,:/=@%+-{})"); continue
@@ -1534,6 +1611,8 @@ def cmd_list(actor, args):
         p = P[name]
         print("%s   (%s, branch %s)" % (name, p["url"], p["branch"]))
         print("  envs:    %s" % "  ".join("%s (%s)" % (e, "needs a permission slip" if g == "touch" else "open") for e, g in sorted(p["envs"].items())))
+        if p["kit"]:
+            print("  kit:     %s, in %s" % p["kit"])
         for a in sorted(p["actions"]):
             level, words = p["actions"][a]
             vals = " ".join("%s=..." % k for k in places(words) if k not in ("env", "project"))

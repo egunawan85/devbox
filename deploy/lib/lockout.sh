@@ -165,7 +165,8 @@ undo() {
   if [ -f "$FWDCONF" ]; then rm -f "$FWDCONF"; sshd -t && { ! systemctl is-active --quiet ssh || systemctl reload ssh; }; fi
   rm -f "$MARK"
   echo "lockout: undone -- $LOGIN has its groups, its sudo rule, the linked-file getter and the old vault copies back."
-  echo "         Log in again as $LOGIN for the groups to apply; 'devbox vault unseal' brings the linked files back."
+  echo "         Log in again as $LOGIN for the groups to apply. For the linked files: 'devbox configure' puts back the"
+  echo "         service that makes them (a configure of the locked-out box took it away), then 'devbox vault unseal'."
 }
 
 case "$MODE" in

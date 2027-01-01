@@ -571,10 +571,11 @@ deploy_azure_apply() { # project env level certfile [prune]
     log "az is pointed at subscription $sub for this step${back:+, and goes back to $back after it}"
   fi
   name="devbox-deploy-$project-$env-$level"
-  app=$(az ad app list --display-name "$name" --query '[0].appId' -o tsv | tr -d '\r')
+  app=$(az ad app list --display-name "$name" --query "[?displayName=='$name'].appId" -o tsv | tr -d '\r')   # by its whole name: az's own filter takes every name that begins with it
+  [ "$(printf '%s\n' "$app" | grep -c .)" -le 1 ] || die "azure-key: the directory has more than one app named '$name': remove the ones that are not this box's, then run this again"
   if [ -z "$app" ]; then   # made when the logins were called read and full: it takes the new name
     was="devbox-deploy-$project-$env-$( [ "$level" = base ] && echo read || echo full )"
-    app=$(az ad app list --display-name "$was" --query '[0].appId' -o tsv | tr -d '\r')
+    app=$(az ad app list --display-name "$was" --query "[?displayName=='$was'].appId | [0]" -o tsv | tr -d '\r')
     [ -n "$app" ] || was=
   fi
   {

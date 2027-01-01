@@ -54,6 +54,91 @@ refuse "an unknown kind of line" 'file example-web prd full a/b example-web.x' "
 printf 'project lonely https://github.com/example/lonely.git\n' > "$L"; chk
 check "a project with no env or action is refused" '[ $rc -ne 0 ] && has "$out" "has no env"' "$out"
 
+echo "a kit's own actions"
+kitlist() { printf 'project example-kit https://github.com/example/example-kit.git\nenv     example-kit prd touch\n%s\n' "$1" > "$L"; chk; }
+kitlist 'kit example-kit linux deploy/kit'
+check "a project that names its kit needs no action lines" '[ $rc -eq 0 ]' "$out"
+out=$(SRC="$PY" LISTF="$L" python3 -I - <<'PYT' 2>&1
+import importlib.machinery, importlib.util, os
+ld = importlib.machinery.SourceFileLoader("dd", os.environ["SRC"])
+spec = importlib.util.spec_from_loader("dd", ld); dd = importlib.util.module_from_spec(spec); ld.exec_module(dd)
+kit, e1 = dd.parse_list(open(os.environ["LISTF"]).read())
+# The same project with every command written out: the kit line is a shorter way to say exactly this.
+by_hand = """project example-kit https://github.com/example/example-kit.git
+env     example-kit prd touch
+action  example-kit releases         read  deploy/kit/release/release.sh list {env}
+action  example-kit verify           read  deploy/kit/release/release.sh verify {env}
+action  example-kit plan             plan  deploy/kit/release/release.sh deploy {env}
+action  example-kit deploy           apply deploy/kit/release/release.sh deploy {env} --confirm
+action  example-kit rollback-plan    plan  deploy/kit/release/release.sh rollback {env} {release}
+action  example-kit rollback         apply deploy/kit/release/release.sh rollback {env} {release} --confirm
+action  example-kit rollback-db-plan plan  deploy/kit/release/release.sh rollback {env} {release} --database-changed
+action  example-kit rollback-db      apply deploy/kit/release/release.sh rollback {env} {release} --confirm --database-changed
+action  example-kit secrets-plan     plan  deploy/kit/provision.sh {env} kv-push
+action  example-kit secrets-push     apply deploy/kit/provision.sh {env} kv-push --confirm
+action  example-kit status           plan  deploy/kit/ops.sh status {env}
+action  example-kit logs             plan  deploy/kit/ops.sh logs {env} {service}
+action  example-kit restart-plan     plan  deploy/kit/ops.sh restart {env} {service}
+action  example-kit restart          apply deploy/kit/ops.sh restart {env} {service} --confirm
+action  example-kit backup           apply deploy/kit/ops.sh backup {env}
+action  example-kit backups          plan  deploy/kit/ops.sh restore {env}
+unkept  example-kit logs
+"""
+hand, e2 = dd.parse_list(by_hand)
+assert not e1 and not e2, (e1, e2)
+a, b = kit["example-kit"], hand["example-kit"]
+print("SAME" if a["actions"] == b["actions"] and sorted(a["unkept"]) == sorted(b["unkept"]) else "DIFFERENT %r" % (sorted(set(a["actions"].items()) ^ set((k, (v[0], tuple(v[1]))) for k, v in b["actions"].items())),))
+# Nothing of a kit sets a server up, or puts a database back: those are not offered.
+words = " ".join(" ".join(w) for fam in dd.KITS.values() for _, _, w in [(n, l, x.split()) for n, l, x in fam])
+print("NARROW" if not any(x in words for x in ("harden", "tunnel", "provision-and-bootstrap", "uptime", "gate", "restore-drill", "--undo", "--forget", "--without-backup")) else "WIDE")
+# Every command of a kit that changes something says so to its script, and is an apply here.
+bad = [n for fam in dd.KITS.values() for n, lvl, w in fam if (("--confirm" in w or "--apply" in w or "--clear-lock" in w) != (lvl == "apply")) and n != "backup"]
+print("LEVELS ok" if not bad else "LEVELS wrong: %s" % bad)
+win, e3 = dd.parse_list("project w https://github.com/example/w.git\nenv w prd touch\nkit w windows deploy/kit\n")
+K = "deploy/kit/release/deploy.sh"
+want = {
+    "releases":      ("read",  [K, "list", "{env}"]),
+    "verify":        ("plan",  [K, "verify", "{env}"]),
+    "plan":          ("plan",  [K, "deploy", "{env}", "{commit}"]),
+    "deploy":        ("apply", [K, "deploy", "{env}", "{commit}", "--apply"]),
+    "rollback-plan": ("plan",  [K, "rollback", "{env}", "{release}"]),
+    "rollback":      ("apply", [K, "rollback", "{env}", "{release}", "--apply"]),
+    "clear-lock":    ("apply", [K, "database-record", "{env}", "--clear-lock"]),
+}
+got = dict((k, (v[0], list(v[1]))) for k, v in win["w"]["actions"].items()) if not e3 else {}
+print("WINDOWS ok" if got == want and not win["w"]["unkept"] else "WINDOWS wrong %r %r" % (e3, sorted(set(got) ^ set(want)) or [k for k in want if got.get(k) != want[k]]))
+# clear-lock is the one command of the kit that takes the lock over and changes nothing
+# else: it names no commit (a deploy without --apply ends before the lock is taken).
+print("CLEARLOCK ok" if "{commit}" not in want["clear-lock"][1] and "--apply" not in got.get("clear-lock", (0, ["--apply"]))[1] else "CLEARLOCK wrong")
+PYT
+)
+check "a kit line stands for exactly the lines it replaces, with the log's output not kept" 'has "$out" "SAME"' "$out"
+check "a kit offers nothing that sets a server up or puts a database back" 'has "$out" "NARROW"' "$out"
+check "a kit's command that changes something is an apply here" 'has "$out" "LEVELS ok"' "$out"
+check "the windows kit brings exactly its release commands, each as the kit's own script takes it" 'has "$out" "WINDOWS ok"' "$out"
+check "its clear-lock takes the lock over by the one command that changes nothing else" 'has "$out" "CLEARLOCK ok"' "$out"
+s=$(python3 -I "$PY" slips "$L" | tr '\n' ';')
+check "what a slip can name follows from the kit" 'has "$s" "example-kit prd look status;" && has "$s" "example-kit prd action restart;" && has "$s" "example-kit prd covered releases read;" && has "$s" "example-kit prd action rollback-db;"' "$s"
+kitlist 'kit example-kit linux deploy/kit without=backup,restart,restart-plan'
+s=$(python3 -I "$PY" slips "$L" | tr '\n' ';')
+check "without= leaves some of the kit's actions out" '[ $rc -eq 0 ] && ! has "$s" " backup;" && ! has "$s" " restart;" && has "$s" "look status;"' "$out $s"
+kitrefuse() { kitlist "$2"; want=$3; check "$1 is refused" '[ $rc -ne 0 ] && has "$out" "$want"' "rc=$rc $out"; }
+kitrefuse "a kit of a family it does not know" 'kit example-kit solaris deploy/kit' "needs: kit <project> linux|windows"
+kitrefuse "a kit folder that climbs out of the project" 'kit example-kit linux ../kit' "needs: kit"
+kitrefuse "a kit folder with a word after it that is not without=" 'kit example-kit linux deploy/kit everything' "needs: kit"
+kitrefuse "a kit named twice" 'kit example-kit linux deploy/kit
+kit example-kit linux infra/kit' "names a kit twice"
+kitrefuse "without= naming something the kit does not bring" 'kit example-kit linux deploy/kit without=harden' "without= names actions of the linux kit"
+kitrefuse "an action of the project's under a name the kit brings" 'kit example-kit linux deploy/kit
+action example-kit deploy apply own/deploy.sh {env}' "the project's kit brings one of that name"
+kitrefuse "a kit that brings a name the project listed first" 'action example-kit status read own/status.sh {env}
+kit example-kit linux deploy/kit' "the kit brings an action the project lists already: status"
+kitlist 'kit example-kit linux deploy/kit without=status
+action example-kit status read own/status.sh {env}
+action example-kit live plan own/live.sh {env} {what}'
+check "a project adds its own beside the kit's, and takes one of the kit's place by leaving it out" '[ $rc -eq 0 ]' "$out"
+good
+
 echo "what a caller may pass"
 out=$(SRC="$PY" python3 -I - <<'PYT' 2>&1
 import importlib.machinery, importlib.util, os, re
@@ -689,7 +774,12 @@ case "$1 $2" in
   "account get-access-token") tenant_of "${sub:-$cur}" >/dev/null && echo soon ;;
   "ad signed-in-user") echo me ;;
   "ad app") case "$3" in
-      list) n=$(arg --display-name "$@"); f="$S/apps/$(tenant_of "$cur").$n"; [ ! -f "$f" ] || cat "$f" ;;
+      list) n=$(arg --display-name "$@"); q=$(arg --query "$@")
+            for f in "$S/apps/$(tenant_of "$cur").$n"*; do       # as az does: every name that begins with it
+              [ -f "$f" ] || continue
+              case "$q" in *"displayName=='$n'"*) [ "$f" = "$S/apps/$(tenant_of "$cur").$n" ] || [ -f "$S/same-name" ] || continue ;; esac
+              cat "$f"
+            done ;;
       create) n=$(arg --display-name "$@"); echo "app-of-$(tenant_of "$cur")" > "$S/apps/$(tenant_of "$cur").$n"; echo "app-of-$(tenant_of "$cur")" ;;
       credential) : ;;
     esac ;;
@@ -721,6 +811,11 @@ check "its last line is the app, the directory and the subscription" '[ "$(print
 check "and az is pointed back where it was" '[ "$(cat "$AZ/state/current")" = "$SUBA" ] && has "$s" "goes back to $SUBA"' "$(cat "$AZ/state/current")"
 : > "$AZ/state/calls"; s=$(azure yes); rc=$?
 check "a second run makes neither the app nor the role again" '[ $rc -eq 0 ] && has "$s" "exists" && ! grep -q "^ad app create" "$AZ/state/calls" && ! grep -q "^role definition create" "$AZ/state/calls"' "$s"
+az_reset; echo app-of-another > "$AZ/state/apps/tenant-b.devbox-deploy-example-web-prd-change2"; s=$(azure yes); rc=$?
+check "an app whose name only begins the same is not taken for this login's: its own is made" '[ $rc -eq 0 ] && grep -q "^ad app create" "$AZ/state/calls" && [ "$(printf "%s\n" "$s" | tail -1)" = "app-of-tenant-b tenant-b $SUBB" ] && ! grep -q "credential reset --id app-of-another" "$AZ/state/calls"' "$s"
+az_reset; echo app-of-tenant-b > "$AZ/state/apps/tenant-b.devbox-deploy-example-web-prd-change"; echo app-of-another > "$AZ/state/apps/tenant-b.devbox-deploy-example-web-prd-changeX"; : > "$AZ/state/same-name"; s=$(azure yes); rc=$?
+check "two apps of this login's name are refused, and nothing is given" '[ $rc -ne 0 ] && has "$s" "more than one app named" && [ ! -f "$AZ/state/given" ]' "$s"
+check "and az is pointed back after that refusal too" '[ "$(cat "$AZ/state/current")" = "$SUBA" ]' "$(cat "$AZ/state/current")"
 az_reset; : > "$AZ/state/calls"; s=$(azure no); rc=$?
 check "answered with anything but yes, nothing is made" '[ $rc -ne 0 ] && has "$s" "Azure is as it was" && [ -z "$(ls "$AZ/state/apps")" ] && [ ! -f "$AZ/state/given" ]' "$s"
 check "and az is pointed back all the same" '[ "$(cat "$AZ/state/current")" = "$SUBA" ]' "$(cat "$AZ/state/current")"

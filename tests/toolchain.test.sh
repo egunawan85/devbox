@@ -70,13 +70,45 @@ check "the unit runs for the login user only" 'has "$s" "ConditionUser=\$LOGIN"'
 check "a locked-out box does not get the docker group back" 'has "$s" "this box is locked out -- \$LOGIN stays out of the docker group"'
 check "enables no lingering (the daemon ends with the last logout, like the linked files)" '! has "$s" "enable-linger"'
 check "default: plain docker stays the system daemon" 'has "$s" "DOCKER_DEFAULT='"'"'system'"'"'"'
-check "sshd checks the DOCKER_HOST rule before it is used, and a rejected one is taken back" 'has "$s" "sshd rejected the DOCKER_HOST rule -- put back as it was"'
+check "sshd checks the rule for the login user's sessions before it is used, and a rejected one is taken back" 'has "$s" "sshd rejected the rule for \$LOGIN'"'"'s sessions -- put back as it was"'
+check "the login user's own tools are on its PATH in every kind of session, and on nobody else's" \
+  'has "$s" "PATHSET=\"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin:\$HOMEDIR/.local/bin:\$HOMEDIR/.dotnet:\$HOMEDIR/.dotnet/tools\"" && has "$s" "SetEnv \$vars"'
+check "and after the system's own folders, so that nothing in that home hides a tool the box manages" \
+  '! has "$s" "PATH=\$HOMEDIR"'
+check "both values are on one SetEnv line, in one file (sshd obeys the first only)" \
+  'has "$s" "vars=\"DOCKER_HOST=unix:///run/user/\$LUID/docker.sock\${PATHSET:+ \$PATHSET}\"" && has "$s" "if [ -f \"\$other\" ]; then rm -f \"\$other\"; changed=1; fi" && [ "$(printf "%s\n" "$s" | grep -c "^    SetEnv ")" = 1 ]'
+check "pnpm is put in the login user's own folder, as that user" 'has "$s" "runuser -u \"\$LOGIN\" -- env HOME=\"\$HOMEDIR\" sh -c" && has "$s" "corepack enable --install-directory"'
 conf <<EOT
 DOCKER_DEFAULT=rootless
 EOT
 s=$(render toolchain_root_script)
 check "DOCKER_DEFAULT=rootless reaches the script" 'has "$s" "DOCKER_DEFAULT='"'"'rootless'"'"'"'
-check "the rule is for the login user alone" 'has "$s" "Match User \$LOGIN" && has "$s" "SetEnv DOCKER_HOST=unix:///run/user/\$LUID/docker.sock"'
+check "the rule is for the login user alone" 'has "$s" "Match User \$LOGIN" && has "$s" "DOCKER_HOST=unix:///run/user/\$LUID/docker.sock"'
+
+echo "a locked-out box: what the linked files left behind"
+LH="$SCRATCH/lockedhome"; OLDL="$SCRATCH/gone/devbox-secrets"
+mkdir -p "$LH/.config/systemd/user/default.target.wants" "$LH/.config/devbox" "$LH/proj/wt" "$LH/proj/node_modules"
+: > "$LH/.config/devbox/session-secrets.sh"; : > "$LH/.config/systemd/user/devbox-secrets.service"
+ln -s "$LH/.config/systemd/user/devbox-secrets.service" "$LH/.config/systemd/user/default.target.wants/devbox-secrets.service"
+echo "kept" > "$LH/.config/devbox/secrets.map"
+ln -s "$OLDL/example-web.env" "$LH/proj/.env"
+ln -s "$OLDL/example-web.env" "$LH/proj/wt/a name with spaces.env"
+ln -s "$OLDL/x" "$LH/proj/node_modules/inside"
+ln -s "../elsewhere/.env" "$LH/proj/own-link"
+echo real > "$LH/proj/real.env"
+cleanup=$(render session_secrets_cleanup_script)
+s=$(printf '%s\n' "$cleanup" | HOME="$LH" DEVBOX_OLD_LINKS="$OLDL" bash -s 2>&1)
+check "the service that made the linked files is removed" \
+  '[ ! -e "$LH/.config/systemd/user/devbox-secrets.service" ] && [ ! -L "$LH/.config/systemd/user/default.target.wants/devbox-secrets.service" ] && [ ! -e "$LH/.config/devbox/session-secrets.sh" ] && has "$s" "removed the service"' "$s"
+check "links that led to the linked files are removed, in a worktree and with a space in the name" \
+  '[ ! -L "$LH/proj/.env" ] && [ ! -L "$LH/proj/wt/a name with spaces.env" ] && has "$s" "removed 2 link(s)"' "$s"
+check "nothing else is touched: a file, a link of the project's own, the map" \
+  '[ "$(cat "$LH/proj/real.env")" = real ] && [ -L "$LH/proj/own-link" ] && [ "$(cat "$LH/.config/devbox/secrets.map")" = kept ]'
+s=$(printf '%s\n' "$cleanup" | HOME="$LH" DEVBOX_OLD_LINKS="$OLDL" bash -s 2>&1)
+check "a second time it has nothing to do, and says nothing" '[ -z "$s" ]' "$s"
+mkdir -p "$OLDL"; ln -s "$OLDL/example-web.env" "$LH/proj/.env"
+s=$(printf '%s\n' "$cleanup" | HOME="$LH" DEVBOX_OLD_LINKS="$OLDL" bash -s 2>&1)
+check "while the folder of linked files is there (a box not locked out), no link is removed" '[ -L "$LH/proj/.env" ]' "$s"
 
 echo "the command"
 s=$(render install_test_prereqs 192.0.2.1)

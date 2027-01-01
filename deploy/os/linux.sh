@@ -78,15 +78,52 @@ validate_secrets_map() {
   printf '%s' "$out"
 }
 
+# What the linked files left behind on a box that is locked out, taken away: the service
+# that made them (its getter is gone, so it fails at every login and says the vault is
+# sealed), and the links, which lead nowhere now. Run on the box as the login user, in its
+# own home; nothing of it needs root. (OLD is where those links led; a test names another.)
+session_secrets_cleanup_script() {
+  cat <<'EOF'
+set -u
+OLD=${DEVBOX_OLD_LINKS:-/dev/shm/devbox-secrets}
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+unit="$HOME/.config/systemd/user/devbox-secrets.service"
+if [ -e "$unit" ] || [ -L "$unit" ] || [ -e "$HOME/.config/devbox/session-secrets.sh" ]; then
+  systemctl --user disable --now devbox-secrets.service >/dev/null 2>&1 || true
+  rm -f "$unit" "$HOME/.config/systemd/user/default.target.wants/devbox-secrets.service" "$HOME/.config/devbox/session-secrets.sh"
+  systemctl --user daemon-reload >/dev/null 2>&1 || true
+  systemctl --user reset-failed devbox-secrets.service >/dev/null 2>&1 || true
+  echo "session-secrets: removed the service that made the linked files"
+fi
+# Links into the old folder, wherever a checkout or a worktree of one has them. Only a
+# link, only one that leads there, and only when the folder is gone.
+n=0
+if [ ! -e "$OLD" ]; then
+  while IFS= read -r -d '' l; do
+    rm -f -- "$l" && n=$((n + 1))
+  done < <(find "$HOME" -xdev \( -name node_modules -o -name .git -o -name .cache \) -prune -o -type l -lname "$OLD/*" -print0 2>/dev/null)
+fi
+[ "$n" -eq 0 ] || echo "session-secrets: removed $n link(s) that led to the linked files of before"
+EOF
+}
+
 install_session_secrets() {
-  local host=$1
-  [ -f "$SECRETS_MAP" ] || { log "no secrets.map at $SECRETS_MAP — skipping session-secrets setup"; return 0; }
-  local clean; clean=$(validate_secrets_map "$SECRETS_MAP") || die "invalid $SECRETS_MAP (see above)"
-  [ -n "$clean" ] || { log "secrets.map has no mappings — skipping session-secrets setup"; return 0; }
+  local host=$1 clean=""
   if ssh_box "$host" 'test -f /etc/devbox/locked-out' </dev/null 2>/dev/null; then
-    log "this box is locked out — no linked secret files (use: devbox-vault run <entry> -- <command>)"
+    log "this box is locked out — no linked secret files (use: devbox-vault run <entry> --file -- <command>)"
+    # The map stays on the box, and is kept current when this machine has one: it says
+    # where each entry's file belongs, which is where `devbox-vault run <entry> --file`
+    # puts it for the length of a command. The clearing away is done with or without one.
+    if [ -f "$SECRETS_MAP" ]; then
+      clean=$(validate_secrets_map "$SECRETS_MAP") || die "invalid $SECRETS_MAP (see above)"
+      [ -z "$clean" ] || printf '%s\n' "$clean" | ssh_box "$host" 'umask 077; mkdir -p "$HOME/.config/devbox"; cat > "$HOME/.config/devbox/secrets.map"'
+    fi
+    session_secrets_cleanup_script | ssh_box "$host" 'bash -s'
     return 0
   fi
+  [ -f "$SECRETS_MAP" ] || { log "no secrets.map at $SECRETS_MAP — skipping session-secrets setup"; return 0; }
+  clean=$(validate_secrets_map "$SECRETS_MAP") || die "invalid $SECRETS_MAP (see above)"
+  [ -n "$clean" ] || { log "secrets.map has no mappings — skipping session-secrets setup"; return 0; }
   log "installing session-secrets (login-time vault -> .env/file materialization) on $host"
   # 1) static hook script + systemd user unit + enable (idempotent).
   ssh_box "$host" 'bash -s' <<'EOF'
@@ -768,32 +805,69 @@ WantedBy=default.target
 UNIT
 ln -sfn /etc/systemd/user/devbox-docker.service /etc/systemd/user/default.target.wants/devbox-docker.service
 
-# 1c) Which daemon a session's plain `docker` talks to. sshd sets DOCKER_HOST for the
-#     login user's sessions (every kind: a shell, one command, an editor), from a
-#     root-owned file. sshd checks the config before it is used; a rejected one is taken back.
+# 1c) What sshd sets for the login user's sessions (every kind: a shell, one command, an
+#     editor), from a root-owned file. sshd obeys the first SetEnv line it meets and no
+#     other, so both values are on one line, in one file:
+#       DOCKER_HOST  which daemon plain `docker` talks to (with DOCKER_DEFAULT=rootless);
+#       PATH         where that user's own tools are. A tool a project installs for the
+#                    user alone (the .NET SDK in ~/.dotnet, what corepack and pip put in
+#                    ~/.local/bin) is otherwise found only by a shell that read the user's
+#                    startup files, and not by a program that starts a command (an agent's
+#                    tool, a test runner). Those folders come LAST: a tool the box itself
+#                    installs is never hidden by one in that home. For that user alone:
+#                    the admin's and root's PATH hold nothing of that home.
+#     The file is 95-devbox-docker.conf when the daemon is the rootless one (`devbox setup`
+#     looks for it by that name), and 96-devbox-path.conf otherwise; never both.
+#     sshd checks the config before it is used; a rejected one is taken back.
 DCONF=/etc/ssh/sshd_config.d/95-devbox-docker.conf
+PCONF=/etc/ssh/sshd_config.d/96-devbox-path.conf
 mkdir -p /run/sshd
 reload_ssh() { if systemctl is-active --quiet ssh; then systemctl reload ssh; fi; }
-if [ "$DOCKER_DEFAULT" = rootless ]; then
-  old=$(mktemp); had=0; if [ -f "$DCONF" ]; then cp -p "$DCONF" "$old"; had=1; fi
-  if put "$DCONF" 0644 <<CONF
-# Managed by devbox toolchain (DOCKER_DEFAULT=rootless). Do not edit.
+case "$HOMEDIR" in
+  /*[!a-zA-Z0-9/._-]*|'') PATHSET=""; echo "test-prereqs: $LOGIN's home has a name SetEnv cannot carry -- its PATH is left as it is" >&2 ;;
+  /*) PATHSET="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin:$HOMEDIR/.local/bin:$HOMEDIR/.dotnet:$HOMEDIR/.dotnet/tools"
+      # A .NET SDK that is the login user's own (no system one) also needs its root named,
+      # for the tools it installs. Never when the box has its own dotnet: that one stands.
+      if [ ! -x /usr/bin/dotnet ] && [ ! -x /usr/local/bin/dotnet ] && [ -x "$HOMEDIR/.dotnet/dotnet" ]; then PATHSET="$PATHSET DOTNET_ROOT=$HOMEDIR/.dotnet"; fi ;;
+  *) PATHSET="" ;;
+esac
+if [ "$DOCKER_DEFAULT" = rootless ]; then want=$DCONF; other=$PCONF; vars="DOCKER_HOST=unix:///run/user/$LUID/docker.sock${PATHSET:+ $PATHSET}"
+else want=$PCONF; other=$DCONF; vars=$PATHSET; fi
+old=$(mktemp); had=0; if [ -f "$want" ]; then cp -p "$want" "$old"; had=1; fi
+oldother=$(mktemp); hadother=0; if [ -f "$other" ]; then cp -p "$other" "$oldother"; hadother=1; fi
+changed=0
+if [ -n "$vars" ]; then
+  if put "$want" 0644 <<CONF
+# Managed by devbox toolchain. Do not edit. (One SetEnv line: sshd obeys the first only.)
 Match User $LOGIN
-    SetEnv DOCKER_HOST=unix:///run/user/$LUID/docker.sock
+    SetEnv $vars
 CONF
-  then
-    if sshd -t 2>/dev/null; then
-      reload_ssh; echo "test-prereqs: plain 'docker' for $LOGIN now means its own rootless daemon (new logins)"
-    else
-      if [ "$had" = 1 ]; then install -o root -g root -m 0644 "$old" "$DCONF"; else rm -f "$DCONF"; fi
-      rm -f "$old"; echo "test-prereqs: sshd rejected the DOCKER_HOST rule -- put back as it was" >&2; exit 1
-    fi
+  then changed=1; fi
+elif [ -f "$want" ]; then rm -f "$want"; changed=1
+fi
+if [ -f "$other" ]; then rm -f "$other"; changed=1; fi
+if [ "$changed" = 1 ]; then
+  if sshd -t 2>/dev/null; then
+    reload_ssh
+    if [ "$DOCKER_DEFAULT" = rootless ]; then echo "test-prereqs: plain 'docker' for $LOGIN means its own rootless daemon (new logins)"
+    else echo "test-prereqs: plain 'docker' for $LOGIN means the system daemon (new logins)"; fi
+    [ -z "$PATHSET" ] || echo "test-prereqs: $LOGIN's own tools (~/.local/bin, ~/.dotnet) are on the PATH of every new login, after the system's"
+  else
+    if [ "$had" = 1 ]; then install -o root -g root -m 0644 "$old" "$want"; else rm -f "$want"; fi
+    if [ "$hadother" = 1 ]; then install -o root -g root -m 0644 "$oldother" "$other"; fi
+    rm -f "$old" "$oldother"; echo "test-prereqs: sshd rejected the rule for $LOGIN's sessions -- put back as it was" >&2; exit 1
   fi
-  rm -f "$old"
-elif [ -f "$DCONF" ]; then
-  rm -f "$DCONF"
-  sshd -t || { echo "test-prereqs: sshd rejects its config after removing $DCONF" >&2; exit 1; }
-  reload_ssh; echo "test-prereqs: plain 'docker' for $LOGIN means the system daemon again (new logins)"
+fi
+rm -f "$old" "$oldother"
+
+# 1e) pnpm and yarn for the login user, by corepack (it comes with Node): the stand-ins go
+#     in that user's own ~/.local/bin, which needs no root and is on its PATH (above).
+if command -v corepack >/dev/null 2>&1 && [ -n "$PATHSET" ]; then
+  if ! runuser -u "$LOGIN" -- env HOME="$HOMEDIR" PATH="/usr/local/bin:/usr/bin:/bin:/snap/bin:$HOMEDIR/.local/bin" sh -c 'command -v pnpm' </dev/null >/dev/null 2>&1; then
+    runuser -u "$LOGIN" -- env HOME="$HOMEDIR" sh -c 'cd "$HOME" && mkdir -p "$HOME/.local/bin" && corepack enable --install-directory "$HOME/.local/bin" pnpm yarn' </dev/null >/dev/null 2>&1 \
+      && echo "test-prereqs: pnpm and yarn are in $HOMEDIR/.local/bin (corepack)" \
+      || echo "test-prereqs: corepack could not put pnpm in $HOMEDIR/.local/bin -- a project that needs it says so" >&2
+  fi
 fi
 
 # 3) AppArmor userns grant for Playwright's Chromium. Attachment covers both browser
@@ -899,6 +973,9 @@ else
   check "plain 'docker' is the system daemon, without sudo (new login)" "docker info && ! is_rootless"
 fi
 check "docker buildx (BuildKit builds)"  "docker buildx version"
+# (Asked in this login, which sshd made after the rule was written: PAM sets a PATH too,
+# and this is the proof that sshd's own comes after it.)
+check "this user's own tools are on the PATH of a new login" '! grep -qs "PATH=" /etc/ssh/sshd_config.d/95-devbox-docker.conf /etc/ssh/sshd_config.d/96-devbox-path.conf || case ":$PATH:" in *":$HOME/.local/bin:"*) true ;; *) false ;; esac'
 n=0; for p in $PW_DEPS; do n=$((n+1)); done
 check "playwright chromium libs ($n pkgs)" "pw_libs_ok"
 if [ "$bad" -eq 0 ]; then

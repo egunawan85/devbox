@@ -254,14 +254,39 @@ its folder. Check with `sudo -n true`: where that fails and
   `devbox-vault`:
   - `devbox-vault check` lists the entries;
     `devbox-vault check <entry>` says which keys are set and
-    well-formed. Neither needs my permission.
+    well-formed. It shows no value and needs no permission.
   - `devbox-vault run <entry> [KEY...] -- <command>` runs a
     command with the values in its environment (a whole-file
-    entry is at `$DEVBOX_SECRET_FILE`). It works only while I
-    have allowed that entry. When it refuses, tell me the
+    entry is at `$DEVBOX_SECRET_FILE`). It works only while
+    I have allowed that entry. When it refuses, tell me the
     entry and the keys the command needs and for how long; I
     allow it from my machine. Ask for the fewest keys and the
     shortest time that does the job.
+  - Both need the vault open, and it closes itself some time
+    after I open it. When either says the vault is sealed,
+    ask me to unseal it, and have the command ready to run
+    when I say it is open. A command already running keeps
+    what it was given.
+  - A script that reads a file at a fixed place (a `.env`,
+    a key file) needs no change. Add `--file`:
+    `devbox-vault run <entry> --file -- <command>` puts the
+    entry as a file where the project looks for it, for as
+    long as the command runs, and takes it away after. It
+    says where it put the file. The place is the entry's line
+    in `~/.config/devbox/secrets.map`. Run from inside a
+    worktree of that project, it is the same place in the
+    worktree: so run the command from inside the worktree,
+    and make the folder the file goes in if the worktree does
+    not have it yet. Anywhere else, name the place:
+    `--file=<path>`, from the folder you run the command in.
+  - A command that needs several entries names them all in
+    one run, with `+` between them:
+    `devbox-vault run <a> --file + <b> KEY -- <command>`.
+    Never start a `devbox-vault run` from inside another.
+  - The run ends when the command does, and so does anything
+    the command left running in the background: a server you
+    need for longer is the command itself, not something it
+    starts and leaves.
   - Never print, save or send a value a command was given.
 - **No sudo.** Do not look for a way around it. If a step
   needs root (a system package, a service, a file outside the

@@ -11,7 +11,11 @@ sees, and enforces access to single keys itself (OpenBao policies cover whole en
   match  <entry> <key>              is this the stored value? (hidden input or stdin)
   match  <entry> <key> --same-as <entry2> <key2>
   run    <entry> [key...] -- <command>   only while the operator has allowed it
-  status                            what is allowed now, and until when
+  run    <entry> [key...] --file[=<path>] -- <command>
+                                    ...with the entry as a file where the project looks
+                                    for it, for as long as the command runs
+  run    <entry> ... + <entry> ... -- <command>   several entries for one command
+  status                          what is allowed now, and until when
   revoke [<entry>]                  close what is allowed (all of it, or one entry)
 
 The operator's side (allow / revoke / allowed) arrives through the vault admin login's
@@ -21,9 +25,9 @@ It never prints, logs or passes on a value, except into the environment (or the 
 file) of a command run under a live allowance. What that command then does with the
 value -- print it, save it, send it -- this helper cannot prevent.
 """
-import base64, errno, fcntl, fnmatch, getpass, hmac, http.client, json, os, pwd, re
+import atexit, base64, errno, fcntl, fnmatch, getpass, hmac, http.client, json, os, pwd, re
 import secrets as _secrets
-import selectors, shutil, signal, socket, sys, time
+import select, selectors, shutil, signal, socket, sys, time
 
 CONF = "/etc/devbox/vault-helper.json"
 RULES = "/etc/devbox/vault-rules"
@@ -47,7 +51,18 @@ ENVNAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 FILEKEY = "__file__"
 
 
+# What a command has to put away before it ends on a refusal. It is done BEFORE the refusal
+# is said: saying it can wait on a caller that has stopped reading, for as long as that
+# caller likes, and nothing that was made for a run may stay in place that long.
+BEFORE_DIE = []
+
+
 def die(msg, code=2):
+    for put_away in BEFORE_DIE[:]:
+        try:
+            put_away()
+        except Exception:
+            pass
     sys.stderr.write("devbox-vault: %s\n" % msg)
     sys.exit(code)
 
@@ -412,9 +427,12 @@ def covering(entry, keys):
             continue
         if keys and a["keys"] is not None and not set(keys) <= set(a["keys"]):
             continue
-        if best is None or a["expires"] > best["expires"]:
-            best = a
-    return best
+        # With no keys asked for, an allowance for the whole entry comes before one for
+        # some of its keys, whichever runs longer: the wider one was given too.
+        rank = (a["keys"] is None or bool(keys), a["expires"])
+        if best is None or rank > best[0]:
+            best = (rank, a)
+    return best[1] if best else None
 
 
 def show_allowed():
@@ -538,73 +556,559 @@ def caller_env(uid):
             "PATH": "/usr/local/bin:/usr/bin:/bin"}
 
 
+MAPFILE = ".config/devbox/secrets.map"   # in the login user's home: "<entry> <path>" a line
+AS_LOGIN_WAIT = 20                       # seconds one step done as the login user may take
+RUN_MARK = "DEVBOX_VAULT_RUN"            # in the environment of a command run by `run`
+OLD_LINKS = "/dev/shm/devbox-secrets/"   # where the linked files of before the lock-out led
+
+
+def as_login(pw, fn, *args):
+    """Run fn(*args) as the login user, in a process of its own, and give back what it
+    returns (a string) or raise what it said went wrong. Everything this helper does to a
+    path the login user chose, or to a file or folder that user can change, is done this
+    way: as root it would follow a link wherever that user pointed one."""
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            os.close(r)
+            if os.geteuid() == 0:
+                os.setgroups(os.getgrouplist(pw.pw_name, pw.pw_gid))
+                os.setgid(pw.pw_gid)
+                os.setuid(pw.pw_uid)
+            os.umask(0o077)
+            try:
+                out, code = {"ok": fn(*args)}, 0
+            except Exception as e:
+                out = {"err": str(e)[:300]}
+            os.write(w, json.dumps(out).encode())
+        finally:
+            os._exit(code)
+    os.close(w)
+    # It answers within AS_LOGIN_WAIT seconds or is ended: a path that never answers (a
+    # pipe where a file was expected, a mount that hangs) must not hold a run open.
+    raw, end = b"", time.time() + AS_LOGIN_WAIT
+    sel = selectors.DefaultSelector()
+    sel.register(r, selectors.EVENT_READ)
+    while len(raw) <= 65536:
+        left = end - time.time()
+        if left <= 0 or not sel.select(left):
+            raw = b""
+            break
+        chunk = os.read(r, 65536)
+        if not chunk:
+            break
+        raw += chunk
+    else:
+        raw = b""
+    sel.close()
+    os.close(r)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+    os.waitpid(pid, 0)
+    try:
+        out = json.loads(raw.decode("utf-8", "replace"))
+    except ValueError:
+        out = None
+    if not isinstance(out, dict) or not isinstance(out.get("ok"), str):
+        why = out.get("err") if isinstance(out, dict) else None
+        raise RuntimeError(why[:300] if isinstance(why, str) and why else "it could not be done")
+    return out["ok"]
+
+
+def mapped_paths(home, entry):
+    """Where the project looks for this entry: its lines in the login user's own copy of
+    the operator's secrets.map. (Run as the login user: the file is that user's.)"""
+    out = []
+    try:
+        with open(os.path.join(home, MAPFILE), errors="replace") as f:
+            for line in f:
+                a = line.split()
+                if len(a) >= 2 and not a[0].startswith("#") and a[0] == entry and a[1] not in out:
+                    out.append(a[1])
+    except OSError:
+        pass
+    if not out:
+        raise RuntimeError("no path is known for %s (it has no line in ~/%s): name one with --file=<path>" % (entry, MAPFILE))
+    return out
+
+
+def repo_top(path):
+    """The folder of the checkout a path is in (the nearest one up that holds .git), or None."""
+    d = os.path.abspath(path)
+    for _ in range(64):
+        if os.path.lexists(os.path.join(d, ".git")):
+            return d
+        up = os.path.dirname(d)
+        if up == d:
+            break
+        d = up
+    return None
+
+
+def main_checkout(top):
+    """The checkout a worktree belongs to: where its .git file leads. A main checkout is its own."""
+    g = os.path.join(top, ".git")
+    if os.path.isfile(g):
+        try:
+            with open(g, errors="replace") as f:
+                first = f.readline().strip()
+        except OSError:
+            return top
+        if first.startswith("gitdir:"):
+            d = first[7:].strip()
+            d = os.path.normpath(d if os.path.isabs(d) else os.path.join(top, d))
+            mark = os.sep + ".git" + os.sep + "worktrees" + os.sep
+            if mark in d:
+                return d.split(mark)[0]
+    return top
+
+
+def in_this_checkout(dest, cwd):
+    """The map names a path in the project's main checkout. Run from a worktree of that
+    same project, the file belongs at the same place in the worktree: that is where the
+    command that was asked for will look."""
+    there, here = repo_top(os.path.dirname(dest)), repo_top(cwd)
+    if there and here and os.path.realpath(here) != os.path.realpath(there) \
+            and os.path.realpath(main_checkout(here)) == os.path.realpath(there):
+        return os.path.join(here, os.path.relpath(dest, there))
+    return dest
+
+
+def place_files(home, entry, src, at, cwd, shm):
+    """Links at the paths the project reads, to the private file this run was given; a
+    JSON list of them. (Run as the login user.) Never over a file that is there: only over
+    a link that leads nowhere, which is what an earlier run, or the linked files of
+    before, left. All of them or none."""
+    if at:
+        dests = [os.path.normpath(at if os.path.isabs(at) else os.path.join(cwd, at))]
+    else:
+        dests = [os.path.normpath(in_this_checkout(d, cwd)) for d in mapped_paths(home, entry)]
+    for dest in dests:
+        if not os.path.isdir(os.path.dirname(dest)):
+            raise RuntimeError("there is no folder %s to put the file in" % os.path.dirname(dest))
+        if os.path.lexists(dest):
+            # Replaced only when it is a link of this helper's own kind that leads nowhere:
+            # one an earlier run left, or one of the linked files of before. Any other link
+            # is somebody's, whether or not it leads anywhere just now.
+            to = os.readlink(dest) if os.path.islink(dest) else ""
+            ours = to.startswith(os.path.join(shm, "devbox-vault-run.")) or to.startswith(OLD_LINKS)
+            if ours and os.path.lexists(to):
+                raise RuntimeError("another run has its file at %s now -- wait for it to end" % dest)
+            if not ours:
+                raise RuntimeError("%s is there already, and is not a link this made -- move it aside first" % dest)
+    made = []
+    try:
+        for dest in dests:
+            if os.path.lexists(dest):
+                os.unlink(dest)
+            os.symlink(src, dest)
+            made.append(dest)
+    except OSError as e:
+        for dest in made:
+            unplace_file(dest, src)
+        raise RuntimeError("could not make the link at %s (%s)" % (dest, e.strerror or e))
+    return json.dumps(dests)
+
+
+def unplace_file(dest, src):
+    """Take the link away again, if it is still the one place_files made. (As the login user.)"""
+    try:
+        if os.path.islink(dest) and os.readlink(dest) == src:
+            os.unlink(dest)
+    except OSError:
+        pass
+    return ""
+
+
+def remove_tree(path):
+    """The run's private folder and what is in it. (As the login user, whose folder it is.)"""
+    shutil.rmtree(path, ignore_errors=True)
+    return ""
+
+
+def value_forms(raw):
+    """A value as it may come out again. A file of settings is stored line for line, so a
+    value is kept with its quotes and with a comment after it; a script that reads the
+    file prints it without. All of those are hidden."""
+    out = [raw]
+    s = raw.strip()
+    forms = [s]
+    if s[:1] in (b'"', b"'"):
+        end = s.find(s[:1], 1)
+        if end > 0:
+            forms += [s[:end + 1], s[1:end]]          # "value" # a note  ->  "value", value
+    else:
+        forms.append(re.split(rb"\s#", s, 1)[0].rstrip())   # value # a note  ->  value
+    for v in forms:
+        if v and v not in out:
+            out.append(v)
+    if b"\n" in raw:
+        out += [ln.strip() for ln in raw.splitlines() if len(ln.strip()) >= 20 and ln.strip() not in out]
+    return [v for v in out if v]
+
+
+def sweep_old_runs(pw):
+    """Private folders of runs whose helper is gone (it was killed: nothing else skips the
+    clearing up). A folder's name carries its helper's process number. What such a run left
+    at a project's path is then a link that leads nowhere, which the next run replaces."""
+    try:
+        names = os.listdir(SHM)
+    except OSError:
+        return
+    for n in names:
+        m = re.match(r"devbox-vault-run\.([0-9]+)\.[0-9a-f]{16}\Z", n)
+        if not m:
+            continue
+        try:
+            with open("/proc/%s/cmdline" % m.group(1), "rb") as f:
+                if b"devbox-vault" in f.read():
+                    continue                     # its helper is still at work
+        except OSError:
+            pass
+        path = os.path.join(SHM, n)
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        if not os.path.isdir(path) or os.path.islink(path):
+            continue
+        try:
+            if st.st_uid == 0:
+                shutil.rmtree(path, ignore_errors=True)      # never handed over: root's alone, 0700
+            elif st.st_uid == pw.pw_uid:
+                as_login(pw, remove_tree, path)
+        except Exception:
+            pass
+    # And the cgroups such runs left: whatever is still in one is ended with it. (A cgroup
+    # here is root's to make: the name is not the login user's to forge.)
+    try:
+        names = os.listdir(CGROOT)
+    except OSError:
+        return
+    for n in names:
+        m = re.match(r"devbox-vault-run-([0-9]+)\Z", n)
+        if not m:
+            continue
+        try:
+            with open("/proc/%s/cmdline" % m.group(1), "rb") as f:
+                if b"devbox-vault" in f.read():
+                    continue
+        except OSError:
+            pass
+        cg = os.path.join(CGROOT, n)
+        try:
+            with open(os.path.join(cg, "cgroup.kill"), "w") as f:
+                f.write("1")
+        except OSError:
+            pass
+        for _ in range(20):
+            try:
+                os.rmdir(cg)
+                break
+            except OSError:
+                time.sleep(0.1)
+
+
+def in_a_run():
+    """Is this helper inside the cgroup of another run? (What the kernel says, which the
+    login user cannot change, unlike the mark in its environment.)"""
+    try:
+        with open("/proc/self/cgroup") as f:
+            return "devbox-vault-run-" in f.read()
+    except OSError:
+        return False
+
+
+RUN_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
+
+
+RUN_USAGE = ("usage: devbox-vault run <entry> [key...] [--file[=<path>]] [+ <entry> [key...] [--file[=<path>]]]... -- <command>")
+
+
 def cmd_run(actor, args):
     if "--" not in args:
-        die("usage: devbox-vault run <entry> [key...] -- <command>")
+        die(RUN_USAGE)
     cut = args.index("--")
     head, cmd = args[:cut], args[cut + 1:]
     if not head or not cmd:
-        die("usage: devbox-vault run <entry> [key...] -- <command>")
-    entry, keys = need_name(head[0]), [need_key(k) for k in head[1:]]
-    label = " ".join(keys) or "*"
-    a = covering(entry, keys)
-    if a is None:
-        log(actor, "run", entry, label, "refused: not allowed")
-        die("not allowed: %s -- the operator opens it with: devbox vault allow %s" % (entry, entry), 3)
-    data = read_entry(entry)
-    if data is None:
-        die("no such entry: %s" % entry, 1)
-    use = keys or (a["keys"] if a["keys"] is not None else sorted(data))
-    missing = [k for k in use if k not in data]
-    if missing:
-        die("entry %s has no key: %s" % (entry, " ".join(missing)), 1)
+        die(RUN_USAGE)
+    # One entry, or several with + between them: a command that needs two files is given
+    # both by one run, which ends them together.
+    # --file: the entry as a file where the project looks for it, and not in the
+    # environment. --file=<path> names the place; plain --file takes it from the map.
+    groups, cur = [], []
+    for x in head:
+        if x == "+":
+            groups.append(cur); cur = []
+        else:
+            cur.append(x)
+    groups.append(cur)
+    items = []
+    for g in groups:
+        as_file, at = False, None
+        for x in [x for x in g if x.startswith("--")]:
+            if (x == "--file" or (x.startswith("--file=") and len(x) > 7)) and not as_file:
+                as_file, at = True, (x[7:] or None)
+            else:
+                die(RUN_USAGE)
+        words = [x for x in g if not x.startswith("--")]
+        if not words:
+            die(RUN_USAGE)
+        items.append({"entry": need_name(words[0]), "keys": [need_key(k) for k in words[1:]], "as_file": as_file, "at": at})
+    if len({it["entry"] for it in items}) != len(items):
+        die("an entry is named once in a run")
+    if len(items) > 16:
+        die("16 entries at most in one run")
+    for it in items:
+        it["label"] = " ".join(it["keys"]) or "*"
+        it["a"] = covering(it["entry"], it["keys"])
+        if it["a"] is None:
+            log(actor, "run", it["entry"], it["label"], "refused: not allowed")
+            die("not allowed: %s -- the operator opens it with: devbox vault allow %s" % (it["entry"], it["entry"]), 3)
 
     pw = pwd.getpwnam(LOGIN)
     env = caller_env(pw.pw_uid)
-    hide, tmpdir = [], None
-    for k in use:
-        raw = value_bytes(data, k)
-        if k == FILEKEY:
-            # A whole file: private, in memory, gone when the command ends.
-            tmpdir = os.path.join(SHM, "devbox-vault-run.%s" % _secrets.token_hex(8))
-            os.mkdir(tmpdir, 0o700)
-            path = os.path.join(tmpdir, entry)
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            os.write(fd, raw)
-            os.close(fd)
-            os.chown(path, pw.pw_uid, pw.pw_gid)
-            os.chown(tmpdir, pw.pw_uid, pw.pw_gid)
-            env["DEVBOX_SECRET_FILE"] = path
-            hide.append(raw)
-            hide += [ln.strip() for ln in raw.splitlines() if len(ln.strip()) >= 20]
-        elif ENVNAME.match(k):
-            env[k] = raw.decode(errors="surrogateescape")
-            hide.append(raw)
+    if env.get(RUN_MARK) or in_a_run():
+        # The inner helper would be ended with the outer run's command, and could then
+        # clear nothing up: one run names every entry its command needs.
+        die("this is already inside a devbox-vault run: name every entry in one run, with + between them", 2)
+    env[RUN_MARK] = "1"
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = pw.pw_dir
+    hide, held, given_names = [], {"tmpdir": None, "placed": [], "pid": None}, set()
+    sweep_old_runs(pw)
+
+    def note(msg):
+        # Said to the caller only if it can be taken at once. While this waits for a caller
+        # that has stopped reading, nothing keeps the allowed time, and the private file
+        # may be there already: a remark is not worth that.
+        try:
+            fd = sys.stderr.fileno()
+        except (OSError, ValueError, AttributeError):
+            try:
+                sys.stderr.write(msg)            # not a file of the system's (a test's stand-in)
+            except (OSError, ValueError):
+                pass
+            return
+        try:
+            if select.select([], [fd], [], 0)[1]:
+                os.write(fd, msg.encode(errors="replace")[:4096])
+        except (OSError, ValueError):
+            pass
+
+    def over():
+        # Why the run may not go on, or None: the first allowance to end ends it, since
+        # the command was given all of them or none.
+        for it in items:
+            if time.time() >= it["a"]["expires"]:
+                return "the allowed time is over (%s)" % it["entry"]
+            if not os.path.exists(it["a"]["path"]):
+                return "the allowance was revoked (%s)" % it["entry"]
+        return None
+
+    # From here on a signal ends the run in order: the command (once there is one), then
+    # the links and the private folder. Nothing is left for a later run to trip over.
+    def on_signal(signum, frame):
+        if held["pid"]:
+            try:
+                os.killpg(held["pid"], signum)
+            except OSError:
+                try:
+                    os.kill(held["pid"], signum)   # not in a group of its own yet
+                except OSError:
+                    pass
         else:
-            sys.stderr.write("devbox-vault: key %s cannot be an environment variable -- left out\n" % k)
-    data = None
-    log(actor, "run", entry, label, "started: %s" % os.path.basename(cmd[0])[:60])
+            clear_up()
+            os._exit(128 + signum)
+    for sig in RUN_SIGNALS:
+        signal.signal(sig, on_signal)
+    # Stopping the helper from the keyboard (Ctrl-Z) would leave its command running,
+    # unwatched, with what it was given: the helper is not stopped that way.
+    for sig in (signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU):
+        signal.signal(sig, signal.SIG_IGN)
+
+    def private_file(name, raw):
+        # A whole file: private, in memory, gone when the command ends. Root makes the
+        # folder and writes the file while both are root's, then hands them over.
+        if held["tmpdir"] is None:
+            held["tmpdir"] = os.path.join(SHM, "devbox-vault-run.%d.%s" % (os.getpid(), _secrets.token_hex(8)))
+            os.mkdir(held["tmpdir"], 0o700)
+        path = os.path.join(held["tmpdir"], name)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            view = memoryview(raw)
+            while len(view):                      # all of it, or the run does not start
+                view = view[os.write(fd, view):]
+            os.fchown(fd, pw.pw_uid, pw.pw_gid)
+        finally:
+            os.close(fd)
+        return path
+
+    def clear_up():
+        # The links first, while the files they lead to are still the ones they were made
+        # for. The folder is the login user's by now: it is emptied as that user.
+        # Not cut short: a second signal while this is at work must not end it half way.
+        for sig in RUN_SIGNALS:
+            try:
+                signal.signal(sig, signal.SIG_IGN)
+            except (OSError, ValueError):
+                pass
+        placed, held["placed"] = held["placed"], []
+        tmpdir, held["tmpdir"] = held["tmpdir"], None
+        try:
+            for dest, src in placed:
+                try:
+                    as_login(pw, unplace_file, dest, src)
+                except Exception:
+                    pass
+        finally:
+            if tmpdir:
+                try:
+                    if os.lstat(tmpdir).st_uid == 0:
+                        shutil.rmtree(tmpdir, ignore_errors=True)   # not handed over yet: root's alone
+                    else:
+                        as_login(pw, remove_tree, tmpdir)
+                except Exception:
+                    pass
+
+    # From before the first private file is written: a refusal half way (a later entry that
+    # is not there, a vault that seals meanwhile) leaves nothing of an earlier one behind.
+    atexit.register(clear_up)
+    BEFORE_DIE.append(clear_up)
+    for it in items:
+        entry = it["entry"]
+        if over():
+            clear_up()
+            die("nothing was run: %s" % over(), 124)
+        data = read_entry(entry)
+        if data is None:
+            clear_up()
+            die("no such entry: %s" % entry, 1)
+        a = it["a"]
+        use = it["keys"] or (a["keys"] if a["keys"] is not None else sorted(data))
+        missing = [k for k in use if k not in data]
+        if missing:
+            clear_up()
+            die("entry %s has no key: %s" % (entry, " ".join(missing)), 1)
+        it["path"] = None
+        if it["as_file"] and FILEKEY not in use:
+            # An entry of settings, as the file the project reads: NAME=value a line, the
+            # allowed keys and no others. Nothing of it goes into the environment.
+            lines, left = [], []
+            for k in use:
+                raw = value_bytes(data, k)
+                if not ENVNAME.match(k):
+                    left.append(k)
+                    continue
+                lines.append(k.encode() + b"=" + raw + b"\n")
+                hide += value_forms(raw)
+                if b"\n" in raw:
+                    note("devbox-vault: %s: the value of %s has more than one line: in the file the later lines stand by themselves\n" % (entry, k))
+            it["path"] = private_file(entry, b"".join(lines))
+            if left:
+                note("devbox-vault: %s: not a setting's name, left out of the file: %s\n" % (entry, " ".join(left)))
+            if len(use) - len(left) < len(data):
+                note("devbox-vault: %s: the file holds %d of the entry's %d settings (%s)\n" % (
+                    entry, len(use) - len(left), len(data), " ".join(k for k in use if k not in left)[:400]))
+        else:
+            for k in use:
+                raw = value_bytes(data, k)
+                if k == FILEKEY:
+                    it["path"] = private_file(entry, raw)
+                    env["DEVBOX_SECRET_FILE"] = it["path"]
+                    hide.append(raw)
+                    hide += [ln.strip() for ln in raw.splitlines() if len(ln.strip()) >= 20]
+                elif it["as_file"]:
+                    note("devbox-vault: with --file, %s is the file and key %s is left out\n" % (entry, k))
+                elif ENVNAME.match(k):
+                    if k in given_names:
+                        note("devbox-vault: %s is set by more than one entry: %s's is the one the command gets\n" % (k, entry))
+                    given_names.add(k)
+                    env[k] = raw.decode(errors="surrogateescape")
+                    hide += value_forms(raw)
+                else:
+                    note("devbox-vault: key %s cannot be an environment variable -- left out\n" % k)
+            if not it["as_file"] and FILEKEY not in use and len(use) < len(data):
+                note("devbox-vault: %s: the command is given %d of the entry's %d settings (%s)\n" % (
+                    entry, len(use), len(data), " ".join(use)[:400]))
+        data = None
+    if held["tmpdir"]:
+        os.chown(held["tmpdir"], pw.pw_uid, pw.pw_gid)
+    for it in items:
+        if not it["as_file"]:
+            continue
+        # Where the project looks for it. Made as the login user, never as root: the
+        # path is that user's to name, and so is every folder on the way to it.
+        try:
+            dests = json.loads(as_login(pw, place_files, pw.pw_dir, it["entry"], it["path"], it["at"], cwd, SHM))
+            if not isinstance(dests, list) or not all(isinstance(d, str) for d in dests):
+                raise RuntimeError("it could not be done")
+        except (RuntimeError, OSError, ValueError) as e:
+            clear_up()
+            log(actor, "run", it["entry"], it["label"], "refused: the file could not be placed")
+            die("the file of %s was not placed, and nothing was run: %s" % (it["entry"], e), 1)
+        for d in dests:
+            held["placed"].append((d, it["path"]))
+            note("devbox-vault: %s is at %s while this runs\n" % (it["entry"], d[:400]))
+    for it in items:
+        log(actor, "run", it["entry"], it["label"], "started: %s%s" % (os.path.basename(cmd[0])[:60], ", as a file" if it["as_file"] else ""))
 
     # A cgroup of its own, so that the command AND everything it starts can be stopped.
     cg = os.path.join(CGROOT, "devbox-vault-run-%d" % os.getpid())
     try:
         os.mkdir(cg)
+    except FileExistsError:
+        # One of an earlier process of this number, which the sweep could not end: without
+        # a cgroup of its own a command could leave something running that nothing stops.
+        clear_up()
+        die("a cgroup of an earlier run is in the way (%s): ask the operator" % cg, 1)
     except OSError:
-        cg = None
-    try:
-        cwd = os.getcwd()
-    except OSError:
-        cwd = pw.pw_dir
+        if os.path.exists(os.path.join(CGROOT, "cgroup.procs")):
+            clear_up()
+            die("could not make the run's cgroup, so nothing was run: ask the operator", 1)
+        cg = None                                  # a machine with no cgroups (a test)
+
+    def cg_empty():
+        """True when the cgroup says nothing is left in it; None when it cannot say."""
+        if not cg:
+            return None
+        try:
+            with open(os.path.join(cg, "cgroup.events")) as f:
+                return "populated 0" in f.read()
+        except OSError:
+            return None
+
     go_r, go_w = os.pipe()
     out_r, out_w = os.pipe()
     err_r, err_w = os.pipe()
     groups = os.getgrouplist(pw.pw_name, pw.pw_gid)
-    pid = os.fork()
+    try:
+        pid = os.fork()
+    except OSError as e:
+        clear_up()
+        if cg:
+            try:
+                os.rmdir(cg)
+            except OSError:
+                pass
+        die("nothing was run: the command could not be started (%s)" % (e.strerror or e), 1)
     if pid == 0:
         try:
+            for sig in RUN_SIGNALS + (signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU):
+                signal.signal(sig, signal.SIG_DFL)
             os.close(go_w)
-            os.read(go_r, 1)                      # wait until we are in the cgroup
-            os.setsid()
+            os.setsid()                           # its own group from the start: it can be found and signalled at once
+            # Wait until we are in the cgroup and the time is being kept. Only the word
+            # itself starts the command: a helper that ended meanwhile, or that could not
+            # set the watch up, closes the pipe, and then nothing is run.
+            if os.read(go_r, 1) != b"1":
+                os._exit(126)
             os.dup2(out_w, 1)
             os.dup2(err_w, 2)
             for fd in (go_r, out_r, out_w, err_r, err_w):
@@ -622,15 +1126,9 @@ def cmd_run(actor, args):
             os.write(2, ("devbox-vault: cannot run %s: %s\n" % (cmd[0], e)).encode())
         os._exit(127)
     env = None
+    held["pid"] = pid
     for fd in (go_r, out_w, err_w):
         os.close(fd)
-    if cg:
-        try:
-            with open(os.path.join(cg, "cgroup.procs"), "w") as f:
-                f.write(str(pid))
-        except OSError:
-            cg = None
-    os.close(go_w)                                # releases the child
 
     def stop_all(sig=signal.SIGKILL):
         if cg and sig == signal.SIGKILL:
@@ -639,68 +1137,246 @@ def cmd_run(actor, args):
                     f.write("1")
             except OSError:
                 pass
-        try:
-            os.killpg(pid, sig)
-        except OSError:
-            pass
+        for kill in (os.killpg, os.kill):
+            try:
+                kill(pid, sig)
+            except OSError:
+                pass
 
-    def passing(signum, frame):
-        try:
-            os.killpg(pid, signum)
-        except OSError:
-            pass
-    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
-        signal.signal(s, passing)
-
-    sel = selectors.DefaultSelector()
+    # The command's output, to the caller. Nothing of it is dropped for a caller that is
+    # slow: while one is behind by more than LIMIT the command's own pipe is left unread,
+    # which holds the command back as a pipe between two programs does. Only a caller
+    # that is gone (a write that fails) loses the rest, as with any pipe.
+    LIMIT = 262144
     streams = {out_r: (sys.stdout.buffer, Masker(hide)), err_r: (sys.stderr.buffer, Masker(hide))}
-    for fd in streams:
-        sel.register(fd, selectors.EVENT_READ)
-    status, why, ended_at = None, None, None
-    while streams:
-        for k, _ in sel.select(0.5):
-            dst, m = streams[k.fd]
+    backlog, fds, deaf = {}, {}, set()
+    for dst, _ in streams.values():
+        backlog[dst] = bytearray()
+        try:
+            fds[dst] = dst.fileno()
+        except (OSError, ValueError, AttributeError):
+            fds[dst] = None                       # not a file of the system's (a test's stand-in)
+
+    def put(dst, data):
+        if not data or dst in deaf:
+            return
+        if fds[dst] is None:
             try:
-                chunk = os.read(k.fd, 65536)
-            except OSError as e:
-                if e.errno == errno.EINTR:
-                    continue
-                chunk = b""
-            if chunk:
-                dst.write(m.feed(chunk))
+                dst.write(data)
                 dst.flush()
+            except (OSError, ValueError):
+                deaf.add(dst)
+            return
+        backlog[dst] += data
+
+    # No more at a time than a pipe that is ready is sure to take without making us wait
+    # (on some systems that is far less than a page): the watch on the command's end, and
+    # the clearing up after it, must never stand behind a write.
+    piece = min(getattr(select, "PIPE_BUF", 512), 4096)
+
+    lost = []
+
+    def drain():
+        for dst, buf in backlog.items():
+            try:
+                while buf and dst not in deaf and select.select([], [fds[dst]], [], 0)[1]:
+                    n = os.write(fds[dst], bytes(buf[:piece]))
+                    del buf[:n]
+            except (BlockingIOError, InterruptedError):
+                pass                               # not now: it is kept, and tried again
+            except (OSError, ValueError) as e:
+                # A caller that is gone loses the rest, as with any pipe. Anything else (a
+                # full disk under `> file`) is output that was lost, and is said.
+                if getattr(e, "errno", None) != errno.EPIPE:
+                    lost.append(getattr(e, "strerror", None) or str(e))
+                deaf.add(dst)
+                buf.clear()
+
+    def behind():
+        return [fds[dst] for dst, buf in backlog.items() if buf and dst not in deaf]
+
+    # The allowed time is kept by a process of its own, which waits for nobody: the loop
+    # below hands the command's output to the caller, and a caller that stops reading
+    # without going away (a pager, Ctrl-S) could hold it still for as long as it liked.
+    # The watch is set up BEFORE the command is let go, and the command is let go only
+    # when it is: what fails here leaves nothing running.
+    watcher, why_r, helper = None, None, os.getpid()
+    try:
+        if cg:
+            with open(os.path.join(cg, "cgroup.procs"), "w") as f:
+                f.write(str(pid))
+        why_r, why_w = os.pipe()
+        watcher = os.fork()
+        if watcher == 0:
+            try:
+                for sig in RUN_SIGNALS:
+                    signal.signal(sig, signal.SIG_IGN)
+                os.setsid()                       # what is sent to the helper's group does not end the watch
+                for fd in (why_r, go_w, out_r, err_r):
+                    os.close(fd)
+                reason = None
+                while reason is None:
+                    # Gone when the cgroup says it is empty; where there is no cgroup,
+                    # when the command itself is (its number is its own from the fork on).
+                    gone = cg_empty()
+                    if gone is None:
+                        try:
+                            os.kill(pid, 0)
+                            gone = False
+                        except OSError:
+                            gone = True
+                    if gone:
+                        break
+                    reason = over()
+                    if reason is None:
+                        time.sleep(0.5)
+                if reason:
+                    try:
+                        os.write(why_w, reason.encode()[:200])   # nobody may be there to hear it
+                    except OSError:
+                        pass
+                    stop_all(signal.SIGTERM)
+                    time.sleep(2)
+                    stop_all()
+                # What the command was given is put away from here too, when the time is
+                # over or the helper is gone: the helper may be held by a caller that
+                # has stopped reading, and this process waits for nobody.
+                if reason or os.getppid() != helper:
+                    clear_up()
+            finally:
+                os._exit(0)
+        os.close(why_w)
+        reason = over()
+        if reason:
+            raise RuntimeError(reason)
+        os.write(go_w, b"1")                      # releases the child
+        os.close(go_w)
+    except (OSError, RuntimeError) as e:
+        try:
+            os.close(go_w)                        # unwritten: the child ends without running anything
+        except OSError:
+            pass
+        stop_all()
+        if watcher:
+            try:
+                os.kill(watcher, signal.SIGKILL)
+                os.waitpid(watcher, 0)
+            except OSError:
+                pass
+        try:
+            os.waitpid(pid, 0)
+        except OSError:
+            pass
+        held["pid"] = None
+        clear_up()
+        if cg:
+            try:
+                os.rmdir(cg)
+            except OSError:
+                pass
+        for it in items:
+            log(actor, "run", it["entry"], it["label"], "refused: %s" % (str(e)[:80] or "the watch could not be set up"))
+        die("nothing was run: %s" % (e if isinstance(e, RuntimeError) else "the watch on the allowed time could not be set up (%s)" % e), 124 if isinstance(e, RuntimeError) else 1)
+
+    status, why, ended_at, stopped_at, unwatched, mine = None, None, None, None, False, None
+    try:
+        while streams or status is None:
+            # (Once the command and all it started are ended, what is left in its pipes is
+            # little and final: it is taken in whatever the caller is behind by.)
+            rl = [fd for fd in streams if stopped_at is not None or len(backlog[streams[fd][0]]) < LIMIT]
+            wl = behind()
+            if rl or wl:
+                try:
+                    ready, _, _ = select.select(rl, wl, [], 0.25)
+                except (OSError, ValueError):
+                    ready = []
             else:
-                dst.write(m.flush())
-                dst.flush()
-                sel.unregister(k.fd)
-                os.close(k.fd)
-                del streams[k.fd]
-        if status is None:
+                ready = []
+                time.sleep(0.25)
+            drain()
+            # A caller that is gone: the command's pipe is closed too, so that the command
+            # is told (its next write fails) and does not run on, unheard, with what it was given.
+            for fd in [fd for fd in streams if streams[fd][0] in deaf]:
+                os.close(fd)
+                del streams[fd]
+            ready = [fd for fd in ready if fd in streams]
+            # Should the watch itself be gone (it is not the login user's to end, but a
+            # machine short of memory ends what it likes), the time is kept here.
+            if not unwatched:
+                try:
+                    unwatched = os.waitpid(watcher, os.WNOHANG)[0] != 0
+                except ChildProcessError:
+                    unwatched = True
+            if unwatched and status is None and mine is None:
+                mine = over()
+                if mine:
+                    stop_all()
+            for fd in ready:
+                dst, m = streams[fd]
+                try:
+                    chunk = os.read(fd, 65536)
+                except OSError as e:
+                    if e.errno == errno.EINTR:
+                        continue
+                    chunk = b""
+                if chunk:
+                    put(dst, m.feed(chunk))
+                else:
+                    put(dst, m.flush())
+                    os.close(fd)
+                    del streams[fd]
+            if status is None:
+                try:
+                    done, st = os.waitpid(pid, os.WNOHANG)
+                except ChildProcessError:
+                    done, st = pid, 0
+                if done:
+                    status, ended_at = st, time.time()
+            # The command itself is done: whatever it left running goes too, and with it
+            # the last holders of our output pipes.
+            if ended_at and stopped_at is None and any(len(backlog[d]) >= LIMIT for d, _ in streams.values()) and not over():
+                ended_at = time.time()             # held up by the caller, not by what was left running (while the time allows)
+            if ended_at and streams and time.time() - ended_at > 1:
+                if stopped_at is None:
+                    stop_all()
+                    stopped_at = time.time()
+                elif time.time() - stopped_at > 3:
+                    break                          # something outside the cgroup holds a pipe: not waited for
+    finally:
+        for sig in RUN_SIGNALS:
             try:
-                done, st = os.waitpid(pid, os.WNOHANG)
-            except ChildProcessError:
-                done, st = pid, 0
-            if done:
-                status, ended_at = st, time.time()
-        if status is None and why is None:
-            if time.time() >= a["expires"]:
-                why = "the allowed time is over"
-            elif not os.path.exists(a["path"]):
-                why = "the allowance was revoked"
-            if why:
-                stop_all(signal.SIGTERM)
-                time.sleep(2)
-                stop_all()
-        # The command itself is done: whatever it left running goes too, and with it
-        # the last holders of our output pipes.
-        if ended_at and streams and time.time() - ended_at > 1:
-            stop_all()
-            ended_at = time.time() + 3600
+                signal.signal(sig, signal.SIG_IGN)
+            except (OSError, ValueError):
+                pass
+        stop_all()
+        if not unwatched:
+            try:
+                os.kill(watcher, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                os.waitpid(watcher, 0)
+            except OSError:
+                pass
+        held["pid"] = None
+        clear_up()
+    try:
+        said = os.read(why_r, 400)
+    except OSError:
+        said = b""
+    os.close(why_r)
+    why = said.decode(errors="replace") or mine or None
     if status is None:
-        _, status = os.waitpid(pid, 0)
-    stop_all()
-    if tmpdir:
-        shutil.rmtree(tmpdir, ignore_errors=True)
+        try:
+            _, status = os.waitpid(pid, 0)
+        except ChildProcessError:
+            status = 0
+    for fd, (dst, m) in list(streams.items()):     # a pipe left open by something we did not wait for
+        put(dst, m.flush())
+        try:
+            os.close(fd)
+        except OSError:
+            pass
     if cg:
         for _ in range(20):
             try:
@@ -708,13 +1384,33 @@ def cmd_run(actor, args):
                 break
             except OSError:
                 time.sleep(0.1)
-    if why:
-        sys.stderr.write("devbox-vault: stopped -- %s\n" % why)
-        log(actor, "run", entry, label, "stopped: " + why)
-        return 124
+    # The log first: it waits for nobody.
     code = os.waitstatus_to_exitcode(status)
-    log(actor, "run", entry, label, "ended: %d" % code)
-    return code if code >= 0 else 128 - code
+    for it in items:
+        log(actor, "run", it["entry"], it["label"], ("stopped: " + why) if why else "ended: %d" % code)
+    # Now what the caller has not taken yet, for as long as it takes to take it: the
+    # command is gone and nothing it was given is left, so there is nothing to keep it for
+    # but the output itself.
+    # (It can be given up from the keyboard again: there is nothing left to put away.)
+    for sig in RUN_SIGNALS:
+        try:
+            signal.signal(sig, signal.SIG_DFL)
+        except (OSError, ValueError):
+            pass
+    if why:
+        put(sys.stderr.buffer, ("devbox-vault: stopped -- %s\n" % why).encode())
+    while behind():
+        try:
+            select.select([], behind(), [], 1.0)
+        except (OSError, ValueError):
+            break
+        drain()
+    if lost:
+        note("devbox-vault: some of the command's output could not be written (%s)\n" % lost[0][:200])
+    if why:
+        return 124
+    code = code if code >= 0 else 128 - code
+    return code or (1 if lost else 0)
 
 
 def stand_firm():
