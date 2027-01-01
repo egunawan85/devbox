@@ -545,12 +545,36 @@ echo "agent-clis: installed $(ORI_NO_UPDATE_CHECK=1 "$HOME/.local/bin/ori" --ver
 EOF
 }
 
+# ensure_git_https HOST — where the login user has a GitHub sign-in of its own (gh), every
+# git@github.com address is fetched and pushed over https with it. A box that is locked
+# out has no forwarded agent, and its own key is a deploy key for one repository, so an
+# ssh address in a checkout, a worktree or a kit's settings (kit.json) would fail there.
+# The one exception is the devbox repository itself, which the box reads with that key:
+# it must not depend on a sign-in that is later narrowed or removed.
+# Nothing is changed on a box with no gh sign-in (an appliance): it has only the agent.
+ensure_git_https() {
+  local host=$1
+  ssh_box "$host" 'bash -s' <<EOF
+set -eu
+command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1 || { echo "git-https: no gh sign-in here -- git addresses left as they are"; exit 0; }
+own='$REPO_URL'
+gh auth setup-git >/dev/null 2>&1 || true
+git config --global --replace-all 'url.https://github.com/.insteadOf' 'git@github.com:'
+git config --global --add 'url.https://github.com/.insteadOf' 'ssh://git@github.com/'
+case "\$own" in
+  git@github.com:*) git config --global "url.\${own}.insteadOf" "\$own" ;;   # the longer match wins: this one stays ssh
+esac
+echo "git-https: git@github.com addresses go over https with gh's sign-in (the devbox repository keeps its own key)"
+EOF
+}
+
 # os_configure HOST — ensure the machine identity + operator tools + agent CLIs, clone/pull the repo
 # over the forwarded agent, install the config, and verify the toolchain + guard. The
 # host-key pin happens in common before this call.
 os_configure() {
   local host=$1
   ensure_machine_identity "$host"
+  ensure_git_https "$host"
   log "ensuring agent CLIs on $host (ori)"
   ensure_ori "$host"
   login_fwd_opts

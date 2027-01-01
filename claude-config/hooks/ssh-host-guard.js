@@ -10,9 +10,9 @@
 // (spec A4/A6). Both are credentials the agent should never be spending on a
 // destination it picked itself, and a prompt is a poor guard against that — it fires
 // identically for the routine case and the dangerous one, and it is the agent that
-// chose the destination. Reaching INTO a deployed VM goes through the cloud control
-// plane instead (`az vm run-command invoke`), which spends a scoped, revocable,
-// audit-logged API token rather than an SSH key.
+// chose the destination. Reaching INTO a deployed VM goes through the locked deploy
+// command (`devbox-deploy`), which runs a listed action with that project's own logins,
+// under the operator's permission where the env needs it.
 //
 // What this does NOT cover, deliberately: SSH performed INSIDE a script — `devbox ssh`,
 // `/win-test`, the vault subcommands. A hook sees the command line, not what a script
@@ -213,11 +213,13 @@ function emit(decision, reason) {
 }
 
 const ADVICE =
-  'To run something on a deployed VM, use the cloud control plane instead — ' +
-  '`az vm run-command invoke -g <group> -n <vm> --command-id RunPowerShellScript ' +
-  '--scripts "..."` — which spends a scoped, revocable API token rather than an SSH ' +
-  'key. To reach a box interactively, the operator runs `devbox ssh`; to run a test ' +
-  'suite on the appliance, use /win-test. Both ssh from inside a script and are unaffected.';
+  'To look at or change a deployed server, use the machine\'s locked deploy command where ' +
+  'it has one: `sudo devbox-deploy list` shows each project\'s actions (status, logs, ' +
+  'restart, backup, deploy), and `sudo devbox-deploy <project> <env> <action>` runs one ' +
+  'with that project\'s own logins. If what you need is not listed, say so and stop: do ' +
+  'not reach the server with a cloud sign-in or a key that happens to be here. To reach a ' +
+  'box interactively, the operator runs `devbox ssh`; to run a test suite on the ' +
+  'appliance, use /win-test or /lin-test. Those ssh from inside a script and are unaffected.';
 
 function main() {
   let raw;
