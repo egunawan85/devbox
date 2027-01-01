@@ -446,6 +446,8 @@ rm -rf "$DH/deploy-cred/example-web/prd/change" "$DH/deploy-cred/example-web/prd
 setup_stub deploy_setup_run example-web prd >/dev/null   # the change login as the list has it, again
 s=$(setup_stub deploy_setup_run Example-Web prd prune); rc=$?
 check "a project named with other capitals, or not in the list, is refused before anything is touched" '[ $rc -ne 0 ] && has "$s" "names are matched exactly" && ! has "$s" "sent to" && ! has "$s" "configured"' "$s"
+s=$(setup_stub deploy_credential Example-Web prd change); rc=$?
+check "the delivery command refuses such a name too, with this project's record untouched" '[ $rc -ne 0 ] && has "$s" "names are matched exactly" && ! has "$s" "sent to" && [ -f "$DH/deploy-cred/.made/example-web/prd/change" ]' "$s"
 s=$(setup_stub deploy_setup_run no-such prd prune); rc=$?
 check "prune for a project the list does not have changes nothing" '[ $rc -ne 0 ] && ! has "$s" "sent to"' "$s"
 mv "$DH/deploy.list" "$DH/deploy.list.away"

@@ -363,6 +363,8 @@ deploy_credential() {
   # A list that does not pass stops here: it is never taken for one with no such lines.
   SETTINGS_ARE=none
   if [ -f "$(deploy_list_file)" ]; then
+    deploy_list >/dev/null || die "invalid deploy list (see above)"
+    deploy_listed "$project" "$env"
     deploy_settings_check "$project" "$env"
     deploy_settings_place "$project" "$env" "$level"
   elif [ -f "$(deploy_settings_made "$project" "$env" "$level")" ]; then
@@ -849,6 +851,14 @@ deploy_keep_lines() {
     }' "$1"
 }
 
+# deploy_listed <project> <env> — stops unless the list names this project and env, letter
+# for letter: a slip in a name (or in its capitals, on a disk that does not tell them
+# apart) must not reach another's folders here or on the box.
+deploy_listed() {
+  python3 -I "$SCRIPT_DIR/box/devbox-deploy" users "$(deploy_list_file)" | awk -v p="$1" -v e="$2" '$2 == p && $3 == e { f = 1 } END { exit !f }' \
+    || die "the deploy list has no env '$2' for a project '$1' (names are matched exactly). To take away what was delivered for one the list no longer has: put its env line back, run 'deploy setup $1 $2 prune', then take the line out again"
+}
+
 # deploy_settings_rows <project> <env> — the list's settings lines for it, tab-separated:
 # settings, project, env, level, path, master[, names kept]. Fails when the list cannot
 # be read: a list that does not pass is never taken for one with no settings lines.
@@ -969,10 +979,21 @@ deploy_setup_run() {
   deploy_list >/dev/null || die "invalid deploy list (see above)"
   # The list names this project and env, letter for letter: a slip in the name (or in its
   # capitals, on a disk that does not tell them apart) must not reach another's folders.
-  python3 -I "$SCRIPT_DIR/box/devbox-deploy" users "$(deploy_list_file)" | awk -v p="$project" -v e="$env" '$2 == p && $3 == e { f = 1 } END { exit !f }' \
-    || die "setup: the deploy list has no env '$env' for a project '$project' (names are matched exactly)"
+  deploy_listed "$project" "$env"
   deploy_cred_renamed "$project" "$env"
   deploy_settings_check "$project" "$env"
+  if [ "$prune" = prune ]; then
+    # Both logins are looked at before anything is written for either: a refusal for one
+    # must not leave a record behind for the other.
+    for level in base change; do
+      dir="$(deploy_cred_root)/$project/$env/$level"
+      for l in "$(deploy_cred_root)/$project" "$(deploy_cred_root)/$project/$env" "$dir" "$dir/repo"; do
+        [ ! -L "$l" ] || die "setup: $l is itself a link: prune does not follow it. Make it a folder, or remove it. Nothing was changed"
+      done
+      [ ! -d "$dir/repo" ] || [ -z "$(find "$dir/repo" -name '*
+*' -print -quit)" ] || die "setup: $dir/repo holds a name with a line break in it: remove it by hand. Nothing was changed"
+    done
+  fi
   # The box first, when what it has is not what this machine would send now (a changed list).
   host=$(vaulthelper_host) || exit 1
   if admin_stale "$host"; then
@@ -987,16 +1008,6 @@ deploy_setup_run() {
   # hand, or by a setup older than the record) are taken for setup's to remove: recorded
   # here, so that the steps below take them away and off the box, and try again if that fails.
   if [ "$prune" = prune ]; then
-    # Both logins are looked at before anything is written for either: a refusal for one
-    # must not leave a record behind for the other.
-    for level in base change; do
-      dir="$(deploy_cred_root)/$project/$env/$level"
-      for l in "$(deploy_cred_root)/$project" "$(deploy_cred_root)/$project/$env" "$dir" "$dir/repo"; do
-        [ ! -L "$l" ] || die "setup: $l is itself a link: prune does not follow it. Make it a folder, or remove it. Nothing was changed"
-      done
-      [ ! -d "$dir/repo" ] || [ -z "$(find "$dir/repo" -name '*
-*' -print -quit)" ] || die "setup: $dir/repo holds a name with a line break in it: remove it by hand. Nothing was changed"
-    done
     for level in base change; do
       dir="$(deploy_cred_root)/$project/$env/$level"; made=$(deploy_settings_made "$project" "$env" "$level")
       [ -z "$(printf '%s\n' "$rows" | awk -F'\t' -v l="$level" '$1 == "settings" && $4 == l')" ] || continue
