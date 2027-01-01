@@ -967,6 +967,10 @@ deploy_setup_run() {
   deploy_name_ok "$project" && deploy_name_ok "$env" && { [ $# -eq 2 ] || { [ $# -eq 3 ] && [ "$prune" = prune ]; }; } \
     || die "usage: $(basename "$0") deploy setup <project> <env> [prune]"
   deploy_list >/dev/null || die "invalid deploy list (see above)"
+  # The list names this project and env, letter for letter: a slip in the name (or in its
+  # capitals, on a disk that does not tell them apart) must not reach another's folders.
+  python3 -I "$SCRIPT_DIR/box/devbox-deploy" users "$(deploy_list_file)" | awk -v p="$project" -v e="$env" '$2 == p && $3 == e { f = 1 } END { exit !f }' \
+    || die "setup: the deploy list has no env '$env' for a project '$project' (names are matched exactly)"
   deploy_cred_renamed "$project" "$env"
   deploy_settings_check "$project" "$env"
   # The box first, when what it has is not what this machine would send now (a changed list).
@@ -983,20 +987,27 @@ deploy_setup_run() {
   # hand, or by a setup older than the record) are taken for setup's to remove: recorded
   # here, so that the steps below take them away and off the box, and try again if that fails.
   if [ "$prune" = prune ]; then
+    # Both logins are looked at before anything is written for either: a refusal for one
+    # must not leave a record behind for the other.
+    for level in base change; do
+      dir="$(deploy_cred_root)/$project/$env/$level"
+      for l in "$(deploy_cred_root)/$project" "$(deploy_cred_root)/$project/$env" "$dir" "$dir/repo"; do
+        [ ! -L "$l" ] || die "setup: $l is itself a link: prune does not follow it. Make it a folder, or remove it. Nothing was changed"
+      done
+      [ ! -d "$dir/repo" ] || [ -z "$(find "$dir/repo" -name '*
+*' -print -quit)" ] || die "setup: $dir/repo holds a name with a line break in it: remove it by hand. Nothing was changed"
+    done
     for level in base change; do
       dir="$(deploy_cred_root)/$project/$env/$level"; made=$(deploy_settings_made "$project" "$env" "$level")
       [ -z "$(printf '%s\n' "$rows" | awk -F'\t' -v l="$level" '$1 == "settings" && $4 == l')" ] || continue
-      [ ! -L "$dir/repo" ] || die "setup: $dir/repo is itself a link: prune does not follow it. Make it a folder, or remove it"
       links=""
       if [ -d "$dir/repo" ]; then
-        [ -z "$(find "$dir/repo" -name '*
-*' -print -quit)" ] || die "setup: $dir/repo holds a name with a line break in it: remove it by hand"
         links=$(cd "$dir/repo" && find . -type l | sed 's#^\./##') || die "setup: could not read $dir/repo"
       fi
       [ -n "$links" ] || [ -f "$made" ] || continue
       # The record as it was, and every link there now: written whole or not at all.
       ( umask 077; mkdir -p "$(dirname "$made")" ) || die "setup: could not make $(dirname "$made")"
-      { if [ -f "$made" ]; then cat "$made"; fi; printf '%s\n' "$links"; } | { grep . || true; } | sort -u > "$made.new" \
+      { if [ -f "$made" ]; then cat "$made" || exit 1; fi; printf '%s\n' "$links"; } | { grep . || true; } | sort -u > "$made.new" \
         && mv "$made.new" "$made" || die "setup: could not write $made"
       log "— prune: $project $env ($level) is given no settings by the list: its $(grep -c . "$made" || true) link(s) go, here and on the box"
     done
@@ -1029,8 +1040,9 @@ deploy_setup_run() {
     elif [ "$prune" = prune ]; then
       # No settings for it in the list, and none on this machine: the box is still told, since
       # what an earlier delivery left there has no trace here. Safe to repeat.
+      # (A repo/ of real files put there by hand is sent again with the rest: never dropped.)
       dir="$(deploy_cred_root)/$project/$env/$level"
-      if [ -f "$dir/env" ] || [ -d "$dir/home" ]; then deploy_credential "$project" "$env" "$level"
+      if [ -f "$dir/env" ] || [ -d "$dir/home" ] || [ -d "$dir/repo" ]; then deploy_credential "$project" "$env" "$level"
       else deploy_settings_drop "$project" "$env" "$level"; fi
       did=1
     else

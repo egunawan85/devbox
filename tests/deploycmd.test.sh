@@ -426,7 +426,7 @@ check "links the list does not name, in a login it gives nothing, are pointed ou
 s=$(setup_stub deploy_setup_run example-web prd prune); rc=$?
 check "with prune they go, and the box drops what it had for that login" '[ $rc -eq 0 ] && [ ! -e "$R/.env.provision.prd" ] && has "$s" "/etc/devbox/deploy/cred/example-web/prd/base" && has "$s" "\$d/repo" && [ ! -e "$DH/deploy-cred/.made/example-web/prd/base" ]' "$s"
 s=$(setup_stub deploy_setup_run example-web prd prune); rc=$?
-check "a later prune, with no trace left here, still tells the box to drop that login's settings" '[ $rc -eq 0 ] && has "$s" "/etc/devbox/deploy/cred/example-web/prd/base" && has "$s" "\$d/repo" && ! has "$s" "/etc/devbox/deploy/cred/example-web/prd/change\x27"' "$s"
+check "a later prune, with no trace left here, still tells the box to drop that login's settings" '[ $rc -eq 0 ] && has "$s" "/etc/devbox/deploy/cred/example-web/prd/base" && has "$s" "\$d/repo" && ! has "$s" "cred/example-web/prd/change'"'"'"' "$s"
 # a record, and a link beside it that nobody recorded
 mkdir -p "$R" "$DH/deploy-cred/.made/example-web/prd"; ln -s "$M/provision.prd" "$R/a"; ln -s "$M/provision.prd" "$R/b"; printf 'deploy/config/a\n' > "$DH/deploy-cred/.made/example-web/prd/base"
 s=$(setup_stub deploy_setup_run example-web prd prune); rc=$?
@@ -435,6 +435,19 @@ mkdir -p "$R"; ln -s "$M/provision.prd" "$R/a"; printf 'GH=1\n' > "$DH/deploy-cr
 s=$(setup_stub deploy_setup_run example-web prd prune); rc=$?
 check "a login that also has an env file is sent again without them" '[ $rc -eq 0 ] && [ ! -e "$R/a" ] && has "$s" "delivering the '"'"'base'"'"' login" && [ -z "$(packed "$s" repo/deploy/config/a)" ] && [ "$(packed "$s" env)" = "GH=1" ]' "$s"
 rm -f "$DH/deploy-cred/example-web/prd/base/env"
+rm -rf "$DH/deploy-cred/example-web/prd/base" "$DH/deploy-cred/.made"; mkdir -p "$R"; printf 'A=1\n' > "$R/byhand"
+s=$(setup_stub deploy_setup_run example-web prd prune); rc=$?
+check "prune does not drop a repo/ of real files put there by hand: it is sent again" '[ $rc -eq 0 ] && [ -f "$R/byhand" ] && [ "$(packed "$s" repo/deploy/config/byhand)" = "A=1" ] && ! has "$s" "cred/example-web/prd/base'"'"'"' "$s"
+rm -rf "$DH/deploy-cred/example-web/prd/base" "$DH/deploy-cred/.made"; mkdir -p "$R"; ln -s "$M/provision.prd" "$R/a"
+mkdir -p "$SCRATCH/elsewhere"; rm -rf "$DH/deploy-cred/example-web/prd/change"; mkdir -p "$DH/deploy-cred/example-web/prd/change"; ln -s "$SCRATCH/elsewhere" "$DH/deploy-cred/example-web/prd/change/repo"
+s=$(setup_stub deploy_setup_run example-web prd prune); rc=$?
+check "a refusal for one login leaves no record behind for the other" '[ $rc -ne 0 ] && has "$s" "is itself a link" && [ ! -e "$DH/deploy-cred/.made/example-web/prd/base" ] && [ -L "$R/a" ] && ! has "$s" "sent to"' "$s"
+rm -rf "$DH/deploy-cred/example-web/prd/change" "$DH/deploy-cred/example-web/prd/base"
+setup_stub deploy_setup_run example-web prd >/dev/null   # the change login as the list has it, again
+s=$(setup_stub deploy_setup_run Example-Web prd prune); rc=$?
+check "a project named with other capitals, or not in the list, is refused before anything is touched" '[ $rc -ne 0 ] && has "$s" "names are matched exactly" && ! has "$s" "sent to" && ! has "$s" "configured"' "$s"
+s=$(setup_stub deploy_setup_run no-such prd prune); rc=$?
+check "prune for a project the list does not have changes nothing" '[ $rc -ne 0 ] && ! has "$s" "sent to"' "$s"
 mv "$DH/deploy.list" "$DH/deploy.list.away"
 s=$(setup_stub deploy_credential example-web prd change); rc=$?
 check "with no list where one made this login's settings, the delivery command sends nothing" '[ $rc -ne 0 ] && has "$s" "nothing is sent without it" && ! has "$s" "sent to"' "$s"

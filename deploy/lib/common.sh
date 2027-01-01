@@ -643,7 +643,10 @@ box_root() {
   rc=0
   printf '%s\n' "$script" | ADMIN_SSH_SHARE="$share" \
     admin_ssh "$host" 'sudo bash -s' || rc=$?
-  if [ "$rc" = 255 ] && [ "${BOX_ROOT_FIRST:-}" = 1 ] && ! box_fact admin "$host"; then
+  # (Not when this run's connection to the box is open behind that 255: then the admin was
+  # reached and it is the script that stopped, which is no reason to run it again.)
+  if [ "$rc" = 255 ] && [ "${BOX_ROOT_FIRST:-}" = 1 ] && ! box_fact admin "$host" \
+     && ! ( ADMIN_SSH_SHARE="$share -O check" admin_ssh "$host" </dev/null >/dev/null 2>&1 ); then
     log "'$ADMIN_USER' cannot log in to $host yet (a first install): going through '$DEVBOX_USER' this once"
     printf '%s\n' "$script" | ssh_box "$host" 'sudo bash -s'
     return

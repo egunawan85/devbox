@@ -438,7 +438,8 @@ the same from the provider's console as root: `usermod -aG sudo,docker <user>` a
 the files back from `/var/backups/devbox-lockout/<time>/sudoers.d/` to `/etc/sudoers.d/`.
 
 **What still needs the login user's sudo or docker today** — and so stops working after
-the lock-out until it is moved:
+the lock-out until it is moved (the row in bold near the end is the opposite: what the
+lock-out does **not** stop):
 
 | Command | Uses | After the lock-out |
 |---|---|---|
@@ -450,8 +451,8 @@ the lock-out until it is moved:
 | Appliance layout and idle monitor (`lin-test` profiles) | the login user's sudo | not affected: those boxes are not locked out |
 | Tests that start containers | the docker group | work on the login user's own rootless daemon (`DOCKER_DEFAULT=rootless`); a test that needs a privileged port or the host's own network does not |
 | Deployments run from the box | the login user's sudo, docker, linked secret files | go through `devbox-deploy`, with that project's own logins. What a deploy took from a linked secret file is no longer there for a run by hand |
-| Anything else a session did with a linked secret file, sudo or docker (a project's own admin commands, setting a server up) | those | **stops**: each becomes an action in the deploy list, or a job you run from your machine |
-| What the login user can still reach with sign-ins and keys of its own: a cloud sign-in kept in its home (`~/.azure`, a `gh` or `doctl` login), a key in `~/.ssh` that a server accepts | those sign-ins and keys | **still works: the lock-out does not take these away.** Sign each one out on the box, and take the box's key off each server, or a session can still deploy, restart or read with them |
+| Anything else a session did with a linked secret file, sudo or the system's Docker (a project's own admin commands, setting a server up) | those | **stops**: each becomes an action in the deploy list, or a job you run from your machine |
+| What the login user can still reach with sign-ins and keys of its own: a cloud sign-in kept in its home (`~/.azure`, a `gh` or `doctl` login, a registry or cluster login), a key in `~/.ssh` that a server accepts, a token in a real file in a checkout (a `.env` that is not a link) | those sign-ins and keys | **still works: the lock-out does not take these away.** Sign each one out on the box, and take the box's key off each server (not its read access to its own repository, which the lock-out needs), or a session can still deploy, restart or read with them. A copy a session made earlier of a secret file is the same: the lock-out removes the linked files, not copies, so change any value that may have been copied |
 | `devbox ssh`, the repo pull in configure | agent forwarding | work without forwarding once the box has its own read access to the repository |
 
 **Not covered, and worth knowing**
@@ -863,7 +864,10 @@ What it does not close:
    and Azure in line with it; add `prune` to take away Azure rights the list no longer
    names, and with them, for a login the list gives no settings, every link in its `repo/`
    (yours by hand included) and the settings files the box holds for it, whether or not
-   a trace of them is left on your machine.
+   a trace of them is left on your machine; what else such a login holds here (an `env`
+   file, a `home`, real files in `repo/`) is sent again as it is on your machine. Each
+   login without settings is a step as root on the box, so prune asks for the security
+   key even when there turns out to be nothing to take.
 3. **Try a read action**, then a plan, then a deploy of the lowest env.
 4. **Remove the login user's own way in** to the same places — its cloud sign-in, token,
    SSH key. Until then this is a convenience, not a barrier.

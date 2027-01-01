@@ -101,7 +101,7 @@ way() { # $1 = extra conf lines, then env assignments and a command, run with bo
     ssh_box()   { echo "LOGIN_WAY $*"; cat >/dev/null; return "${LOGIN_RC:-0}"; }
     # ADMIN_OPEN_FAILS=n: no connection is open yet, and the first n logins are not touched in time.
     admin_ssh() {
-      case "${ADMIN_SSH_SHARE:-}" in *"-O check"*) [ -z "${ADMIN_OPEN_FAILS:-}" ] && return "${ADMIN_RC:-0}"; [ -f "$HOME/open" ]; return ;; esac
+      case "${ADMIN_SSH_SHARE:-}" in *"-O check"*) [ -z "${ADMIN_CHECK_RC:-}" ] || return "$ADMIN_CHECK_RC"; [ -z "${ADMIN_OPEN_FAILS:-}" ] && return "${ADMIN_RC:-0}"; [ -f "$HOME/open" ]; return ;; esac
       if [ "${2:-}" = true ]; then
         [ -n "${ADMIN_OPEN_FAILS:-}" ] || return "${ADMIN_RC:-0}"
         echo "LOGIN_TRY" >&2; c=$(cat "$HOME/tries" 2>/dev/null || echo 0); c=$((c + 1)); echo "$c" > "$HOME/tries"
@@ -130,6 +130,12 @@ s=$(echo x | ADMIN_RC=1 BOX_ROOT_FIRST=1 way "$ADMINCONF" box_root 192.0.2.1); r
 check "a failure that is not the box's answer (no connection behind it) is not taken for reaching the admin" '[ $rc -ne 0 ] && [ ! -f "$H/.config/devbox-state/example/admin.192.0.2.1" ]' "$s"
 s=$(echo x | ADMIN_RC=255 BOX_ROOT_FIRST=1 way "$ADMINCONF" box_root 192.0.2.1)
 check "so the first install still has its way through the login user afterwards" 'has "$s" "LOGIN_WAY"' "$s"
+rm -rf "$H/.config/devbox-state"
+s=$(echo x | ADMIN_CHECK_RC=1 ADMIN_RC=0 BOX_ROOT_FIRST=1 way "$ADMINCONF" box_root 192.0.2.1); rc=$?
+check "a script that ran to its end counts by itself, with no connection left to ask" '[ $rc -eq 0 ] && [ -f "$H/.config/devbox-state/example/admin.192.0.2.1" ]' "$s"
+rm -rf "$H/.config/devbox-state"
+s=$(echo x | ADMIN_CHECK_RC=0 ADMIN_RC=255 BOX_ROOT_FIRST=1 way "$ADMINCONF" box_root 192.0.2.1); rc=$?
+check "a script that itself ends 255, with the connection open behind it, is not run again through the login user" '[ $rc -ne 0 ] && ! has "$s" "LOGIN_WAY" && [ -f "$H/.config/devbox-state/example/admin.192.0.2.1" ]' "$s"
 rm -rf "$H/.config/devbox-state" "$H/open"; : > "$H/open"
 s=$(echo x | ADMIN_OPEN_FAILS=0 ADMIN_RC=1 BOX_ROOT_FIRST=1 way "$ADMINCONF" box_root 192.0.2.1); rc=$?
 check "a script that fails with the connection open behind it does count, and the key is not asked for with one open" '[ $rc -ne 0 ] && [ -f "$H/.config/devbox-state/example/admin.192.0.2.1" ] && ! has "$s" "security key"' "$s"
