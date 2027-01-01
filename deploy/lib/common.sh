@@ -648,8 +648,13 @@ box_root() {
     printf '%s\n' "$script" | ssh_box "$host" 'sudo bash -s'
     return
   fi
-  # Any answer but ssh's own failure (255) came from the box, as the admin.
-  [ "$rc" = 255 ] || box_fact_set admin "$host"
+  # Reached as the admin: the script ran to its end, or it failed with this run's
+  # connection to the box open behind it (sudo refused, the script itself stopped). A
+  # failure on this machine (no key file, no ssh that can use the key) proves nothing,
+  # and must not cost a first install its way through the login user.
+  if [ "$rc" = 0 ] || ( ADMIN_SSH_SHARE="$share -O check" admin_ssh "$host" </dev/null >/dev/null 2>&1 ); then
+    box_fact_set admin "$host"
+  fi
   return "$rc"
 }
 

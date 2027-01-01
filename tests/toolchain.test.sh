@@ -124,6 +124,16 @@ s=$(echo x | ADMIN_RC=255 way "$ADMINCONF" box_root 192.0.2.1); rc=$?
 check "an admin login that fails is a failure, not a reason to use the login user" '[ $rc -ne 0 ] && ! has "$s" "LOGIN_WAY"'
 s=$(echo x | ADMIN_RC=255 BOX_ROOT_FIRST=1 way "$ADMINCONF" box_root 192.0.2.1)
 check "except on a first install, by the callers that make the admin user" 'has "$s" "LOGIN_WAY"'
+check "where it says the key is wanted, since none of the run's connections is open" 'has "$s" "have a security key plugged in"' "$s"
+rm -rf "$H/.config/devbox-state"
+s=$(echo x | ADMIN_RC=1 BOX_ROOT_FIRST=1 way "$ADMINCONF" box_root 192.0.2.1); rc=$?
+check "a failure that is not the box's answer (no connection behind it) is not taken for reaching the admin" '[ $rc -ne 0 ] && [ ! -f "$H/.config/devbox-state/example/admin.192.0.2.1" ]' "$s"
+s=$(echo x | ADMIN_RC=255 BOX_ROOT_FIRST=1 way "$ADMINCONF" box_root 192.0.2.1)
+check "so the first install still has its way through the login user afterwards" 'has "$s" "LOGIN_WAY"' "$s"
+rm -rf "$H/.config/devbox-state" "$H/open"; : > "$H/open"
+s=$(echo x | ADMIN_OPEN_FAILS=0 ADMIN_RC=1 BOX_ROOT_FIRST=1 way "$ADMINCONF" box_root 192.0.2.1); rc=$?
+check "a script that fails with the connection open behind it does count, and the key is not asked for with one open" '[ $rc -ne 0 ] && [ -f "$H/.config/devbox-state/example/admin.192.0.2.1" ] && ! has "$s" "security key"' "$s"
+rm -f "$H/open"
 mkdir -p "$H/.config/devbox-state/example"; : > "$H/.config/devbox-state/example/admin.192.0.2.1"
 s=$(echo x | ADMIN_RC=255 BOX_ROOT_FIRST=1 way "$ADMINCONF" box_root 192.0.2.1); rc=$?
 check "and never once the admin has been reached before" '[ $rc -ne 0 ] && ! has "$s" "LOGIN_WAY"'

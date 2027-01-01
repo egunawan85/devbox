@@ -449,8 +449,9 @@ the lock-out until it is moved:
 | `devbox toolchain` (Docker, Playwright libraries, AppArmor profile) | root | goes in as the admin (a touch) |
 | Appliance layout and idle monitor (`lin-test` profiles) | the login user's sudo | not affected: those boxes are not locked out |
 | Tests that start containers | the docker group | work on the login user's own rootless daemon (`DOCKER_DEFAULT=rootless`); a test that needs a privileged port or the host's own network does not |
-| Deployments run from the box | the login user's sudo, docker, linked secret files | go through `devbox-deploy`, with that project's own logins; one run by hand with the login user's own sign-ins fails |
-| Anything else a session did with the login user's own cloud sign-in, server key or linked secret file (setting a server up, a restart, reading logs, a project's own admin commands) | those sign-ins and files | **stops**: each becomes an action in the deploy list, or a job you run from your machine |
+| Deployments run from the box | the login user's sudo, docker, linked secret files | go through `devbox-deploy`, with that project's own logins. What a deploy took from a linked secret file is no longer there for a run by hand |
+| Anything else a session did with a linked secret file, sudo or docker (a project's own admin commands, setting a server up) | those | **stops**: each becomes an action in the deploy list, or a job you run from your machine |
+| What the login user can still reach with sign-ins and keys of its own: a cloud sign-in kept in its home (`~/.azure`, a `gh` or `doctl` login), a key in `~/.ssh` that a server accepts | those sign-ins and keys | **still works: the lock-out does not take these away.** Sign each one out on the box, and take the box's key off each server, or a session can still deploy, restart or read with them |
 | `devbox ssh`, the repo pull in configure | agent forwarding | work without forwarding once the box has its own read access to the repository |
 
 **Not covered, and worth knowing**
