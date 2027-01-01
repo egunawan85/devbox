@@ -459,7 +459,7 @@ EOF2
 # <subscription>" as its last line. Nothing here is secret.
 DEPLOY_PUSH_ROLE="Devbox Secrets Push"
 deploy_azure_apply() { # project env level certfile [prune]
-  local project=$1 env=$2 level=$3 cert=$4 prune=${5:-0} rights sub tenant name was= app oid role scope have extra answer err n=0 want is
+  local project=$1 env=$2 level=$3 cert=$4 prune=${5:-0} rights sub tenant name was= app oid role scope have extra answer err n=0 want is back=
   rights=$(python3 -I "$SCRIPT_DIR/box/devbox-deploy" azure "$(deploy_list_file)" | awk -F'\t' -v p="$project" -v e="$env" -v l="$level" '$1 == p && $2 == e && $3 == l { print $4 "\t" $5 }') || return 1
   [ -n "$rights" ] || { log "the deploy list has no 'azure' lines for $project $env $level — Azure is left as it is (give it the public half above yourself, then: app=… tenant=…)"; return 3; }
   command -v az >/dev/null 2>&1 || { warn "az is not installed on this machine — Azure is left as it is"; return 3; }
@@ -477,15 +477,21 @@ deploy_azure_apply() { # project env level certfile [prune]
   fi
   # The app is made by `az ad`, which works in the directory of az's CURRENT subscription,
   # whatever --subscription says elsewhere. With that on another directory the app would be
-  # made there, where this subscription cannot give it anything.
+  # made there, where this subscription cannot give it anything. So az is pointed at this
+  # subscription for the length of this step, and back at the one it was on when the step
+  # ends, however it ends (this function runs inside $(...), so the trap is that copy's own).
   is=$(az account show --query tenantId -o tsv 2>/dev/null | tr -d '\r') || is=
   if [ "$is" != "$tenant" ]; then
-    {
-      echo "az on this machine is working in another directory (tenant ${is:-unknown}) than the one subscription $sub is in ($tenant)."
-      echo "Switch to it, then run this same command again — the key on the box is kept:"
-      echo "  az account set --subscription $sub"
-    } >&2
-    return 4
+    back=$(az account show --query id -o tsv 2>/dev/null | tr -d '\r') || back=
+    az account set --subscription "$sub" >/dev/null 2>&1 \
+      || die "azure-key: could not point az at subscription $sub (try: az account set --subscription $sub)"
+    if [ -n "$back" ]; then
+      case "$back" in *[!0-9a-fA-F-]*) die "azure-key: az names its current subscription oddly" ;; esac
+      # The id is written into the trap now: the local is gone by the time the trap runs.
+      trap "az account set --subscription '$back' >/dev/null 2>&1 || echo 'devbox: could not point az back at subscription $back -- do it yourself: az account set --subscription $back' >&2" EXIT
+      trap 'exit 130' INT TERM HUP
+    fi
+    log "az is pointed at subscription $sub for this step${back:+, and goes back to $back after it}"
   fi
   name="devbox-deploy-$project-$env-$level"
   app=$(az ad app list --display-name "$name" --query '[0].appId' -o tsv | tr -d '\r')
