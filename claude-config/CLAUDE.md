@@ -233,7 +233,9 @@ Where it is present:
 - Some environments need a permission from me first. The
   command says so when it refuses. Ask me for it; do not retry
   or try another route.
-- `sudo devbox-deploy output [run]` shows a run again, and
+- `sudo devbox-deploy output [run]` shows a run again (not
+  the output of an action the list marks as not kept, such as
+  a log: that is shown once, to whoever ran it), and
   `sudo devbox-deploy stop [run]` stops one.
 - A project that is not in the list is deployed the way its
   own instructions say.

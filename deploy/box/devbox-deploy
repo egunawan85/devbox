@@ -9,7 +9,9 @@ change it, its list or its logins.
 
   - Only what the list (/etc/devbox/deploy/list) names can run: a project, an env, an
     action with a fixed command. A caller supplies only the named values the command has
-    a place for ({commit}, {release}); no flags, no environment.
+    a place for ({commit}, {release}); no flags, no environment. A run's output is
+    kept in root's files, but for an action the list names `unkept` (a log): that is
+    shown to its caller, and no copy is made here.
   - The command runs from this program's own copy of the project: its branch as the
     repository has it now -- never the login user's files. A {commit} must be on that
     branch; it is handed to the command, which decides what to do with an earlier one.
@@ -110,14 +112,22 @@ def parse_list(text):
                 err(n, "bad repository url"); continue
             if not BRANCH.match(br) or ".." in br:
                 err(n, "bad branch name"); continue
-            P[a[0]] = {"url": a[1], "branch": br, "envs": {}, "actions": {}, "azure": [], "github": [], "settings": [], "vaultfiles": []}
+            P[a[0]] = {"url": a[1], "branch": br, "envs": {}, "actions": {}, "azure": [], "github": [], "settings": [], "vaultfiles": [], "unkept": {}}
             continue
-        if kind not in ("env", "action", "azure", "github", "settings", "vaultfile"):
-            err(n, "unknown line (project | env | action | azure | github | settings | vaultfile)"); continue
+        if kind not in ("env", "action", "azure", "github", "settings", "vaultfile", "unkept"):
+            err(n, "unknown line (project | env | action | azure | github | settings | vaultfile | unkept)"); continue
         if not a or a[0] not in P:
             err(n, "names a project that has no 'project' line above it"); continue
         p = P[a[0]]
-        if kind == "env":
+        if kind == "unkept":
+            # Actions whose own output is shown to the caller and written nowhere: a log
+            # may say something of a customer, and a run's file is kept.
+            acts = a[1].split(",") if len(a) == 2 else []
+            if not acts or len(set(acts)) != len(acts) or not all(NAME.match(x) for x in acts):
+                err(n, "needs: unkept <project> <action>[,<action>...]"); continue
+            for x in acts:
+                p["unkept"][x] = n
+        elif kind == "env":
             if len(a) != 3 or not NAME.match(a[1]) or a[2] not in ("open", "touch"):
                 err(n, "needs: env <project> <env> open|touch"); continue
             if a[1] in p["envs"]:
@@ -205,6 +215,14 @@ def parse_list(text):
                 # Which slip would cover it? One for a commit must not hand out the files,
                 # and one for an action names no commit.
                 err(n, "an action that is given files of secrets takes no {commit} (%s does)" % act)
+        for act, n in sorted(p["unkept"].items()):
+            # Never an apply: what a change printed is the record of it. Nor an action
+            # that is given files of secrets: what it printed is how a value that got
+            # past the masking would be found.
+            if act not in p["actions"] or p["actions"][act][0] == "apply":
+                err(n, "unkept names a read or plan action of its project (%s is not one)" % act)
+            elif any(x[1] == act for x in p["vaultfiles"]):
+                err(n, "an action that is given files of secrets keeps its output (%s is given some)" % act)
         if not p["envs"]:
             errs.append("project %s has no env" % name)
         if not p["actions"]:
@@ -992,8 +1010,9 @@ class Masker:
 
 
 class Out:
-    """The run's output: to the caller while it listens, and always to the run's file
-    (root's; `devbox-deploy output` reads it). The caller is written to by a thread of
+    """The run's output: to the caller while it listens, and to the run's file (root's;
+    `devbox-deploy output` reads it) -- but for what an action the list names `unkept`
+    prints itself, which goes to the caller alone (keep). The caller is written to by a thread of
     its own, from a queue: a caller that stops reading, or reads a trickle, fills the
     queue and is left behind, so it cannot hold the run still by not listening. The
     values of files of secrets a run was given are not shown, should its command print
@@ -1004,6 +1023,7 @@ class Out:
     def __init__(self, path):
         self.f = open(path, "ab", buffering=0)
         os.chmod(path, 0o600)
+        self.keep = True   # False while an `unkept` action's own command runs: shown, and written nowhere
         self.tty = True
         self.mask = None
         self.waited = 0.0
@@ -1034,7 +1054,8 @@ class Out:
     def _put(self, data):
         if not data:
             return
-        self.f.write(data)
+        if self.keep:
+            self.f.write(data)
         for i in range(0, len(data), 4096):
             if not self.tty:
                 return
@@ -1299,7 +1320,7 @@ def cmd_run(actor, args):
             die("could not clear %s's work folder -- ask the operator" % user, 1)
 
     out = Out(os.path.join(OUT_DIR, rid + ".log"))
-    log(actor, "deploy:" + action, what, given.get("commit", ""), "started %s as %s" % (rid, user))
+    log(actor, "deploy:" + action, what, given.get("commit", ""), "started %s as %s%s" % (rid, user, ", its output not kept" if action in p["unkept"] else ""))
     out.say("run %s: %s %s %s (as %s%s)" % (rid, project, envn, action, user, ", under a permission slip" if gated else ""))
     rc, head, began, sock, held, stopped, own, gave, hidden = 1, "", None, None, None, False, None, False, []
     try:
@@ -1425,6 +1446,8 @@ def cmd_run(actor, args):
         # Said before the slip is looked at for the last time: writing to the caller can
         # be made to wait, and nothing may wait between that look and the action.
         out.say("running: %s" % " ".join(argv))
+        if action in p["unkept"]:
+            out.say("the list says %s's output is not kept: it is shown here, and `devbox-deploy output` will not have it" % action)
         if STOP["n"]:
             raise RuntimeError("stopped before the action began")
         if slip is not None:
@@ -1437,7 +1460,23 @@ def cmd_run(actor, args):
                 # is killed, or goes on after its caller left, has used all of it.
                 held = slip_take(slip)
         began = time.time()
-        rc = run_unit(unit, user, src, envfile, argv, out)
+        if action in p["unkept"]:
+            # What the action's own command prints goes to the caller and into no file.
+            # What this command says of the run, before and after, is kept as for any run.
+            # (Nothing is said to the caller here: that can be made to wait, and the slip
+            # has had its last look.)
+            out.flush()
+            out.keep = False
+        try:
+            rc = run_unit(unit, user, src, envfile, argv, out)
+        finally:
+            # What the masker still holds is the action's too: out before the file is
+            # written to again.
+            out.flush()
+            lost = not out.keep and not out.tty
+            out.keep = True
+            if lost:
+                out.say("the caller stopped reading, or read too slowly: what %s printed after that was shown to nobody, and is not kept" % action)
         own = STOP["own"]
     except RuntimeError as e:
         out.say(str(e))
@@ -1499,7 +1538,7 @@ def cmd_list(actor, args):
             level, words = p["actions"][a]
             vals = " ".join("%s=..." % k for k in places(words) if k not in ("env", "project"))
             vf = len({(x[0], x[2]) for x in p["vaultfiles"] if x[1] == a})
-            print("  action:  %-10s %-5s  devbox-deploy %s <env> %s %s%s" % (a, level, name, a, vals, "   (given %d file(s) from the vault)" % vf if vf else ""))
+            print("  action:  %-10s %-5s  devbox-deploy %s <env> %s %s%s" % (a, level, name, a, vals, ("   (given %d file(s) from the vault)" % vf if vf else "") + ("   (its output is not kept)" if a in p["unkept"] else "")))
     return 0
 
 

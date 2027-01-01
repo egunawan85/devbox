@@ -543,6 +543,110 @@ print("BOX_RULE %d wrong" % bad)
 PYT
 )
 check "the box refuses and grants the same slips, and a run that lacks one is told a command that works" 'has "$out" "BOX_RULE 0 wrong"' "$out"
+# An action whose output is shown and not kept (a log may say something of a customer).
+out=$(SRC="$PY" TMPD="$SCRATCH" python3 -I - <<'PYT' 2>&1
+import importlib.machinery, importlib.util, os
+ld = importlib.machinery.SourceFileLoader("dd", os.environ["SRC"])
+spec = importlib.util.spec_from_loader("dd", ld); dd = importlib.util.module_from_spec(spec); ld.exec_module(dd)
+base = """
+project kit https://github.com/example/kit.git
+env     kit prd touch
+action  kit status read  k.sh list {env}
+action  kit logs   plan  k.sh logs {env} {service}
+action  kit deploy apply k.sh deploy {env} --confirm
+"""
+bad = 0
+def errs(more):
+    return dd.parse_list(base + more)[1]
+P, e = dd.parse_list(base + "unkept kit logs,status\n")
+if e or sorted(P["kit"]["unkept"]) != ["logs", "status"]:
+    bad += 1; print("WRONG a good unkept line: %r %r" % (e, P.get("kit", {}).get("unkept")))
+if dd.parse_list(base)[0]["kit"]["unkept"]:
+    bad += 1; print("WRONG a list without the line keeps nothing back")
+for more, why in (("unkept kit deploy\n", "an apply"), ("unkept kit nosuch\n", "an action the list does not have"),
+                  ("unkept kit\n", "no action"), ("unkept kit logs extra\n", "a word too many"),
+                  ("unkept kit logs,logs\n", "a name twice"), ("unkept other logs\n", "another project"), ("unkept kit lo;gs\n", "an odd name"),
+                  ("vaultfile kit prd logs k/.env.prd kit.secrets.prd\nunkept kit logs\n", "an action given files of secrets")):
+    if not errs(more):
+        bad += 1; print("WRONG an unkept line with %s passes" % why)
+# The run's file: what is written while keep is off reaches the caller and not the file.
+r, w = os.pipe(); saved = os.dup(1); os.dup2(w, 1)
+path = os.path.join(os.environ["TMPD"], "unkept.log")
+o = dd.Out(path)
+o.say("before"); o.keep = False; o.write(b"A CUSTOMER'S LINE\n"); o.flush(); o.keep = True; o.say("after"); o.close()
+os.dup2(saved, 1); os.close(w)
+shown = os.read(r, 65536).decode(); kept = open(path).read()
+if "A CUSTOMER" in kept or "before" not in kept or "after" not in kept:
+    bad += 1; print("WRONG the file holds %r" % kept)
+if "A CUSTOMER'S LINE" not in shown or "before" not in shown or "after" not in shown:
+    bad += 1; print("WRONG the caller saw %r" % shown)
+if oct(os.stat(path).st_mode & 0o777) != "0o600":
+    bad += 1; print("WRONG the run's file is open to others")
+print("UNKEPT %d wrong" % bad)
+PYT
+)
+check "an unkept action's output is shown and not written; the line names read and plan actions only" 'has "$out" "UNKEPT 0 wrong"' "$out"
+# The run itself, with what only root can do replaced by stand-ins: the real cmd_run,
+# run_unit and Out. The action's command prints a line and fails; what the run's file
+# holds afterwards is the point.
+wire() { # $1 = the list's last line (unkept, or nothing)
+  SRC="$PY" TMPD="$SCRATCH" LAST="$1" python3 -I - <<'PYT' 2>&1
+import importlib.machinery, importlib.util, os, sys, subprocess, types, pwd, tempfile
+ld = importlib.machinery.SourceFileLoader("dd", os.environ["SRC"])
+spec = importlib.util.spec_from_loader("dd", ld); dd = importlib.util.module_from_spec(spec); ld.exec_module(dd)
+T = tempfile.mkdtemp(dir=os.environ["TMPD"])
+dd.USERS_DIR = T + "/u"; dd.RUN = T + "/r"; dd.OUT_DIR = T + "/o"; os.makedirs(T + "/o")
+P, e = dd.parse_list("project kit https://github.com/example/kit.git\nenv kit dev open\naction kit logs plan sh x.sh\naction kit deploy apply sh y.sh\n" + os.environ["LAST"] + "\n")
+assert not e, e
+dd.load_list = lambda: P
+me = pwd.getpwuid(os.getuid()); dd.pwd = types.SimpleNamespace(getpwnam=lambda n: me)
+u = dd.run_user("kit", "dev", "open"); b = dd.USERS_DIR + "/" + u
+os.makedirs(b + "/run"); os.makedirs(b + "/work/src")
+open(b + "/work/src/x.sh", "w").write("echo A-CUSTOMER-LINE; echo A-CUSTOMER-ERROR >&2; exit 3\n")
+dd.os = types.SimpleNamespace(**{k: getattr(os, k) for k in dir(os)})
+dd.os.lstat = lambda p: types.SimpleNamespace(st_uid=me.pw_uid if p.endswith("/work") else 0)
+real = subprocess.Popen
+dd.subprocess = types.SimpleNamespace(call=lambda *a, **k: 1, Popen=lambda cmd, **k: real(cmd[cmd.index("--") + 1:], cwd=b + "/work/src", **k),
+                                      PIPE=subprocess.PIPE, STDOUT=subprocess.STDOUT, DEVNULL=subprocess.DEVNULL)
+logs = []; dd.log = lambda *a: logs.append(a)
+dd.docker_down = lambda u: None; dd.docker_up = lambda u: None; dd.cred_dirs = lambda *a: []; dd.copy_home = lambda *a: None
+dd.ssh_into_home = lambda *a: {}; dd.azure_for = lambda *a: None; dd.give_tree = lambda *a: None; dd.cred_env = lambda d: {}
+ru = dd.run_unit
+def run_unit(unit, user, cwd, ef, argv, out, stdin=None, may_stop=True):
+    if out is None:
+        return (0, (("a" * 40 + "\n") * 2).encode()) if unit.endswith("-src") else (0, b"")
+    return ru(unit, user, cwd, ef, argv, out, stdin, may_stop)
+dd.run_unit = run_unit
+r, w = os.pipe(); saved = os.dup(1); os.dup2(w, 1)
+rc = dd.cmd_run("me", ["kit", "dev", "logs"])
+sys.stdout.flush(); os.dup2(saved, 1); os.close(w)
+shown = b""
+while True:
+    d = os.read(r, 65536)
+    if not d:
+        break
+    shown += d
+shown = shown.decode(); kept = "".join(open(T + "/o/" + f).read() for f in os.listdir(T + "/o"))
+print("rc=%d" % rc)
+print("FILE " + ("has the customer's line" if "A-CUSTOMER" in kept else "is without the customer's line"))
+print("FILE " + ("ends" if "ended: FAILED" in kept else "has no end") + ", " + ("says not kept" if "output is not kept" in kept else "does not say not kept"))
+print("CALLER " + ("saw both lines" if "A-CUSTOMER-LINE" in shown and "A-CUSTOMER-ERROR" in shown else "missed a line") + (", and the end" if "ended: FAILED" in shown else ""))
+print("LOG " + ("says not kept" if any("output not kept" in x for a in logs for x in a if isinstance(x, str)) else "is plain"))
+with open(os.devnull, "w") as null:
+    pass
+import io, contextlib
+said = io.StringIO()
+with contextlib.redirect_stdout(said):
+    dd.cmd_list("me", [])
+print("LIST " + ("marks it" if "logs" in said.getvalue() and "its output is not kept" in said.getvalue() else "is plain"))
+PYT
+}
+out=$(wire "unkept kit logs")
+check "an unkept action's run: its lines reach the caller and not the run's file, which says so and how it ended" \
+  'has "$out" "rc=3" && has "$out" "FILE is without the customer" && has "$out" "FILE ends, says not kept" && has "$out" "CALLER saw both lines, and the end" && has "$out" "LOG says not kept" && has "$out" "LIST marks it"' "$out"
+out=$(wire "")
+check "and the same run of an action the list does not name is kept whole" \
+  'has "$out" "rc=3" && has "$out" "FILE has the customer" && has "$out" "FILE ends, does not say not kept" && has "$out" "LOG is plain" && has "$out" "LIST is plain"' "$out"
 # The list is read once for a command, and again when it has changed.
 s=$(render eval 'deploy_list_prime; deploy_ask users | wc -l; printf "project example-two https://github.com/example/two.git\nenv example-two dev open\naction example-two status read x.sh\n" >> "$DEVBOX_HOME/deploy.list"; deploy_ask users | wc -l; echo "action nope x apply y.sh" >> "$DEVBOX_HOME/deploy.list"; deploy_ask users || echo REFUSED')
 check "a list changed in the middle of a command is read again, and a bad one refused" '[ "$(printf "%s\n" "$s" | sed -n 1p | tr -d " ")" != "$(printf "%s\n" "$s" | sed -n 2p | tr -d " ")" ] && has "$s" "REFUSED"' "$s"

@@ -585,7 +585,8 @@ What a run does:
    settings files in the copy. Only those of this project, env and level.
 4. Runs the action as a locked user, in a unit of its own, so everything it started is
    gone when it ends. The run goes on if the caller's connection drops or its terminal
-   closes; its output is kept (`devbox-deploy output`), and `devbox-deploy stop <run>` or
+   closes; its output is kept (`devbox-deploy output`; not that of an action the list
+   names `unkept`), and `devbox-deploy stop <run>` or
    Ctrl-C ends it. A stopped run is never a success, and a stopped apply counts as
    one use of its permission slip (it may have changed things already). A stop asks the command itself first
    and gives it five minutes (a deploy script may hold a lock on a server that it has to
@@ -694,6 +695,24 @@ action  example-web rollback apply deploy/release.sh rollback {env} {release} --
 A command is plain words, starts with a program name or a path inside the project, and is
 run without a shell. `{env}`, `{project}`, `{commit}` and any other `{name}` are filled in;
 `commit` defaults to the head of the branch and also selects the copy.
+
+An `unkept` line names read or plan actions whose own output is shown to whoever runs
+them and of which this command keeps no copy: `unkept example-web logs`. Every other
+run's output is kept in a root-owned file (`devbox deploy output <run>` reads it back),
+which is wrong for a command that prints what a service logged: that may say something
+of a customer.
+
+- What `devbox-deploy` itself says of such a run (who, which commit, the command and
+  the values it was given, how it ended) is kept as for any run, and the action log says
+  the output was not kept. So a value typed after the action's name is kept: do not put
+  a customer's name there.
+- There is no reading such output back. If the caller goes away, or reads too slowly to
+  keep up, the rest is shown to nobody; the run's file then says so.
+- It is this command's copy that is not made. Whoever ran the action has what they were
+  shown (an AI session's own record of the conversation, a file they sent it to), and
+  the action's own code can write where it likes in its work folder.
+- Never an apply: what a change printed is the record of it. Nor an action that is given
+  files of secrets: what it printed is how a value that slipped past the masking is found.
 
 ### The logins
 
