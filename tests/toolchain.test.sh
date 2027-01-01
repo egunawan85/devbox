@@ -104,7 +104,7 @@ way() { # $1 = extra conf lines, then env assignments and a command, run with bo
       case "${ADMIN_SSH_SHARE:-}" in *"-O check"*) [ -z "${ADMIN_OPEN_FAILS:-}" ] && return "${ADMIN_RC:-0}"; [ -f "$HOME/open" ]; return ;; esac
       if [ "${2:-}" = true ]; then
         [ -n "${ADMIN_OPEN_FAILS:-}" ] || return "${ADMIN_RC:-0}"
-        echo "LOGIN_TRY"; c=$(cat "$HOME/tries" 2>/dev/null || echo 0); c=$((c + 1)); echo "$c" > "$HOME/tries"
+        echo "LOGIN_TRY" >&2; c=$(cat "$HOME/tries" 2>/dev/null || echo 0); c=$((c + 1)); echo "$c" > "$HOME/tries"
         [ "$c" -gt "$ADMIN_OPEN_FAILS" ] || return 255
         : > "$HOME/open"; return 0
       fi
@@ -129,7 +129,8 @@ s=$(echo x | ADMIN_RC=255 BOX_ROOT_FIRST=1 way "$ADMINCONF" box_root 192.0.2.1);
 check "and never once the admin has been reached before" '[ $rc -ne 0 ] && ! has "$s" "LOGIN_WAY"'
 rm -rf "$H/.config/devbox-state" "$H/tries" "$H/open"
 s=$(echo x | ADMIN_OPEN_FAILS=2 way "$ADMINCONF" box_root 192.0.2.1); rc=$?
-check "a touch that comes too late is asked for again, and the script is sent once, after the login" '[ $rc -eq 0 ] && [ "$(printf "%s\n" "$s" | grep -c LOGIN_TRY)" = 3 ] && [ "$(printf "%s\n" "$s" | grep -c ADMIN_WAY)" = 1 ] && has "$s" "try 3 of 3"' "$s"
+check "a touch that comes too late is asked for again, and the script is sent once, after the login" '[ $rc -eq 0 ] && [ "$(printf "%s\n" "$s" | grep -c LOGIN_TRY)" = 3 ] && [ "$(printf "%s\n" "$s" | grep -c ADMIN_WAY)" = 1 ] && has "$s" "try 3 of 3" && [ "$(printf "%s\n" "$s" | grep -n "LOGIN_TRY\|ADMIN_WAY" | tail -1 | grep -c ADMIN_WAY)" = 1 ]' "$s"
+: > "$H/open"
 s=$(echo x | ADMIN_OPEN_FAILS=0 way "$ADMINCONF" box_root 192.0.2.1); rc=$?
 check "while a connection of the run is open the key is not asked for again" '[ $rc -eq 0 ] && ! has "$s" "LOGIN_TRY" && ! has "$s" "security key"' "$s"
 rm -f "$H/open" "$H/tries"
@@ -138,6 +139,29 @@ check "once it has closed within one command, it says plainly that the key is wa
 rm -f "$H/open" "$H/tries"
 s=$(echo x | ADMIN_OPEN_FAILS=9 way "$ADMINCONF" box_root 192.0.2.1); rc=$?
 check "after three tries it gives up, with nothing run on the box and the login user not used" '[ $rc -ne 0 ] && [ "$(printf "%s\n" "$s" | grep -c LOGIN_TRY)" = 3 ] && ! has "$s" "ADMIN_WAY" && ! has "$s" "LOGIN_WAY" && has "$s" "Nothing was run there"' "$s"
+rm -rf "$H/.config/devbox-state" "$H/tries" "$H/open"
+s=$(echo x | ADMIN_OPEN_FAILS=0 ADMIN_RC=255 way "$ADMINCONF" box_root 192.0.2.1); rc=$?
+check "a script that fails after a good login is a failure, and the login user is not used" '[ $rc -ne 0 ] && has "$s" "ADMIN_WAY" && ! has "$s" "LOGIN_WAY"' "$s"
+check "and the good login is remembered, though the script failed" '[ -f "$H/.config/devbox-state/example/admin.192.0.2.1" ]'
+rm -f "$H/tries" "$H/open"
+s=$(echo x | ADMIN_RC=255 BOX_ROOT_FIRST=1 way "$ADMINCONF" box_root 192.0.2.1); rc=$?
+check "so a first-install caller that comes later does not take a failed login for no admin yet" '[ $rc -ne 0 ] && ! has "$s" "LOGIN_WAY"' "$s"
+rm -rf "$H/.config/devbox-state"
+mkdir -p "$H/.config/devbox-state/example"; : > "$H/.config/devbox-state/example/admin.192.0.2.1"; rm -f "$H/tries" "$H/open"
+s=$(echo x | ADMIN_OPEN_FAILS=0 ADMIN_RC=255 BOX_ROOT_FIRST=1 way "$ADMINCONF" box_root 192.0.2.1); rc=$?
+check "nor for a first-install caller, once the admin has been reached before" '[ $rc -ne 0 ] && has "$s" "ADMIN_WAY" && ! has "$s" "LOGIN_WAY"' "$s"
+rm -rf "$H/.config/devbox-state" "$H/tries" "$H/open"
+s=$(echo x | ADMIN_OPEN_FAILS=9 way "$ADMINCONF
+ADMIN_KEY_PIN=1" box_root 192.0.2.1); rc=$?
+check "a key with a PIN is tried once, not three times" '[ $rc -ne 0 ] && [ "$(printf "%s\n" "$s" | grep -c LOGIN_TRY)" = 1 ]' "$s"
+rm -f "$H/.ssh/id_admin"
+s=$(echo x | way "$ADMINCONF" bash -c "true"); :
+s=$(HOME="$H" DEVBOX_CONF="$CONF" DEVBOX_PROFILE=example SCRIPT_DIR="$ROOT/deploy" bash -c '
+    set -euo pipefail
+    for l in common setup secretsdir vaultlock vaulthelper lockout loginlock; do . "$SCRIPT_DIR/lib/$l.sh"; done
+    DEVBOX_PROFILE=example; CONF=$DEVBOX_CONF; load_conf
+    echo x | box_root 192.0.2.1' 2>&1); rc=$?
+check "what stops the login before it starts (no key file here) is said, not swallowed" '[ $rc -ne 0 ] && { has "$s" "no admin key files found" || has "$s" "can use a security key"; }' "$s"
 rm -rf "$H/.config/devbox-state" "$H/tries" "$H/open"; mkdir -p "$H/.config/devbox-state/example"
 VCONF="$ADMINCONF
 VAULT_ADMIN_PUBKEY_FILE=\"$H/.ssh/id_admin.pub\""

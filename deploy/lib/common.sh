@@ -590,7 +590,7 @@ box_fact_unset() { rm -f "$(box_fact_file "$1" "$2")"; }
 #   - DEVBOX_ROOT_VIA_LOGIN=1 forces the login user's way, for a box whose login user
 #     still has sudo. Never set it for a box that has been locked out.
 box_root() {
-  local host=$1 script rc said share n
+  local host=$1 script rc said share n tries
   if ! admin_enabled || [ "${DEVBOX_ROOT_VIA_LOGIN:-}" = 1 ]; then
     ssh_box "$host" 'sudo bash -s'
     return
@@ -605,14 +605,21 @@ box_root() {
   if [ "${BOX_ROOT_FIRST:-}" = 1 ] && ! box_fact admin "$host"; then
     # A first install: the admin may not exist yet, and a refusal sends this through the
     # login user below. One try, as it ever was.
-    [ -n "$(find "$said" -mmin -10 2>/dev/null)" ] || log "root on $host goes through '$ADMIN_USER' — have a security key plugged in, and touch it when it blinks"
+    # It says so whenever no connection of the run is open, since the key then blinks.
+    if ! ( ADMIN_SSH_SHARE="$share -O check" admin_ssh "$host" </dev/null >/dev/null 2>&1 ); then
+      log "root on $host goes through '$ADMIN_USER' — have a security key plugged in, and touch it when it blinks"
+      [ ! -t 2 ] || printf '\a' >&2
+    fi
     : >"$said" 2>/dev/null || true
-  elif ! ADMIN_SSH_SHARE="$share -O check" admin_ssh "$host" </dev/null >/dev/null 2>&1; then
+  elif ! ( ADMIN_SSH_SHARE="$share -O check" admin_ssh "$host" </dev/null >/dev/null 2>&1 ); then
+    # (The question is asked in a subshell: what admin_ssh itself refuses, a missing key
+    # file or ssh, is then said aloud by the login below, not lost with this one's words.)
     # No connection of this run is open (the first call, or the last one closed while
     # something else took its time): the key is asked for now. The login is made apart
     # from the script, so that a touch that came too late is asked for again without the
     # script being sent twice. It says so each time, since the key blinks without a word.
-    n=1
+    # With a PIN on the key there is one try: three wrong ones in a row block the key.
+    n=1; tries=3; [ "${ADMIN_KEY_PIN:-0}" != 1 ] || tries=1
     while :; do
       if [ "$n" = 1 ] && [ -z "$(find "$said" -mmin -10 2>/dev/null)" ]; then
         log "root on $host goes through '$ADMIN_USER' — have a security key plugged in, and touch it when it blinks"
@@ -621,13 +628,16 @@ box_root() {
       fi
       : >"$said" 2>/dev/null || true
       [ ! -t 2 ] || printf '\a' >&2
-      if ADMIN_SSH_SHARE="$share" admin_ssh "$host" true </dev/null; then break; fi
-      if [ "$n" -ge 3 ]; then
-        warn "'$ADMIN_USER' could not log in to $host in three tries: is the security key plugged in? Nothing was run there"
+      # A login that goes through is this machine's proof that the admin works on that
+      # box: recorded at once, so that no later first-install call can take a missed touch
+      # for "no admin yet" and go through the login user.
+      if ADMIN_SSH_SHARE="$share" admin_ssh "$host" true </dev/null >/dev/null; then box_fact_set admin "$host"; break; fi
+      if [ "$n" -ge "$tries" ]; then
+        warn "'$ADMIN_USER' could not log in to $host (ssh's own reason is above; a touch that came too late reads 'invalid format'). Nothing was run there"
         return 255
       fi
       n=$((n + 1))
-      log ">>> no touch in time (ssh may call that 'invalid format'), or the key is not plugged in: touch it now — try $n of 3"
+      log ">>> that login did not go through (ssh's reason is above). If the key was blinking and not touched in time, touch it now — try $n of $tries"
     done
   fi
   rc=0
@@ -638,7 +648,8 @@ box_root() {
     printf '%s\n' "$script" | ssh_box "$host" 'sudo bash -s'
     return
   fi
-  [ "$rc" != 0 ] || box_fact_set admin "$host"
+  # Any answer but ssh's own failure (255) came from the box, as the admin.
+  [ "$rc" = 255 ] || box_fact_set admin "$host"
   return "$rc"
 }
 

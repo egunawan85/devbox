@@ -422,7 +422,7 @@ login user's own sudo.
 | Console recovery is proven | `devbox admin check --console-ok` |
 | The vault is locked and `devbox-vault` installed | `devbox configure --admin`, `devbox vault migrate` |
 | Root runs no file the login user can edit | it scans root's PATH, system units, cron and sudo rules, and lists what it finds |
-| Every project deploys through the locked deploy command | you say so: `--deploys-confirmed`. **That command is not built yet.** |
+| Every project deploys through the locked deploy command | each one proven through `devbox deploy` (a read action, a deploy, and its secrets if it has any); then you say so: `--deploys-confirmed` |
 | Tests run without the docker group | `devbox setup` offers it (it sets `DOCKER_DEFAULT=rootless` in the profile and runs `devbox toolchain`); run each project's tests; then you say so: `--tests-without-docker` |
 | The box reaches its repository without your forwarded agent | give the box's own key read access to the repository (a deploy key), or `--keep-agent-forwarding` |
 
@@ -449,7 +449,8 @@ the lock-out until it is moved:
 | `devbox toolchain` (Docker, Playwright libraries, AppArmor profile) | root | goes in as the admin (a touch) |
 | Appliance layout and idle monitor (`lin-test` profiles) | the login user's sudo | not affected: those boxes are not locked out |
 | Tests that start containers | the docker group | work on the login user's own rootless daemon (`DOCKER_DEFAULT=rootless`); a test that needs a privileged port or the host's own network does not |
-| Deployments run from the box | the login user's sudo, docker, linked secret files | **fail** until the locked deploy command exists |
+| Deployments run from the box | the login user's sudo, docker, linked secret files | go through `devbox-deploy`, with that project's own logins; one run by hand with the login user's own sign-ins fails |
+| Anything else a session did with the login user's own cloud sign-in, server key or linked secret file (setting a server up, a restart, reading logs, a project's own admin commands) | those sign-ins and files | **stops**: each becomes an action in the deploy list, or a job you run from your machine |
 | `devbox ssh`, the repo pull in configure | agent forwarding | work without forwarding once the box has its own read access to the repository |
 
 **Not covered, and worth knowing**
