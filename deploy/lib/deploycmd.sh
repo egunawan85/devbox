@@ -475,6 +475,18 @@ deploy_azure_apply() { # project env level certfile [prune]
     } >&2
     return 4
   fi
+  # The app is made by `az ad`, which works in the directory of az's CURRENT subscription,
+  # whatever --subscription says elsewhere. With that on another directory the app would be
+  # made there, where this subscription cannot give it anything.
+  is=$(az account show --query tenantId -o tsv 2>/dev/null | tr -d '\r') || is=
+  if [ "$is" != "$tenant" ]; then
+    {
+      echo "az on this machine is working in another directory (tenant ${is:-unknown}) than the one subscription $sub is in ($tenant)."
+      echo "Switch to it, then run this same command again — the key on the box is kept:"
+      echo "  az account set --subscription $sub"
+    } >&2
+    return 4
+  fi
   name="devbox-deploy-$project-$env-$level"
   app=$(az ad app list --display-name "$name" --query '[0].appId' -o tsv | tr -d '\r')
   if [ -z "$app" ]; then   # made when the logins were called read and full: it takes the new name
