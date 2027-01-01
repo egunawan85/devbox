@@ -36,6 +36,10 @@ src = src.replace('ALLOW_DIR = "/run/devbox-vault/allow"', 'ALLOW_DIR = %r' % os
 src = src.replace('RULES = "/etc/devbox/vault-rules"', 'RULES = %r' % os.path.join(scratch, "rules"))
 os.mkdir(os.path.join(scratch, "shm"))
 src = src.replace('SHM = "/dev/shm"', 'SHM = %r' % os.path.join(scratch, "shm"))
+# No cgroups here: only root may make one, and these checks are not root. (On a Linux
+# machine the real place is there, and a run that cannot make its cgroup runs nothing.)
+assert 'CGROOT = "/sys/fs/cgroup"' in src
+src = src.replace('CGROOT = "/sys/fs/cgroup"', 'CGROOT = %r' % os.path.join(scratch, "no-cgroups"))
 g = {"__name__": "helper"}
 exec(compile(src, "devbox-vault", "exec"), g)
 g["boot_id"] = lambda: "boot-1"
@@ -343,6 +347,8 @@ src = open(os.environ["SRC"]).read()
 src = src.replace('CONF = "/etc/devbox/vault-helper.json"', 'CONF = %r' % (d + "/helper.json"))
 src = src.replace('ALLOW_DIR = "/run/devbox-vault/allow"', 'ALLOW_DIR = %r' % (d + "/allow"))
 src = src.replace('SHM = "/dev/shm"', 'SHM = %r' % (d + "/shm"))
+assert 'CGROOT = "/sys/fs/cgroup"' in src
+src = src.replace('CGROOT = "/sys/fs/cgroup"', 'CGROOT = %r' % (d + "/no-cgroups"))      # as above: these checks are not root
 g = {"__name__": "helper"}
 exec(compile(src, "devbox-vault", "exec"), g)
 g["boot_id"] = lambda: "boot-1"
