@@ -240,6 +240,47 @@ Where it is present:
 - A project that is not in the list is deployed the way its
   own instructions say.
 
+## Working on a locked-down devbox
+
+Some machines I work on are locked down: the login user has
+no sudo and no access to the system's Docker, and a project's
+secret files (`.env` and the like) are no longer linked into
+its folder. Check with `sudo -n true`: where that fails and
+`command -v devbox-vault` succeeds, this section applies.
+
+- **A missing `.env` or other secret file is expected, not a
+  fault.** Do not recreate it, copy it from elsewhere, or ask
+  me to paste values. Stored settings are reached with
+  `devbox-vault`:
+  - `devbox-vault check` lists the entries;
+    `devbox-vault check <entry>` says which keys are set and
+    well-formed. Neither needs my permission.
+  - `devbox-vault run <entry> [KEY...] -- <command>` runs a
+    command with the values in its environment (a whole-file
+    entry is at `$DEVBOX_SECRET_FILE`). It works only while I
+    have allowed that entry. When it refuses, tell me the
+    entry and the keys the command needs and for how long; I
+    allow it from my machine. Ask for the fewest keys and the
+    shortest time that does the job.
+  - Never print, save or send a value a command was given.
+- **No sudo.** Do not look for a way around it. If a step
+  needs root (a system package, a service, a file outside the
+  home folder), stop and tell me the exact command; I run it.
+- **Docker is the login user's own daemon** (`DOCKER_HOST` is
+  set in every login shell). Never `sudo docker`, and never
+  name the system socket. A test that only works on the
+  system daemon is a finding to report.
+- **Production is reached only through `devbox-deploy`**
+  (above): deploys, and also status, logs, restarts and
+  backups where the list has them. Looking needs a permission
+  from me that covers looking only; a change needs one that
+  names it. Do not use an SSH key, a cloud sign-in or a token
+  that happens to be on the machine to reach a project's
+  server or its cloud account directly.
+- If a task cannot be done within these limits, say which
+  limit is in the way and what would be needed. Do not
+  retry another route.
+
 ## Scratch work
 
 All scratch, verification, and throwaway files go in `./tmp/`
