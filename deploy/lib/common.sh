@@ -283,6 +283,13 @@ cmd_down() {
     ans=$(read_typed); case "$ans" in y|Y|yes) ;; *) die "aborted" ;; esac
   fi
   prov_destroy "$ip"
+  # What this machine noted of that box (its admin was reached, its vault is locked) is
+  # kept: a destroy that failed is not told apart from one that went through, and for a
+  # box that is still there those notes are what keeps root work and the vault's key from
+  # the login user. They are in the way only when a new box takes the same address.
+  if [ -n "$ip" ] && { box_fact admin "$ip" || box_fact vault-locked "$ip"; }; then
+    log "this machine still notes what it knew of $ip (its admin was reached, or its vault locked). If a new box ever takes that address, remove: $(dirname "$(box_fact_file admin "$ip")")/*.$ip"
+  fi
 }
 
 # ---- preflight (operator-side prerequisites) --------------------------------

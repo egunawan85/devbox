@@ -325,9 +325,13 @@ lockout_cmd() {
     answer=$(read_typed)
     [ "$answer" = "$DROPLET_NAME" ] || die "not done"
   fi
-  log "going in as '$ADMIN_USER' — have a security key plugged in, and touch it when it blinks"
-  lockout_script "$mode" | admin_ssh "$host" 'sudo bash -s' || return 1
+  # As the admin and no other way, whatever the environment says: the login user's sudo is
+  # what this takes away, or gives back. box_root asks for the key in plain words, and
+  # again when a touch came too late, without sending the script a second time.
+  lockout_script "$mode" | DEVBOX_ROOT_VIA_LOGIN= BOX_ROOT_FIRST= box_root "$host" || return 1
   # From here this machine never asks the box's login user which way root work goes, or
   # whether the vault is locked (common.sh, box_root; vaultlock.sh, vault_box_locked).
+  # (box_root has noted already that the admin was reached, on an undo and a check too:
+  # that is true of each, and nothing is the weaker for it. The vault is another matter.)
   if [ "$mode" != undo ]; then box_fact_set admin "$host"; box_fact_set vault-locked "$host"; fi
 }

@@ -184,7 +184,33 @@ VAULT_ADMIN_PUBKEY_FILE=\"$H/.ssh/id_admin.pub\""
 : > "$H/.config/devbox-state/example/vault-locked.192.0.2.1"
 s=$(LOGIN_RC=1 way "$VCONF" vault_box_locked 192.0.2.1); rc=$?
 check "a vault this machine has seen locked is locked, whatever the box says now" '[ $rc -eq 0 ] && ! has "$s" "LOGIN_WAY"'
-rm -rf "$H/.config/devbox-state"
+rm -rf "$H/.config/devbox-state" "$H/tries" "$H/open"
+# The lock-out takes the login user's sudo away, so it never goes through it; and it asks
+# for the key as box_root does.
+LOCKFN=lockout_cmd
+s=$(DEVBOX_ROOT_VIA_LOGIN=1 BOX_ROOT_FIRST=1 ADMIN_OPEN_FAILS=1 way "$ADMINCONF" "$LOCKFN" 192.0.2.1 --check); rc=$?
+check "the lock-out goes through the admin even when told to use the login user" '[ $rc -eq 0 ] && has "$s" "ADMIN_WAY" && ! has "$s" "LOGIN_WAY"' "$s"
+check "a touch that came too late is asked for again, and its script is sent once" '[ "$(printf "%s\n" "$s" | grep -c LOGIN_TRY)" = 2 ] && [ "$(printf "%s\n" "$s" | grep -c ADMIN_WAY)" = 1 ]' "$s"
+rm -rf "$H/.config/devbox-state" "$H/tries" "$H/open"
+# (A first install would go through the login user when the admin cannot log in. Not this.)
+s=$(DEVBOX_ROOT_VIA_LOGIN=1 BOX_ROOT_FIRST=1 ADMIN_OPEN_FAILS=9 way "$ADMINCONF" "$LOCKFN" 192.0.2.1 --check); rc=$?
+check "with no touch at all it fails, and still never asks the login user" '[ $rc -ne 0 ] && ! has "$s" "LOGIN_WAY" && ! has "$s" "ADMIN_WAY"' "rc=$rc $s"
+rm -rf "$H/.config/devbox-state" "$H/tries" "$H/open"
+s=$(BOX_ROOT_FIRST=1 ADMIN_OPEN_FAILS=0 ADMIN_RC=3 way "$ADMINCONF" "$LOCKFN" 192.0.2.1 --check); rc=$?
+check "a lock-out script that fails on the box fails here, sent once, and not through the login user" '[ $rc -ne 0 ] && [ "$(printf "%s\n" "$s" | grep -c ADMIN_WAY)" = 1 ] && ! has "$s" "LOGIN_WAY"' "rc=$rc $s"
+# Destroying a box leaves this machine's notes of it: a destroy that failed looks the same
+# as one that worked, and for a box that is still there the notes are what protects it.
+mkdir -p "$H/.config/devbox-state/example"; : > "$H/.config/devbox-state/example/admin.192.0.2.1"; : > "$H/.config/devbox-state/example/vault-locked.192.0.2.1"
+s=$(way "$ADMINCONF" bash -c 'true'); :   # only for what it does first: it writes the profile with an admin in it
+s=$(HOME="$H" DEVBOX_CONF="$CONF" DEVBOX_PROFILE=example SCRIPT_DIR="$ROOT/deploy" bash -c '
+    set -euo pipefail
+    for l in common setup secretsdir vaultlock vaulthelper lockout loginlock; do . "$SCRIPT_DIR/lib/$l.sh"; done
+    DEVBOX_PROFILE=example; CONF=$DEVBOX_CONF; load_conf; load_conf() { :; }
+    prov_ready() { :; }; prov_ip() { echo 192.0.2.1; }; prov_destroy() { echo "DESTROYED $1"; }
+    cmd_down --yes' 2>&1); rc=$?
+check "destroying a box keeps what this machine noted of it, and says where that is" \
+  '[ $rc -eq 0 ] && has "$s" "DESTROYED 192.0.2.1" && has "$s" "still notes" && [ -f "$H/.config/devbox-state/example/admin.192.0.2.1" ] && [ -f "$H/.config/devbox-state/example/vault-locked.192.0.2.1" ]' "$s"
+rm -rf "$H/.config/devbox-state" "$H/tries" "$H/open"
 
 echo
 echo "toolchain: $pass passed, $fail failed"

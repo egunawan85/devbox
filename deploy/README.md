@@ -262,8 +262,12 @@ for one touch.) The one time it goes through `eddyg` is the first install, which
 `ghost` is created: only while your machine has never reached the box as `ghost`, and
 only for the two scripts that carry no secrets. What your machine has learnt about a box
 (that it reached it as the admin, that its vault is locked) is kept in
-`~/.config/devbox-state/<profile>/`. `DEVBOX_ROOT_VIA_LOGIN=1` forces `eddyg`'s way, for
+`~/.config/devbox-state/<profile>/`. `devbox down` leaves those notes (it says so): a
+destroy that failed looks the same as one that worked, and the notes protect a box that is
+still there. Remove them by hand only when a new box takes the same address.
+`DEVBOX_ROOT_VIA_LOGIN=1` forces `eddyg`'s way, for
 a box whose login user still has sudo; never set it for a box that has been locked out.
+(`devbox admin lockout` ignores it: the lock-out and its undo go through `ghost` alone.)
 It ends by recording its own fingerprint in `/etc/devbox/admin-configure.sha256`. Plain
 `devbox configure` compares that with what it would send now and tells you to run
 `devbox admin configure` only when the box is behind — so you are not asked for the key

@@ -355,11 +355,64 @@ def slip_what(a):
     return w if a.get("commit") == a["tip"] else "%s, with the branch at %s" % (w, a["tip"][:12])
 
 
+def slip_word(a):
+    """An action's name as `devbox deploy allow` takes it: one that reads as a commit or a time is said to be an action."""
+    return "action=" + a if re.match(r"^([0-9a-f]{7,40}|[0-9]+[smh])$", a) else a
+
+
 def slip_hint(p, env, action, level, takes_commit):
     """What to add to `devbox deploy allow <project> <env>` for a slip that covers this."""
     if any(x[0] == env and x[1] == action for x in p["vaultfiles"]):
-        return " " + action
-    return "" if takes_commit or level == "plan" else " " + action
+        return " " + slip_word(action)
+    if takes_commit:
+        return ""
+    if level != "plan":
+        return " " + slip_word(action)
+    # A plan is covered by any live slip of its env: the commit's, where one can be made,
+    # and otherwise one that names an action.
+    takes, names = slip_names(p, env)
+    return "" if takes or not names else " <%s>" % " | ".join(slip_word(a) for a in names)
+
+
+def slip_names(p, env):
+    """What a slip for this env can be for -> (does an action that needs a slip take a
+    commit, the actions a slip names itself: those that take no commit, and change things
+    or are given files of secrets). An action that only reads needs no slip, whatever it takes."""
+    acts, given = p["actions"], vault_actions(p, env)
+    return (any(lv != "read" and "commit" in places(w) for lv, w in acts.values()),
+            sorted(a for a, (lv, w) in acts.items() if lv != "read" and "commit" not in places(w) and (lv == "apply" or a in given)))
+
+
+def slip_to_type(project, env, p):
+    """The line(s) to type for a slip of this env, for a refusal to end on; "" when the list gives it none."""
+    takes, names = slip_names(p, env)
+    ways = []
+    if takes:
+        ways.append("devbox deploy allow %s %s   (the newest commit: it covers every action that takes one)" % (project, env))
+    if names:
+        ways.append("devbox deploy allow %s %s <%s>" % (project, env, " | ".join(slip_word(a) for a in names)))
+    return "Type: " + "   or: ".join(ways) if ways else ""
+
+
+def slip_refusal(project, env, p, kind, val):
+    """Why no slip of this kind is made for this project and env, or None when one is.
+    The operator's machine asks the same of its copy of the list before the touch
+    (lib/deploycmd.sh, deploy_allow, from the `slips` rows below)."""
+    acts = p["actions"]
+    takes, names = slip_names(p, env)
+    to_type = slip_to_type(project, env, p) or "The list gives %s %s nothing a slip could be for." % (project, env)
+    if kind == "commit":
+        return None if takes else "%s has no action that takes a commit and needs a slip -- name the action instead. %s" % (project, to_type)
+    if val not in acts:
+        return "not in the deploy list: %s %s   (see: devbox-deploy list)" % (project, val[:64])
+    level, words = acts[val]
+    if level == "read":
+        return "'%s' only reads, and needs no slip" % val
+    if "commit" in places(words):
+        return "'%s' takes a commit: a slip for it names the commit, not the action. Type: devbox deploy allow %s %s" % (val, project, env)
+    if val not in names:
+        return "'%s' is a plan and changes nothing, so no slip names it: a slip for a change covers it. %s" % (val, to_type)
+    return None
 
 
 def vault_actions(p, env):
@@ -604,18 +657,11 @@ def op_allow(actor, args):
     if P[project]["envs"][env] != "touch":
         print("note: %s %s is an open env -- it needs no slip" % (project, env))
     acts = P[project]["actions"]
-    if kind == "commit":
-        if not COMMIT.match(val):
-            die("a commit is named by its full id (40 characters)")
-        if not any("commit" in places(w) for _, w in acts.values()):
-            die("%s has no action that takes a commit -- name the action instead" % project, 1)
-    else:
-        if val not in acts:
-            die("not in the deploy list: %s %s   (see: devbox-deploy list)" % (project, val[:64]), 1)
-        if "commit" in places(acts[val][1]):
-            die("'%s' takes a commit: a slip for it names the commit, not the action" % val, 1)
-        if acts[val][0] != "apply" and val not in vault_actions(P[project], env):
-            die("'%s' changes nothing: any live slip for %s %s covers it" % (val, project, env), 1)
+    if kind == "commit" and not COMMIT.match(val):
+        die("a commit is named by its full id (40 characters)")
+    why = slip_refusal(project, env, P[project], kind, val)
+    if why:
+        die(why, 1)
     # A new slip takes the place of an older one of its kind: they do not add up. (One a
     # run is holding now is not in the folder: slip_back sees this newer one and does
     # not put it back.)
@@ -1469,23 +1515,45 @@ def main():
     # Validate a list file, change nothing: for the operator's machine and the installer,
     # which run a copy of this file. Never as the installed command: through the sudo rule
     # it would open a file of the caller's choosing as root.
-    if cmd in ("check-list", "users", "azure", "extras") and os.path.realpath(sys.argv[0]) != SELF and len(args) == 2:
+    if cmd in ("check-list", "users", "azure", "extras", "slips", "all") and os.path.realpath(sys.argv[0]) != SELF and len(args) == 2:
         with open(args[1]) as f:
             P, errs = parse_list(f.read())
         for e in errs:
             sys.stderr.write("%s: %s\n" % (args[1], e))
-        if cmd == "extras" and not errs:
+        # What each word prints, a line each. `all` prints every one of them, each line after
+        # the word it belongs to and a tab: one reading of the list for a whole command.
+        out = {"extras": [], "azure": [], "slips": [], "users": []}
+        if not errs:
             for name in sorted(P):
                 for kind in ("github", "azure", "settings"):
                     for row in P[name][kind]:
-                        print("\t".join((kind, name) + tuple(row)))
-        if cmd == "azure" and not errs:
-            for name in sorted(P):
+                        out["extras"].append("\t".join((kind, name) + tuple(row)))
                 for env, level, role, scope in P[name]["azure"]:
-                    print("\t".join((name, env, level, role, scope)))
-        if cmd == "users" and not errs:
+                    out["azure"].append("\t".join((name, env, level, role, scope)))
+                # what a slip can name: "<project> <env> commit", "<project> <env> action <name>",
+                # "<project> <env> takes <name>" for an action the commit's slip covers, and
+                # "<project> <env> covered <name> <read|plan>" for one no slip names
+                for env in sorted(P[name]["envs"]):
+                    takes, names = slip_names(P[name], env)
+                    if takes:
+                        out["slips"].append("%s %s commit" % (name, env))
+                    for a in names:
+                        out["slips"].append("%s %s action %s" % (name, env, a))
+                    for a, (lv, w) in sorted(P[name]["actions"].items()):
+                        if lv == "read":
+                            out["slips"].append("%s %s covered %s read" % (name, env, a))
+                        elif "commit" in places(w):
+                            out["slips"].append("%s %s takes %s" % (name, env, a))
+                        elif a not in names:
+                            out["slips"].append("%s %s covered %s %s" % (name, env, a, lv))
             for row in list_users(P):
-                print(" ".join(row))
+                out["users"].append(" ".join(row))
+            for kind in sorted(out):
+                if cmd == kind:
+                    print("\n".join(out[kind]), end="\n" if out[kind] else "")
+                elif cmd == "all":
+                    for line in out[kind]:
+                        print(kind + "\t" + line)
         return 1 if errs else 0
     login, op = load_conf()
     role, actor = who(login, op)

@@ -46,20 +46,42 @@ deploy_cred_root() { printf '%s' "${DEPLOY_CRED_DIR:-$DEVBOX_HOME/deploy-cred}";
 deploycmd_enabled() { vaulthelper_enabled && [ -f "$(deploy_list_file)" ]; }
 
 # The list, checked by the same code that reads it on the box.
+# deploy_ask check-list|users|azure|extras|slips — what the list's own reader
+# (box/devbox-deploy) says of the list. It is read once for a list as it stands (its path
+# and its bytes), and the answer kept in this shell and the copies of it that $(...)
+# makes; a list that does not pass is read, and complained of, each time it is asked.
+# Never taken from the environment: both are emptied when this file is read.
+DEPLOY_LIST_TAG=; DEPLOY_LIST_ALL=
+deploy_ask() {
+  local kind=$1 f tag
+  f=$(deploy_list_file)
+  tag="$f $({ cksum < "$f"; } 2>/dev/null)" || tag=
+  if [ -z "$tag" ] || [ "$DEPLOY_LIST_TAG" != "$tag" ]; then
+    DEPLOY_LIST_TAG=
+    DEPLOY_LIST_ALL=$(python3 -I "$SCRIPT_DIR/box/devbox-deploy" all "$f") || return 1
+    DEPLOY_LIST_TAG=$tag
+  fi
+  [ "$kind" = check-list ] || printf '%s\n' "$DEPLOY_LIST_ALL" | awk -v k="$kind" 'index($0, k "\t") == 1 { print substr($0, length(k) + 2) }'
+}
+# At the start of a command, in its own shell and not inside $(...): what is read here is
+# there for every call after it. Silent: the call that needs the list says what is wrong.
+deploy_list_prime() { deploy_ask check-list >/dev/null 2>&1 || true; }
+
 deploy_list() {
-  local f py="$SCRIPT_DIR/box/devbox-deploy"; f=$(deploy_list_file)
+  local f; f=$(deploy_list_file)
   command -v python3 >/dev/null 2>&1 || die "checking the deploy list needs python3 on this machine"
-  python3 -I "$py" check-list "$f" || return 1
+  deploy_ask check-list || return 1
   ! grep -qx 'DEVBOX_DEPLOY_LIST' "$f" || die "$f contains the line that ends its own copy"
   cat "$f"
 }
 
 deploycmd_box_script() {
   local list users py="$SCRIPT_DIR/box/devbox-deploy"
+  deploy_list_prime
   list=$(deploy_list) || die "invalid deploy list (see above)"
   [ -f "$py" ] || die "missing $py"
   ! grep -qx 'DEVBOX_DEPLOY_PY' "$py" || die "$py contains the line that ends its own copy"
-  users=$(python3 -I "$py" users "$(deploy_list_file)") || die "invalid deploy list (see above)"
+  users=$(deploy_ask users) || die "invalid deploy list (see above)"
   printf "LOGIN='%s'\nOP='%s'\nMOUNT='%s'\n" "$DEVBOX_USER" "$VAULTOP_USER" "$VAULT_MOUNT"
   printf "USERS=\$(cat <<'DEVBOX_DEPLOY_USERS'\n%s\nDEVBOX_DEPLOY_USERS\n)\n" "$users"
   printf "LIST=\$(cat <<'DEVBOX_DEPLOY_LIST'\n%s\nDEVBOX_DEPLOY_LIST\n)\n" "$list"
@@ -272,7 +294,8 @@ deploy_commit() { # url branch [commit]
 #   action (one that takes no commit, e.g. rollback) covers one run of it.
 #   time is 90s, 15m or 2h; default 2h, most 8h.
 deploy_allow() {
-  local project=${1:-} env=${2:-} t=2h secs n unit host until x commit= action= line url branch got tip subject id what csubject=
+  deploy_list_prime
+  local project=${1:-} env=${2:-} t=2h secs n unit host until x commit= action= line url branch got tip subject id what csubject= can names hint kind
   local usage="usage: $(basename "$0") deploy allow <project> <env> [commit | action] [time, e.g. 30m or 2h]"
   deploy_name_ok "$project" && deploy_name_ok "$env" || die "$usage"
   shift 2
@@ -289,13 +312,49 @@ deploy_allow() {
     else die "$usage"; fi
   done
   n=${t%[smh]}; unit=${t#"$n"}
+  # Digits and nothing else, and few of them, before any arithmetic: an argument with a
+  # line break in it passes the test above on one line alone.
+  case "$n" in ''|*[!0-9]*|??????*) die "$usage" ;; esac
+  n=$((10#$n))   # 08m is eight minutes, not a bad octal number
   case "$unit" in s) secs=$n ;; m) secs=$((n * 60)) ;; h) secs=$((n * 3600)) ;; esac
   [ "$secs" -ge 1 ] && [ "$secs" -le 28800 ] || die "allow: the time must be between 1 second and 8 hours"
   # What a run executes is the branch's own code, whichever commit it deploys: every slip
   # is for the branch as it is now, and is void once the branch moves.
-  line=$(deploy_list | awk -v p="$project" '$1 == "project" && $2 == p { print $3, ($4 == "" || $4 ~ /^#/ ? "main" : $4); exit }') || die "invalid deploy list (see above)"
+  line=$(deploy_list | awk -v p="$project" '$1 == "project" && ($2 "") == (p "") && !d { print $3, ($4 == "" || $4 ~ /^#/ ? "main" : $4); d = 1 }') || die "invalid deploy list (see above)"
   [ -n "$line" ] || die "allow: '$project' is not in the deploy list"
   url=${line% *}; branch=${line##* }
+  # What the box would refuse is refused here, before GitHub is asked anything and before
+  # the touch, and says what to type. (By this machine's list: a box with an older one
+  # may still refuse after the touch.) Names are compared whole and as they are written,
+  # with no pipe: a name may hold a dot, and a reader that stops early would break one.
+  can=$(deploy_ask slips | awk -v p="$project" -v e="$env" '($1 "") == (p "") && ($2 "") == (e "") { $1 = ""; $2 = ""; sub(/^  /, ""); print }') || die "invalid deploy list (see above)"
+  [ -n "$can" ] || die "allow: the deploy list has no '$env' for '$project'"
+  can=$'\n'"$can"$'\n'
+  # (A name that reads as a commit or a time is said to be an action: action=<name>.)
+  names=
+  while read -r kind n _; do
+    [ "$kind" = action ] || continue
+    ! printf '%s' "$n" | grep -Eq '^([0-9a-f]{7,40}|[0-9]+[smh])$' || n="action=$n"
+    names="${names:+$names | }$n"
+  done <<CAN
+$can
+CAN
+  hint=
+  case "$can" in *$'\ncommit\n'*) hint="$(basename "$0") deploy allow $project $env   (the newest commit: it covers every action that takes one)" ;; esac
+  [ -z "$names" ] || hint="${hint:+$hint
+  or: }$(basename "$0") deploy allow $project $env <$names>"
+  [ -n "$hint" ] && hint="Type: $hint" || hint="The list gives '$project' '$env' nothing a slip could be for."
+  if [ -n "$action" ]; then
+    case "$can" in
+      *$'\n'"action $action"$'\n'*) ;;
+      *$'\n'"covered $action read"$'\n'*) die "allow: '$action' only reads, and needs no slip. Nothing was asked of you. Run it: $(basename "$0") deploy $project $env $action   (with the values it takes, if any)" ;;
+      *$'\n'"takes $action"$'\n'*) die "allow: '$action' takes a commit, so its slip names the commit and not the action. Nothing was asked of you. Type: $(basename "$0") deploy allow $project $env" ;;
+      *$'\n'"covered $action plan"$'\n'*) die "allow: '$action' is a plan and changes nothing, so no slip names it: a slip for a change covers it. Nothing was asked of you. $hint" ;;
+      *) die "allow: '$action' is not an action of '$project' in the deploy list. Nothing was asked of you. $hint" ;;
+    esac
+  else
+    case "$can" in *$'\ncommit\n'*) ;; *) die "allow: no action of '$project' that needs a slip takes a commit, so a slip names the action. Nothing was asked of you. $hint" ;; esac
+  fi
   got=$(deploy_commit "$url" "$branch") \
     || die "allow: could not find the newest commit on $branch of $url from this machine (sign in with gh, or check that git can reach it)"
   tip=${got%% *}; subject=; [ "$got" = "$tip" ] || subject=${got#* }
@@ -353,6 +412,7 @@ deploy_cred_renamed() { # project env
 # devbox deploy credential <project> <env> <base|change> — deliver that login folder to the
 # box, readable by root alone. It travels inside the root script; never a command line.
 deploy_credential() {
+  deploy_list_prime
   local project=${1:-} env=${2:-} level=${3:-} dir host blob
   deploy_name_ok "$project" && deploy_name_ok "$env" || die "usage: $(basename "$0") deploy credential <project> <env> <base|change>"
   level=$(deploy_login "$level") || die "usage: $(basename "$0") deploy credential <project> <env> <base|change>"
@@ -458,9 +518,10 @@ EOF2
 # rights the list's `azure` lines give it -- each on one resource. Prints "<app> <tenant>
 # <subscription>" as its last line. Nothing here is secret.
 DEPLOY_PUSH_ROLE="Devbox Secrets Push"
+deploy_at_terminal() { [ -t 0 ]; }   # apart, so that the tests can answer for a terminal
 deploy_azure_apply() { # project env level certfile [prune]
   local project=$1 env=$2 level=$3 cert=$4 prune=${5:-0} rights sub tenant name was= app oid role scope have extra answer err n=0 want is back=
-  rights=$(python3 -I "$SCRIPT_DIR/box/devbox-deploy" azure "$(deploy_list_file)" | awk -F'\t' -v p="$project" -v e="$env" -v l="$level" '$1 == p && $2 == e && $3 == l { print $4 "\t" $5 }') || return 1
+  rights=$(deploy_ask azure | awk -F'\t' -v p="$project" -v e="$env" -v l="$level" '($1 "") == (p "") && ($2 "") == (e "") && ($3 "") == (l "") { print $4 "\t" $5 }') || return 1
   [ -n "$rights" ] || { log "the deploy list has no 'azure' lines for $project $env $level — Azure is left as it is (give it the public half above yourself, then: app=… tenant=…)"; return 3; }
   command -v az >/dev/null 2>&1 || { warn "az is not installed on this machine — Azure is left as it is"; return 3; }
   sub=$(printf '%s\n' "$rights" | awk -F'\t' '{ split($2, a, "/"); print a[3] }' | sort -u)
@@ -510,7 +571,7 @@ deploy_azure_apply() { # project env level certfile [prune]
       || echo "  ('$DEPLOY_PUSH_ROLE' reads a vault's secrets and sets them, a new value over an old one included; it cannot delete one. It is made in the subscription if it is not there yet)"
     printf "Go on? Type yes: "
   } >&2
-  [ -t 0 ] || die "azure-key: changing Azure is confirmed at a terminal"
+  deploy_at_terminal || die "azure-key: changing Azure is confirmed at a terminal"
   answer=$(read_typed)
   [ "$answer" = yes ] || die "not done — Azure is as it was"
   if [ -z "$app" ]; then
@@ -568,6 +629,7 @@ EOF2
 }
 
 deploy_azure_key() {
+  deploy_list_prime
   local project=${1:-} env=${2:-} level=${3:-} renew=0 prune=0 app= tenant= sub= days=3650 a out cert ids rc
   local use="usage: $(basename "$0") deploy azure-key <project> <env> <base|change> [renew] [prune] [days=<n>] [app=<id> tenant=<id> [subscription=<id>]]"
   deploy_name_ok "$project" && deploy_name_ok "$env" || die "$use"
@@ -616,6 +678,7 @@ deploy_azure_key() {
 # pushes its records needs that). The project's line in the list must give the
 # repository as git@github.com:<owner>/<name>.git.
 deploy_github_key() {
+  deploy_list_prime
   local project=${1:-} env=${2:-} level=${3:-} renew=0 write=0 a host url repo out pub title was ids id have answer
   local use="usage: $(basename "$0") deploy github-key <project> <env> <base|change> [write] [renew]"
   deploy_name_ok "$project" && deploy_name_ok "$env" || die "$use"
@@ -623,7 +686,7 @@ deploy_github_key() {
   shift 3
   for a in "$@"; do case "$a" in renew) renew=1 ;; write) write=1 ;; *) die "$use" ;; esac; done
   deploy_list >/dev/null || die "invalid deploy list (see above)"
-  url=$(awk -v p="$project" '$1 == "project" && $2 == p { print $3 }' "$(deploy_list_file)")
+  url=$(awk -v p="$project" '$1 == "project" && ($2 "") == (p "") { print $3 }' "$(deploy_list_file)")
   case "$url" in
     git@github.com:*/*.git) repo=${url#git@github.com:}; repo=${repo%.git} ;;
     '') die "github-key: $project is not in the deploy list" ;;
@@ -681,6 +744,7 @@ EOF2
 # run knows the server it reaches is the one seen today (compare the printed fingerprint
 # with the server's, once).
 deploy_ssh_key() {
+  deploy_list_prime
   local project=${1:-} env=${2:-} level=${3:-} renew=0 hosts= a host
   local use="usage: $(basename "$0") deploy ssh-key <project> <env> <base|change> [renew] [host=<server>[:port] ...]"
   deploy_name_ok "$project" && deploy_name_ok "$env" || die "$use"
@@ -744,7 +808,7 @@ EOF2
 _DEPLOY_AZ_HERE=0
 deploy_az_begin() { # project env
   local sub
-  python3 -I "$SCRIPT_DIR/box/devbox-deploy" azure "$(deploy_list_file)" 2>/dev/null | awk -F'\t' -v p="$1" -v e="$2" '$1 == p && $2 == e { f = 1 } END { exit !f }' || return 0
+  deploy_ask azure 2>/dev/null | awk -F'\t' -v p="$1" -v e="$2" '($1 "") == (p "") && ($2 "") == (e "") { f = 1 } END { exit !f }' || return 0
   command -v az >/dev/null 2>&1 || return 0
   if az account get-access-token --query expiresOn -o tsv >/dev/null 2>&1; then
     log "az is signed in on this machine already: setup leaves it signed in"
@@ -763,8 +827,8 @@ deploy_az_begin() { # project env
   # (And no focus codes from the terminal in az's prompts, after the trip to the browser.)
   [ ! -t 2 ] || printf '\033[?1004l' >&2
   AZURE_CORE_LOGIN_EXPERIENCE_V2=off az login --output none || { deploy_az_end; die "setup: the Azure sign-in did not go through"; }
-  sub=$(python3 -I "$SCRIPT_DIR/box/devbox-deploy" azure "$(deploy_list_file)" 2>/dev/null \
-        | awk -F'\t' -v p="$1" -v e="$2" '$1 == p && $2 == e { split($5, a, "/"); print a[3]; exit }')
+  sub=$(deploy_ask azure 2>/dev/null \
+        | awk -F'\t' -v p="$1" -v e="$2" '($1 "") == (p "") && ($2 "") == (e "") && !d { split($5, a, "/"); print a[3]; d = 1 }')
   [ -z "$sub" ] || az account set --subscription "$sub" >/dev/null 2>&1 \
     || warn "this sign-in does not see subscription $sub (the Azure step will say more)"
 }
@@ -873,7 +937,7 @@ deploy_keep_lines() {
 # for letter: a slip in a name (or in its capitals, on a disk that does not tell them
 # apart) must not reach another's folders here or on the box.
 deploy_listed() {
-  python3 -I "$SCRIPT_DIR/box/devbox-deploy" users "$(deploy_list_file)" | awk -v p="$1" -v e="$2" '$2 == p && $3 == e { f = 1 } END { exit !f }' \
+  deploy_ask users | awk -v p="$1" -v e="$2" '($2 "") == (p "") && ($3 "") == (e "") { f = 1 } END { exit !f }' \
     || die "the deploy list has no env '$2' for a project '$1' (names are matched exactly). To take away what was delivered for one the list no longer has: put its env line back, run 'deploy setup $1 $2 prune', then take the line out again"
 }
 
@@ -882,9 +946,9 @@ deploy_listed() {
 # be read: a list that does not pass is never taken for one with no settings lines.
 deploy_settings_rows() {
   local all
-  all=$(python3 -I "$SCRIPT_DIR/box/devbox-deploy" extras "$(deploy_list_file)") || return 1
-  python3 -I "$SCRIPT_DIR/box/devbox-deploy" check-list "$(deploy_list_file)" >/dev/null || return 1
-  printf '%s\n' "$all" | awk -F'\t' -v p="$1" -v e="$2" '$1 == "settings" && $2 == p && $3 == e'
+  all=$(deploy_ask extras) || return 1
+  deploy_ask check-list >/dev/null || return 1
+  printf '%s\n' "$all" | awk -F'\t' -v p="$1" -v e="$2" '$1 == "settings" && ($2 "") == (p "") && ($3 "") == (e "")'
 }
 # Where setup records the links it made in a login's repo/ (one path a line): what it
 # may take away again when the list gives that login no settings any more. (While the
@@ -927,7 +991,7 @@ EOF2
 deploy_settings_place() {
   local project=$1 env=$2 level=$3 rows dir kept made l path master keep
   rows=$(deploy_settings_rows "$project" "$env") || die "invalid deploy list (see above)"
-  rows=$(printf '%s\n' "$rows" | awk -F'\t' -v l="$level" '$4 == l')
+  rows=$(printf '%s\n' "$rows" | awk -F'\t' -v l="$level" '($4 "") == (l "")')
   dir="$(deploy_cred_root)/$project/$env/$level"
   kept="$(deploy_cred_root)/.kept/$project/$env/$level"
   made=$(deploy_settings_made "$project" "$env" "$level")
@@ -991,6 +1055,7 @@ deploy_settings_drop() {
 }
 
 deploy_setup_run() {
+  deploy_list_prime
   local project=${1:-} env=${2:-} prune=${3:-} rows level mode did=0 l host dir made links
   deploy_name_ok "$project" && deploy_name_ok "$env" && { [ $# -eq 2 ] || { [ $# -eq 3 ] && [ "$prune" = prune ]; }; } \
     || die "usage: $(basename "$0") deploy setup <project> <env> [prune]"
@@ -1019,7 +1084,7 @@ deploy_setup_run() {
     admin_configure "$host"
   fi
   deploy_cred_renamed "$project" "$env"
-  rows=$(python3 -I "$SCRIPT_DIR/box/devbox-deploy" extras "$(deploy_list_file)" | awk -F'\t' -v p="$project" -v e="$env" '$2 == p && $3 == e') || die "invalid deploy list"
+  rows=$(deploy_ask extras | awk -F'\t' -v p="$project" -v e="$env" '($2 "") == (p "") && ($3 "") == (e "")') || die "invalid deploy list"
   # Settings files setup delivered before, for a login the list gives none now, are still
   # to be taken off the box: that is work even when the list has no line left for it.
   # With prune, links in a login's repo/ that the list does not account for (put there by
@@ -1028,7 +1093,7 @@ deploy_setup_run() {
   if [ "$prune" = prune ]; then
     for level in base change; do
       dir="$(deploy_cred_root)/$project/$env/$level"; made=$(deploy_settings_made "$project" "$env" "$level")
-      [ -z "$(printf '%s\n' "$rows" | awk -F'\t' -v l="$level" '$1 == "settings" && $4 == l')" ] || continue
+      [ -z "$(printf '%s\n' "$rows" | awk -F'\t' -v l="$level" '$1 == "settings" && ($4 "") == (l "")')" ] || continue
       links=""
       if [ -d "$dir/repo" ]; then
         links=$(cd "$dir/repo" && find . -type l | sed 's#^\./##') || die "setup: could not read $dir/repo"
@@ -1058,7 +1123,7 @@ deploy_setup_run() {
     did=1
   done
   for level in base change; do
-    if [ -n "$(printf '%s\n' "$rows" | awk -F'\t' -v l="$level" '$1 == "settings" && $4 == l')" ]; then
+    if [ -n "$(printf '%s\n' "$rows" | awk -F'\t' -v l="$level" '$1 == "settings" && ($4 "") == (l "")')" ]; then
       log "— the settings files ($level)"
       deploy_credential "$project" "$env" "$level"   # makes repo/ anew from the list first
       did=1

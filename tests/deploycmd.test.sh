@@ -292,6 +292,165 @@ check "a short id is answered with the full one" 'has "$s" "11111111112222222222
 printf '#!/bin/sh\necho "<html>not an id</html>"\n' > "$FB/gh"
 s=$(PATH="$FB:$PATH" render deploy_commit https://github.com/example/example-web.git main abcdef1); rc=$?
 check "a short id that cannot be looked up is refused" '[ $rc -ne 0 ] && [ -z "$s" ]' "$s"
+# What a slip can name is said before GitHub is asked and before the touch, with the line
+# to type. The stand-in gh notes every call, so "GitHub was not asked" is a fact here.
+printf '#!/bin/sh\necho called >> "%s/ghcalls"\necho "1111111111222222222233333333334444444444 Fix the example"\n' "$FB" > "$FB/gh"
+# (What is let through goes on to look for the box: ssh and doctl are stand-ins that fail, so
+# nothing here leaves this machine whatever the shell that runs the suite has set.)
+printf '#!/bin/sh\nexit 1\n' > "$FB/ssh"; cp "$FB/ssh" "$FB/doctl"; chmod +x "$FB/ssh" "$FB/doctl"
+refused() { rm -f "$FB/ghcalls"; s=$(PATH="$FB:$PATH" render deploy_allow "$@"); rc=$?; }
+early='[ $rc -ne 0 ] && [ ! -e "$FB/ghcalls" ] && has "$s" "Nothing was asked of you"'
+refused example-web prd status
+check "a slip for an action that only reads is refused early: it needs none" "$early"' && has "$s" "needs no slip" && has "$s" "deploy example-web prd status"' "$s"
+refused example-web prd deploy
+check "a slip naming an action that takes a commit: the slip names the commit" "$early"' && has "$s" "takes a commit" && has "$s" " deploy allow example-web prd" && ! has "$s" "<rollback>"' "$s"
+refused example-web prd nosuch
+check "an action the list does not have: both ways to ask are given" "$early"' && has "$s" "is not an action" && has "$s" "deploy allow example-web prd   (the newest commit" && has "$s" "deploy allow example-web prd <rollback>"' "$s"
+rm -f "$FB/ghcalls"; s=$(PATH="$FB:$PATH" render deploy_allow example-web prd rollback); rc=$?
+check "an action a slip can name is let through to GitHub" '[ -e "$FB/ghcalls" ] && ! has "$s" "Nothing was asked of you"' "$s"
+rm -f "$FB/ghcalls"; s=$(PATH="$FB:$PATH" render deploy_allow example-web prd); rc=$?
+check "and so is a slip for the newest commit" '[ -e "$FB/ghcalls" ] && ! has "$s" "Nothing was asked of you"' "$s"
+cat > "$DH/deploy.list" <<'EOT'
+project example-kit https://github.com/example/example-kit.git
+env     example-kit prd touch
+action  example-kit status        read  kit/release.sh list {env}
+action  example-kit plan          plan  kit/release.sh deploy {env}
+action  example-kit deploy        apply kit/release.sh deploy {env} --confirm
+action  example-kit rollback      apply kit/release.sh rollback {env} {release} --confirm
+action  example-kit secrets-plan  plan  kit/push.sh {env}
+action  example-kit db.push       apply kit/db.sh {env} --confirm
+action  example-kit db-push       plan  kit/db.sh {env}
+vaultfile example-kit prd secrets-plan kit/secrets/.env.prd example-kit.secrets.prd
+EOT
+refused example-kit prd
+check "a slip with no action, where none takes a commit, names the actions" "$early"' && has "$s" "a slip names the action" && has "$s" "deploy allow example-kit prd <db.push | deploy | rollback | secrets-plan>" && ! has "$s" "newest commit"' "$s"
+refused example-kit prd plan
+check "a slip for a plan: the slip for the change covers it" "$early"' && has "$s" "is a plan"' "$s"
+refused example-kit stg deploy
+check "a slip for an env the list does not have" '[ $rc -ne 0 ] && [ ! -e "$FB/ghcalls" ] && has "$s" "has no '"'"'stg'"'"'"' "$s"
+refused example-kit prd dbxpush
+check "a name is compared as it is written: a dot is a dot" "$early"' && has "$s" "is not an action"' "$s"
+rm -f "$FB/ghcalls"; s=$(PATH="$FB:$PATH" render deploy_allow example-kit prd db.push); rc=$?
+check "and a name with a dot that a slip can name is let through, whatever is named like it" '[ -e "$FB/ghcalls" ] && ! has "$s" "Nothing was asked of you"' "$s"
+refused example-kit prd roll
+check "a name that only begins another's is not that action" "$early"' && has "$s" "is not an action"' "$s"
+cat >> "$DH/deploy.list" <<'EOT'
+action  example-kit show          read  kit/show.sh {env} {commit}
+action  example-kit deadbeef      apply kit/beef.sh {env} --confirm
+EOT
+refused example-kit prd show
+check "an action that only reads needs no slip, though it takes a commit" "$early"' && has "$s" "needs no slip"' "$s"
+refused example-kit prd
+check "and it does not make a slip for a commit possible" "$early"' && has "$s" "a slip names the action" && ! has "$s" "newest commit"' "$s"
+check "an action named like a commit is offered as action=<name>" 'has "$s" "action=deadbeef"' "$s"
+rm -f "$FB/ghcalls"; s=$(PATH="$FB:$PATH" render deploy_allow example-kit prd action=deadbeef); rc=$?
+check "and asked for that way it is let through" '[ -e "$FB/ghcalls" ] && ! has "$s" "Nothing was asked of you"' "$s"
+rm -f "$FB/ghcalls"; s=$(PATH="$FB:$PATH" render deploy_allow example-kit prd deploy 08m); rc=$?
+s=$(PATH="$FB:$PATH" render deploy_allow example-kit prd deploy "$(printf '1+1\n5m')"); rc=$?
+check "a time is digits and a unit, on one line" '[ $rc -ne 0 ] && has "$s" "usage:"' "$s"
+check "a time written 08m is eight minutes" '[ -e "$FB/ghcalls" ] && ! has "$s" "too great" && ! has "$s" "between 1 second"' "$s"
+sed -i.bak -e '/show  *read/d' -e '/deadbeef/d' "$DH/deploy.list"; rm -f "$DH/deploy.list.bak"
+printf 'env example-kit 10 touch\n' >> "$DH/deploy.list"
+refused example-kit 1e1 deploy
+check "an env is the one named, letter for letter: 1e1 is not 10" '[ $rc -ne 0 ] && [ ! -e "$FB/ghcalls" ] && has "$s" "has no '"'"'1e1'"'"'"' "$s"
+sed -i.bak -e '/example-kit 10 touch/d' "$DH/deploy.list"; rm -f "$DH/deploy.list.bak"
+s=$(python3 -I "$PY" slips "$DH/deploy.list" | tr '\n' ';')
+check "the list reader says what a slip can name" '[ "$s" = "example-kit prd action db.push;example-kit prd action deploy;example-kit prd action rollback;example-kit prd action secrets-plan;example-kit prd covered db-push plan;example-kit prd covered plan plan;example-kit prd covered status read;" ]' "$s"
+good; cp "$L" "$DH/deploy.list"
+s=$(python3 -I "$PY" slips "$DH/deploy.list" | tr '\n' ';')
+check "and which actions the commit's slip covers" 'has "$s" "example-web prd commit;" && has "$s" "example-web prd takes deploy;" && has "$s" "example-web prd action rollback;" && has "$s" "example-web prd covered status read;"' "$s"
+# The box's own rule, which is the one that decides: the same answers, from its own function.
+out=$(SRC="$PY" python3 -I - <<'PYT' 2>&1
+import importlib.machinery, importlib.util, os
+ld = importlib.machinery.SourceFileLoader("dd", os.environ["SRC"])
+spec = importlib.util.spec_from_loader("dd", ld); dd = importlib.util.module_from_spec(spec); ld.exec_module(dd)
+P, errs = dd.parse_list("""
+project web https://github.com/example/web.git
+env     web prd touch
+action  web status   read  s.sh {env}
+action  web plan     plan  r.sh {env} {commit}
+action  web deploy   apply r.sh {env} {commit} --apply
+action  web rollback apply r.sh rollback {env} {release} --apply
+project kit https://github.com/example/kit.git
+env     kit prd touch
+env     kit dev open
+action  kit status       read  k.sh list {env}
+action  kit show         read  k.sh show {env} {commit}
+action  kit plan         plan  k.sh deploy {env}
+action  kit deploy       apply k.sh deploy {env} --confirm
+action  kit secrets-plan plan  k.sh push {env}
+action  kit deadbeef     apply k.sh beef {env}
+vaultfile kit prd secrets-plan k/.env.prd kit.secrets.prd
+project idle https://github.com/example/idle.git
+env     idle prd touch
+action  idle status read i.sh {env}
+action  idle plan   plan i.sh {env}
+""")
+assert not errs, errs
+want = [  # project, env, kind, value, words its refusal holds (None: a slip is made)
+    ("web", "prd", "commit", "", None),
+    ("web", "prd", "action", "rollback", None),
+    ("web", "prd", "action", "deploy", "takes a commit"),
+    ("web", "prd", "action", "plan", "takes a commit"),
+    ("web", "prd", "action", "status", "needs no slip"),
+    ("web", "prd", "action", "nosuch", "not in the deploy list"),
+    ("kit", "prd", "commit", "", "name the action instead. Type: devbox deploy allow kit prd <action=deadbeef | deploy | secrets-plan>"),
+    ("kit", "prd", "action", "deploy", None),
+    ("kit", "prd", "action", "deadbeef", None),
+    ("kit", "prd", "action", "secrets-plan", None),
+    ("kit", "dev", "action", "secrets-plan", "is a plan"),
+    ("kit", "prd", "action", "plan", "is a plan"),
+    ("kit", "prd", "action", "show", "needs no slip"),
+    ("kit", "prd", "action", "status", "needs no slip"),
+    ("idle", "prd", "commit", "", "nothing a slip could be for"),
+    ("idle", "prd", "action", "plan", "nothing a slip could be for"),
+]
+bad = 0
+for project, env, kind, val, words in want:
+    got = dd.slip_refusal(project, env, P[project], kind, val)
+    if (got is None) != (words is None) or (words and words not in got):
+        bad += 1; print("WRONG %s %s %s %s -> %r" % (project, env, kind, val, got))
+for got, exp in ((dd.slip_hint(P["kit"], "prd", "plan", "plan", False), " <action=deadbeef | deploy | secrets-plan>"),
+                 (dd.slip_hint(P["web"], "prd", "plan", "plan", True), ""),
+                 (dd.slip_hint(P["kit"], "prd", "secrets-plan", "plan", False), " secrets-plan"),
+                 (dd.slip_hint(P["kit"], "prd", "deploy", "apply", False), " deploy"),
+                 (dd.slip_hint(P["idle"], "prd", "plan", "plan", False), "")):
+    if got != exp:
+        bad += 1; print("WRONG hint %r, not %r" % (got, exp))
+# And op_allow itself obeys that rule: a slip is written exactly when it says so.
+import tempfile, io, contextlib
+dd.ALLOW_DIR = tempfile.mkdtemp(); dd.load_list = lambda: P; dd.log = lambda *a, **k: None; dd.boot_id = lambda: "boot"
+def asked(project, env, what):
+    before = set(os.listdir(dd.ALLOW_DIR))
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        try:
+            rc = dd.op_allow("op", [project, env, "60", what, "tip=" + "1" * 40])
+        except SystemExit as e:
+            rc = e.code
+    return rc == 0, len(set(os.listdir(dd.ALLOW_DIR)) - before)
+for project, env, kind, val, words in want:
+    done, made = asked(project, env, "%s=%s" % (kind, val if kind == "action" else "2" * 40))
+    if done != (words is None) or made != (1 if words is None else 0):
+        bad += 1; print("WRONG op_allow %s %s %s %s -> granted %s, %d slip(s)" % (project, env, kind, val, done, made))
+for what in ("commit=abc", "commit=" + "g" * 40, "other=x"):
+    done, made = asked("web", "prd", what)
+    if done or made:
+        bad += 1; print("WRONG op_allow took %s" % what)
+print("BOX_RULE %d wrong" % bad)
+PYT
+)
+check "the box refuses and grants the same slips, and a run that lacks one is told a command that works" 'has "$out" "BOX_RULE 0 wrong"' "$out"
+# The list is read once for a command, and again when it has changed.
+s=$(render eval 'deploy_list_prime; deploy_ask users | wc -l; printf "project example-two https://github.com/example/two.git\nenv example-two dev open\naction example-two status read x.sh\n" >> "$DEVBOX_HOME/deploy.list"; deploy_ask users | wc -l; echo "action nope x apply y.sh" >> "$DEVBOX_HOME/deploy.list"; deploy_ask users || echo REFUSED')
+check "a list changed in the middle of a command is read again, and a bad one refused" '[ "$(printf "%s\n" "$s" | sed -n 1p | tr -d " ")" != "$(printf "%s\n" "$s" | sed -n 2p | tr -d " ")" ] && has "$s" "REFUSED"' "$s"
+good; cp "$L" "$DH/deploy.list"
+s=$(DEPLOY_LIST_TAG="$DH/deploy.list $(cksum < "$DH/deploy.list")" DEPLOY_LIST_ALL="users	forged row" render deploy_ask users)
+check "an answer is never taken from the environment, though it names the list as it stands" '! has "$s" "forged" && has "$s" "example-web"' "$s"
+PYC=$(mktemp -d); printf '#!/bin/sh\necho x >> "%s/n"\nexec "%s" "$@"\n' "$PYC" "$(command -v python3)" > "$PYC/python3"; chmod +x "$PYC/python3"
+s=$(PATH="$PYC:$PATH" render eval 'deploy_list_prime; deploy_ask users >/dev/null; deploy_ask azure >/dev/null; deploy_ask extras >/dev/null; x=$(deploy_list); deploy_ask slips >/dev/null')
+check "a command reads the list once, however often it asks" '[ "$(grep -c x "$PYC/n")" = 1 ]' "$(grep -c x "$PYC/n" 2>&1) $s"
+rm -rf "$PYC"
+good; cp "$L" "$DH/deploy.list"
 rm -rf "$FB"
 FB=$(mktemp -d); printf '#!/bin/sh\necho "$*" >> "%s/calls"\nexit 0\n' "$FB" > "$FB/az"; chmod +x "$FB/az"
 printf 'azure example-web prd base Reader /subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/v\n' >> "$DH/deploy.list"
@@ -305,6 +464,73 @@ check "and signs out of nothing it did not sign in to" '! grep -q "^logout" "$FB
 good; cp "$L" "$DH/deploy.list"
 s=$(PATH="$FB:$PATH" render deploy_az_begin example-web prd); : > "$FB/calls" 2>/dev/null || true
 check "a list with no azure lines asks nothing of az" '[ -z "$s" ]' "$s"
+
+# The Azure step itself, against a stand-in az that keeps two directories apart: an app is
+# made in the directory az is pointed at, and a right can be given only to an app of the
+# directory its subscription is in.
+echo "the Azure step of setup"
+AZ=$(mktemp -d); SUBA=aaaaaaaa-1111-1111-1111-111111111111; SUBB=bbbbbbbb-2222-2222-2222-222222222222
+cat > "$AZ/az" <<'EOT'
+#!/bin/bash
+S=$(dirname "$0")/state; mkdir -p "$S/apps" "$S/roles"; echo "$*" >> "$S/calls"
+arg() { local want=$1; shift; while [ $# -gt 1 ]; do [ "$1" = "$want" ] && { printf '%s' "$2"; return; }; shift; done; }
+tenant_of() { case "$1" in aaaa*) echo tenant-a ;; bbbb*) [ -f "$S/b-signed-out" ] && return 1; echo tenant-b ;; *) return 1 ;; esac; }
+cur=$(cat "$S/current"); sub=$(arg --subscription "$@")
+case "$1 $2" in
+  "account show") case "$*" in *tenantId*) tenant_of "${sub:-$cur}" ;; *) echo "$cur" ;; esac ;;
+  "account set") tenant_of "$sub" >/dev/null && echo "$sub" > "$S/current" ;;
+  "account get-access-token") tenant_of "${sub:-$cur}" >/dev/null && echo soon ;;
+  "ad signed-in-user") echo me ;;
+  "ad app") case "$3" in
+      list) n=$(arg --display-name "$@"); f="$S/apps/$(tenant_of "$cur").$n"; [ ! -f "$f" ] || cat "$f" ;;
+      create) n=$(arg --display-name "$@"); echo "app-of-$(tenant_of "$cur")" > "$S/apps/$(tenant_of "$cur").$n"; echo "app-of-$(tenant_of "$cur")" ;;
+      credential) : ;;
+    esac ;;
+  "ad sp") [ "$3" = show ] && exit 1; id=$(arg --id "$@"); echo "oid-${id#app-of-}" ;;
+  "role definition") f="$S/roles/$(tenant_of "$sub")"
+    if [ "$3" = list ]; then if [ -f "$f" ]; then cat "$f"; else echo '[]'; fi
+    else echo '[{"permissions":[{"actions":["Microsoft.KeyVault/vaults/read"],"dataActions":["Microsoft.KeyVault/vaults/secrets/getSecret/action","Microsoft.KeyVault/vaults/secrets/setSecret/action","Microsoft.KeyVault/vaults/secrets/readMetadata/action"],"notActions":[],"notDataActions":[]}]}]' > "$f"; fi ;;
+  "role assignment") case "$3" in
+      create) o=$(arg --assignee-object-id "$@"); sc=$(arg --scope "$@"); t=$(tenant_of "$(printf '%s' "$sc" | cut -d/ -f3)")
+        [ "$o" = "oid-$t" ] || { echo "principal $o is not of this directory" >&2; exit 1; }
+        grep -q "^$(arg --role "$@")	$sc	" "$S/given" 2>/dev/null || printf '%s\t%s\tid-%s\n' "$(arg --role "$@")" "$sc" "$RANDOM" >> "$S/given" ;;
+      list) cat "$S/given" 2>/dev/null ;;
+      delete) id=$(arg --ids "$@"); grep -v "	$id\$" "$S/given" > "$S/given.new"; mv "$S/given.new" "$S/given" ;;
+    esac ;;
+esac
+EOT
+chmod +x "$AZ/az"
+VB=/subscriptions/$SUBB/resourceGroups/rg-example/providers/Microsoft.KeyVault/vaults/kv-example
+good; cp "$L" "$DH/deploy.list"
+printf 'azure example-web prd change Devbox_Secrets_Push %s\nazure example-web prd change Key_Vault_Reader %s/keys/example-key\n' "$VB" "$VB" >> "$DH/deploy.list"
+azure() { # $1 = what is typed at the question, then prune or nothing
+  printf '%s\n' "$1" | PATH="$AZ:$PATH" render eval "deploy_at_terminal() { :; }; sleep() { :; }; deploy_azure_apply example-web prd change /dev/null ${2:-0}"
+}
+az_reset() { rm -rf "$AZ/state"; mkdir -p "$AZ/state/apps"; echo "$SUBA" > "$AZ/state/current"; }
+az_reset; s=$(azure yes); rc=$?
+check "with az on another directory, the app is made in the subscription's own" '[ $rc -eq 0 ] && [ -f "$AZ/state/apps/tenant-b.devbox-deploy-example-web-prd-change" ] && [ -z "$(ls "$AZ/state/apps" | grep tenant-a)" ]' "$s"
+check "it is given the list's rights, and the role is made there" '[ "$(grep -c . "$AZ/state/given")" = 2 ] && [ -f "$AZ/state/roles/tenant-b" ] && has "$s" "made the role"' "$s"
+check "its last line is the app, the directory and the subscription" '[ "$(printf "%s\n" "$s" | tail -1)" = "app-of-tenant-b tenant-b $SUBB" ]' "$(printf '%s\n' "$s" | tail -1)"
+check "and az is pointed back where it was" '[ "$(cat "$AZ/state/current")" = "$SUBA" ] && has "$s" "goes back to $SUBA"' "$(cat "$AZ/state/current")"
+: > "$AZ/state/calls"; s=$(azure yes); rc=$?
+check "a second run makes neither the app nor the role again" '[ $rc -eq 0 ] && has "$s" "exists" && ! grep -q "^ad app create" "$AZ/state/calls" && ! grep -q "^role definition create" "$AZ/state/calls"' "$s"
+az_reset; : > "$AZ/state/calls"; s=$(azure no); rc=$?
+check "answered with anything but yes, nothing is made" '[ $rc -ne 0 ] && has "$s" "Azure is as it was" && [ -z "$(ls "$AZ/state/apps")" ] && [ ! -f "$AZ/state/given" ]' "$s"
+check "and az is pointed back all the same" '[ "$(cat "$AZ/state/current")" = "$SUBA" ]' "$(cat "$AZ/state/current")"
+az_reset; echo "$SUBB" > "$AZ/state/current"; : > "$AZ/state/calls"; s=$(azure yes); rc=$?
+check "with az on the right directory already, it is not moved" '[ $rc -eq 0 ] && ! grep -q "^account set" "$AZ/state/calls" && [ "$(cat "$AZ/state/current")" = "$SUBB" ]' "$s"
+az_reset; s=$(printf 'yes\n' | PATH="$AZ:$PATH" render deploy_azure_apply example-web prd change /dev/null 0); rc=$?
+check "with no terminal to confirm at, nothing is made" '[ $rc -ne 0 ] && has "$s" "confirmed at a terminal" && [ -z "$(ls "$AZ/state/apps")" ] && [ "$(cat "$AZ/state/current")" = "$SUBA" ]' "$s"
+az_reset; : > "$AZ/state/b-signed-out"; s=$(azure yes); rc=$?
+check "not signed in to the subscription: it stops, says how to sign in, and makes nothing" '[ $rc -eq 4 ] && has "$s" "az login" && [ -z "$(ls "$AZ/state/apps")" ] && [ "$(cat "$AZ/state/current")" = "$SUBA" ]' "rc=$rc $s"
+az_reset; mkdir -p "$AZ/state/roles"; echo '[{"permissions":[{"actions":["*"],"dataActions":[],"notActions":[],"notDataActions":[]}]}]' > "$AZ/state/roles/tenant-b"; s=$(azure yes); rc=$?
+check "a role of that name that allows something else is not given" '[ $rc -ne 0 ] && has "$s" "is not this tool" && [ ! -f "$AZ/state/given" ]' "$s"
+az_reset; azure yes >/dev/null; printf 'Owner\t/subscriptions/%s\tid-extra\n' "$SUBB" >> "$AZ/state/given"
+s=$(azure yes); rc=$?
+check "a right the list does not name is said, and left" '[ $rc -eq 0 ] && has "$s" "it also has" && grep -q "id-extra" "$AZ/state/given"' "$s"
+s=$(azure yes 1); rc=$?
+check "and with prune it is taken away, the list's own kept" '[ $rc -eq 0 ] && ! grep -q "id-extra" "$AZ/state/given" && [ "$(grep -c . "$AZ/state/given")" = 2 ]' "$s $(cat "$AZ/state/given")"
+rm -rf "$AZ"; good; cp "$L" "$DH/deploy.list"
 rm -rf "$FB"
 s=$(render deploy_credential example-web prd admin); rc=$?
 check "an unknown login level is refused" '[ $rc -ne 0 ] && has "$s" "base|change"' "$s"
