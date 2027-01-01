@@ -323,9 +323,17 @@ action  example-kit db-push       plan  kit/db.sh {env}
 vaultfile example-kit prd secrets-plan kit/secrets/.env.prd example-kit.secrets.prd
 EOT
 refused example-kit prd
-check "a slip with no action, where none takes a commit, names the actions" "$early"' && has "$s" "a slip names the action" && has "$s" "deploy allow example-kit prd <db.push | deploy | rollback | secrets-plan>" && ! has "$s" "newest commit"' "$s"
-refused example-kit prd plan
-check "a slip for a plan: the slip for the change covers it" "$early"' && has "$s" "is a plan"' "$s"
+check "a slip with no action, where none takes a commit, names the actions" "$early"' && has "$s" "a slip names the action" && has "$s" "deploy allow example-kit prd <db.push | deploy | rollback | secrets-plan>" && has "$s" "to look and change nothing, _ deploy allow example-kit prd <db-push | plan>" && ! has "$s" "newest commit"' "$s"
+# What is asked of the box, and what the operator is told before the touch. The host and
+# the touch are stand-ins here: the second prints what would be sent.
+asks() { rm -f "$FB/ghcalls"; s=$(PATH="$FB:$PATH" render eval 'vaulthelper_host() { echo 192.0.2.9; }; vault_admin() { shift; echo "SENT $*"; }; deploy_allow '"$*"); rc=$?; }
+asks example-kit prd plan
+check "a slip that names a plan is asked for as one to look" '[ $rc -eq 0 ] && has "$s" "SENT deploy-allow example-kit prd 7200 look=plan tip=1111111111222222222233333333334444444444"' "$s"
+check "the operator is told it is to look, and which plans that opens" 'has "$s" "LOOK at" && has "$s" "db-push, plan" && ! has "$s" "once if it changes things" && ! has "$s" "does not count" && ! has "$s" "it also covers" && has "$s" "permission to look" && has "$s" "change logins" && has "$s" "reads what they print"' "$s"
+asks example-kit prd deploy
+check "a slip that names an apply is asked for as that action, and not called a look" '[ $rc -eq 0 ] && has "$s" "SENT deploy-allow example-kit prd 7200 action=deploy tip=" && ! has "$s" "LOOK at" && has "$s" "once if it changes things" && has "$s" "for '"'"'deploy'"'"' on"' "$s"
+asks example-kit prd secrets-plan 30m
+check "a plan that is given files of secrets is asked for by name, with its time, and not called a look" '[ $rc -eq 0 ] && has "$s" "SENT deploy-allow example-kit prd 1800 action=secrets-plan tip=" && ! has "$s" "LOOK at" && has "$s" "handed them"' "$s"
 refused example-kit stg deploy
 check "a slip for an env the list does not have" '[ $rc -ne 0 ] && [ ! -e "$FB/ghcalls" ] && has "$s" "has no '"'"'stg'"'"'"' "$s"
 refused example-kit prd dbxpush
@@ -355,8 +363,10 @@ refused example-kit 1e1 deploy
 check "an env is the one named, letter for letter: 1e1 is not 10" '[ $rc -ne 0 ] && [ ! -e "$FB/ghcalls" ] && has "$s" "has no '"'"'1e1'"'"'"' "$s"
 sed -i.bak -e '/example-kit 10 touch/d' "$DH/deploy.list"; rm -f "$DH/deploy.list.bak"
 s=$(python3 -I "$PY" slips "$DH/deploy.list" | tr '\n' ';')
-check "the list reader says what a slip can name" '[ "$s" = "example-kit prd action db.push;example-kit prd action deploy;example-kit prd action rollback;example-kit prd action secrets-plan;example-kit prd covered db-push plan;example-kit prd covered plan plan;example-kit prd covered status read;" ]' "$s"
+check "the list reader says what a slip can name" '[ "$s" = "example-kit prd action db.push;example-kit prd action deploy;example-kit prd action rollback;example-kit prd action secrets-plan;example-kit prd look db-push;example-kit prd look plan;example-kit prd covered status read;" ]' "$s"
 good; cp "$L" "$DH/deploy.list"
+asks example-web prd
+check "a slip for the newest commit is asked for as that commit" '[ $rc -eq 0 ] && has "$s" "SENT deploy-allow example-web prd 7200 commit=1111111111222222222233333333334444444444 tip=1111111111222222222233333333334444444444" && ! has "$s" "LOOK at" && has "$s" "for a commit of"' "$s"
 s=$(python3 -I "$PY" slips "$DH/deploy.list" | tr '\n' ';')
 check "and which actions the commit's slip covers" 'has "$s" "example-web prd commit;" && has "$s" "example-web prd takes deploy;" && has "$s" "example-web prd action rollback;" && has "$s" "example-web prd covered status read;"' "$s"
 # The box's own rule, which is the one that decides: the same answers, from its own function.
@@ -371,6 +381,7 @@ action  web status   read  s.sh {env}
 action  web plan     plan  r.sh {env} {commit}
 action  web deploy   apply r.sh {env} {commit} --apply
 action  web rollback apply r.sh rollback {env} {release} --apply
+action  web verify   plan  v.sh {env}
 project kit https://github.com/example/kit.git
 env     kit prd touch
 env     kit dev open
@@ -380,6 +391,7 @@ action  kit plan         plan  k.sh deploy {env}
 action  kit deploy       apply k.sh deploy {env} --confirm
 action  kit secrets-plan plan  k.sh push {env}
 action  kit deadbeef     apply k.sh beef {env}
+action  kit check        plan  k.sh check {env}
 vaultfile kit prd secrets-plan k/.env.prd kit.secrets.prd
 project idle https://github.com/example/idle.git
 env     idle prd touch
@@ -398,23 +410,34 @@ want = [  # project, env, kind, value, words its refusal holds (None: a slip is 
     ("kit", "prd", "action", "deploy", None),
     ("kit", "prd", "action", "deadbeef", None),
     ("kit", "prd", "action", "secrets-plan", None),
-    ("kit", "dev", "action", "secrets-plan", "is a plan"),
-    ("kit", "prd", "action", "plan", "is a plan"),
+    ("kit", "dev", "look", "secrets-plan", None),     # no files of secrets in dev: a plan like any other
+    ("kit", "dev", "action", "secrets-plan", "the slip for it is one to look"),
+    ("kit", "prd", "look", "plan", None),
+    ("kit", "prd", "action", "plan", "the slip for it is one to look"),
+    ("kit", "prd", "look", "deploy", "not a plan to look with"),         # an apply, whatever the asker's list says
+    ("kit", "prd", "look", "secrets-plan", "not a plan to look with"),   # given files of secrets
+    ("kit", "prd", "look", "show", "needs no slip"),
+    ("kit", "prd", "look", "nosuch", "not in the deploy list"),
+    ("web", "prd", "look", "plan", "takes a commit"),
+    ("web", "prd", "look", "verify", None),
+    ("web", "prd", "look", "rollback", "not a plan to look with"),
     ("kit", "prd", "action", "show", "needs no slip"),
     ("kit", "prd", "action", "status", "needs no slip"),
-    ("idle", "prd", "commit", "", "nothing a slip could be for"),
-    ("idle", "prd", "action", "plan", "nothing a slip could be for"),
+    ("idle", "prd", "commit", "", "to look and change nothing, devbox deploy allow idle prd <plan>"),
+    ("idle", "prd", "look", "plan", None),
+    ("idle", "prd", "action", "status", "needs no slip"),
 ]
 bad = 0
 for project, env, kind, val, words in want:
     got = dd.slip_refusal(project, env, P[project], kind, val)
     if (got is None) != (words is None) or (words and words not in got):
         bad += 1; print("WRONG %s %s %s %s -> %r" % (project, env, kind, val, got))
-for got, exp in ((dd.slip_hint(P["kit"], "prd", "plan", "plan", False), " <action=deadbeef | deploy | secrets-plan>"),
+for got, exp in ((dd.slip_hint(P["kit"], "prd", "plan", "plan", False), " plan"),
                  (dd.slip_hint(P["web"], "prd", "plan", "plan", True), ""),
                  (dd.slip_hint(P["kit"], "prd", "secrets-plan", "plan", False), " secrets-plan"),
                  (dd.slip_hint(P["kit"], "prd", "deploy", "apply", False), " deploy"),
-                 (dd.slip_hint(P["idle"], "prd", "plan", "plan", False), "")):
+                 (dd.slip_hint(P["kit"], "prd", "deadbeef", "apply", False), " action=deadbeef"),
+                 (dd.slip_hint(P["idle"], "prd", "plan", "plan", False), " plan")):
     if got != exp:
         bad += 1; print("WRONG hint %r, not %r" % (got, exp))
 # And op_allow itself obeys that rule: a slip is written exactly when it says so.
@@ -429,13 +452,93 @@ def asked(project, env, what):
             rc = e.code
     return rc == 0, len(set(os.listdir(dd.ALLOW_DIR)) - before)
 for project, env, kind, val, words in want:
-    done, made = asked(project, env, "%s=%s" % (kind, val if kind == "action" else "2" * 40))
+    done, made = asked(project, env, "%s=%s" % (kind, "2" * 40 if kind == "commit" else val))
     if done != (words is None) or made != (1 if words is None else 0):
         bad += 1; print("WRONG op_allow %s %s %s %s -> granted %s, %d slip(s)" % (project, env, kind, val, done, made))
 for what in ("commit=abc", "commit=" + "g" * 40, "other=x"):
     done, made = asked("web", "prd", what)
     if done or made:
         bad += 1; print("WRONG op_allow took %s" % what)
+# What a slip covers when a run asks (slips_for). One to look covers the plans that take
+# no commit and are given no files, and nothing else -- and that by its own kind: it
+# still covers no apply when a later list makes an apply of the name it was asked by.
+import json
+def clear():
+    for f in os.listdir(dd.ALLOW_DIR):
+        os.unlink(os.path.join(dd.ALLOW_DIR, f))
+def covers(Pn, project, env, action):
+    level, words = Pn[project]["actions"][action]
+    return bool(dd.slips_for(project, env, action, level, "commit" in dd.places(words), vf=dd.vault_actions(Pn[project], env)))
+clear(); asked("kit", "prd", "look=plan")
+for action, exp in (("plan", True), ("deploy", False), ("deadbeef", False), ("secrets-plan", False)):
+    if covers(P, "kit", "prd", action) != exp:
+        bad += 1; print("WRONG a slip to look %s %s" % ("does not cover" if exp else "covers", action))
+if covers(P, "web", "prd", "rollback") or covers(P, "web", "prd", "verify") or covers(P, "kit", "dev", "plan"):
+    bad += 1; print("WRONG a slip to look reaches another project or env")
+# In its own project: the plain plan, and not the plan that takes a commit, whichever commit is asked.
+clear(); asked("web", "prd", "look=verify")
+plan_level, plan_words = P["web"]["actions"]["plan"]
+if not covers(P, "web", "prd", "verify") or covers(P, "web", "prd", "plan") or covers(P, "web", "prd", "rollback") \
+        or dd.slips_for("web", "prd", "plan", "plan", True, commit="2" * 40) or dd.slips_for("web", "prd", "plan", "plan", True):
+    bad += 1; print("WRONG a slip to look covers a plan that takes a commit, or not the plain one")
+clear(); asked("kit", "prd", "look=plan")
+P2, e2 = dd.parse_list("""
+project kit https://github.com/example/kit.git
+env     kit prd touch
+action  kit status read  k.sh list {env}
+action  kit plan   apply k.sh deploy {env} --confirm
+action  kit other  plan  k.sh other {env}
+action  kit secret plan  k.sh push {env}
+vaultfile kit prd secret k/.env.prd kit.secrets.prd
+""")
+assert not e2, e2
+if covers(P2, "kit", "prd", "plan") or covers(P2, "kit", "prd", "secret") or not covers(P2, "kit", "prd", "other"):
+    bad += 1; print("WRONG a slip to look follows what a later list says of its name")
+shown = io.StringIO()
+with contextlib.redirect_stdout(shown):
+    dd.show_slips()
+if "to look (asked for as 'plan')" not in shown.getvalue() or "no apply" not in shown.getvalue() or "apply left" in shown.getvalue():
+    bad += 1; print("WRONG a slip to look is shown as %r" % shown.getvalue())
+# What the box answers when it makes one, and what it writes in its log.
+clear(); noted = []; said = io.StringIO()
+dd.log = lambda *a, **k: noted.append(a)
+with contextlib.redirect_stdout(said):
+    dd.op_allow("op", ["kit", "prd", "60", "look=plan", "tip=" + "1" * 40])
+dd.log = lambda *a, **k: None
+if "to look" not in said.getvalue() or "(check, plan)" not in said.getvalue() or "one apply" in said.getvalue():
+    bad += 1; print("WRONG the box says of a new slip to look: %r" % said.getvalue())
+if not any("look plan" in a for a in noted):
+    bad += 1; print("WRONG the log does not say a slip to look was made: %r" % (noted,))
+# A newer slip takes the place of an older one of its kind, and of no other kind.
+clear()
+for what in ("look=plan", "action=deploy", "action=deadbeef", "look=plan"):
+    asked("kit", "prd", what)
+kinds = lambda: sorted("%s %s %s:%s" % (a["project"], a["env"], dd.slip_kind(a), a.get("action") or a.get("look") or "commit") for a in dd.slips())
+if kinds() != ["kit prd action:deadbeef", "kit prd action:deploy", "kit prd look:plan"]:
+    bad += 1; print("WRONG after four slips there are %r" % kinds())
+# There is one slip to look for a project and env, whichever plan it was asked by; another
+# env's, and another project's, are left alone, and so are the slips for a change.
+for project, env, what in (("kit", "dev", "look=plan"), ("idle", "prd", "look=plan"), ("web", "prd", "commit=" + "2" * 40), ("kit", "prd", "look=check")):
+    asked(project, env, what)
+if kinds() != ["idle prd look:plan", "kit dev look:plan", "kit prd action:deadbeef", "kit prd action:deploy", "kit prd look:check", "web prd commit:commit"]:
+    bad += 1; print("WRONG one to look for each project and env: %r" % kinds())
+# A slip an apply is holding goes back though a slip to look was made meanwhile; not when
+# a newer slip of its own kind was.
+import time
+def held_goes_back(held, newer):
+    clear(); asked("kit", "prd", held)
+    a = dd.slips()[0]; a["made"] -= 5; st = dd.slip_take(a); since = time.time()
+    asked("kit", "prd", newer)
+    return dd.slip_back(a, st, since)
+dd.revoked_since = lambda *a: False
+if not held_goes_back("action=deploy", "look=plan") or not held_goes_back("action=deploy", "action=deadbeef") or held_goes_back("action=deploy", "action=deploy"):
+    bad += 1; print("WRONG a held slip and a newer one: the wrong one stands")
+# A slip file that claims two kinds at once is thrown away, not read as either.
+clear(); asked("kit", "prd", "look=plan")
+f = os.path.join(dd.ALLOW_DIR, os.listdir(dd.ALLOW_DIR)[0])
+a = json.load(open(f)); a["action"] = "deploy"; json.dump(a, open(f, "w"))
+if dd.slips() or covers(P, "kit", "prd", "deploy"):
+    bad += 1; print("WRONG a slip of two kinds is honoured")
 print("BOX_RULE %d wrong" % bad)
 PYT
 )

@@ -291,11 +291,13 @@ deploy_commit() { # url branch [commit]
 # devbox deploy allow <project> <env> [commit | action] [time]
 #   no commit or action: the newest commit on the project's branch, as GitHub has it now.
 #   A slip for a commit covers plan and up to two applies of that commit; a slip for an
-#   action (one that takes no commit, e.g. rollback) covers one run of it.
+#   action (one that takes no commit, e.g. rollback) covers one run of it; a slip that
+#   names a plan which takes no commit and is given no files of secrets is one to look:
+#   such plans, and nothing that changes. (A plan given files is named like an action.)
 #   time is 90s, 15m or 2h; default 2h, most 8h.
 deploy_allow() {
   deploy_list_prime
-  local project=${1:-} env=${2:-} t=2h secs n unit host until x commit= action= line url branch got tip subject id what csubject= can names hint kind
+  local project=${1:-} env=${2:-} t=2h secs n unit host until x commit= action= line url branch got tip subject id what csubject= can names hint kind looks look
   local usage="usage: $(basename "$0") deploy allow <project> <env> [commit | action] [time, e.g. 30m or 2h]"
   deploy_name_ok "$project" && deploy_name_ok "$env" || die "$usage"
   shift 2
@@ -331,11 +333,11 @@ deploy_allow() {
   [ -n "$can" ] || die "allow: the deploy list has no '$env' for '$project'"
   can=$'\n'"$can"$'\n'
   # (A name that reads as a commit or a time is said to be an action: action=<name>.)
-  names=
+  names=; looks=
   while read -r kind n _; do
-    [ "$kind" = action ] || continue
+    case "$kind" in action|look) ;; *) continue ;; esac
     ! printf '%s' "$n" | grep -Eq '^([0-9a-f]{7,40}|[0-9]+[smh])$' || n="action=$n"
-    names="${names:+$names | }$n"
+    if [ "$kind" = action ]; then names="${names:+$names | }$n"; else looks="${looks:+$looks | }$n"; fi
   done <<CAN
 $can
 CAN
@@ -343,13 +345,16 @@ CAN
   case "$can" in *$'\ncommit\n'*) hint="$(basename "$0") deploy allow $project $env   (the newest commit: it covers every action that takes one)" ;; esac
   [ -z "$names" ] || hint="${hint:+$hint
   or: }$(basename "$0") deploy allow $project $env <$names>"
+  [ -z "$looks" ] || hint="${hint:+$hint
+  or: }to look and change nothing, $(basename "$0") deploy allow $project $env <$looks>"
   [ -n "$hint" ] && hint="Type: $hint" || hint="The list gives '$project' '$env' nothing a slip could be for."
+  look=0
   if [ -n "$action" ]; then
     case "$can" in
       *$'\n'"action $action"$'\n'*) ;;
+      *$'\n'"look $action"$'\n'*) look=1 ;;
       *$'\n'"covered $action read"$'\n'*) die "allow: '$action' only reads, and needs no slip. Nothing was asked of you. Run it: $(basename "$0") deploy $project $env $action   (with the values it takes, if any)" ;;
       *$'\n'"takes $action"$'\n'*) die "allow: '$action' takes a commit, so its slip names the commit and not the action. Nothing was asked of you. Type: $(basename "$0") deploy allow $project $env" ;;
-      *$'\n'"covered $action plan"$'\n'*) die "allow: '$action' is a plan and changes nothing, so no slip names it: a slip for a change covers it. Nothing was asked of you. $hint" ;;
       *) die "allow: '$action' is not an action of '$project' in the deploy list. Nothing was asked of you. $hint" ;;
     esac
   else
@@ -358,7 +363,9 @@ CAN
   got=$(deploy_commit "$url" "$branch") \
     || die "allow: could not find the newest commit on $branch of $url from this machine (sign in with gh, or check that git can reach it)"
   tip=${got%% *}; subject=; [ "$got" = "$tip" ] || subject=${got#* }
-  if [ -n "$action" ]; then
+  if [ "$look" = 1 ]; then
+    what="look=$action"   # said to the box as what it is: it gives no slip to look for a name that changes things there
+  elif [ -n "$action" ]; then
     what="action=$action"
   elif [ -n "$commit" ]; then
     got=$(deploy_commit "$url" "$branch" "$commit") || die "allow: could not find commit $commit of $url from this machine (sign in with gh, or name it by its full id)"
@@ -371,7 +378,14 @@ CAN
   until=$(date -v "+${secs}S" '+%H:%M' 2>/dev/null || date -d "+${secs} seconds" '+%H:%M' 2>/dev/null || echo "?")
   {
     echo "Request, for box '$DROPLET_NAME' ($host):"
-    if [ -n "$action" ]; then
+    if [ "$look" = 1 ]; then
+      echo "  let '$DEVBOX_USER' LOOK at '$project' '$env' and change nothing: the listed plan actions"
+      echo "  that take no commit and are given no files of secrets, with the values it chooses,"
+      echo "  any number of times until the time is up. By this machine's list those are:"
+      echo "    $(printf '%s' "$looks" | sed 's/ | /, /g; s/action=//g')"
+      echo "  (these log in with the project's change logins, to its servers too: that they change"
+      echo "  nothing is the project's code to keep, as for any plan. '$DEVBOX_USER' reads what they print)"
+    elif [ -n "$action" ]; then
       echo "  let '$DEVBOX_USER' run '$action' on '$project' '$env', with the values it chooses:"
       echo "  once if it changes things; a plan (a dry run) any number of times until the time is up"
       echo "  if the deploy list gives '$action' files of secrets, each of those runs is handed them"
@@ -386,11 +400,13 @@ CAN
     echo "  a new commit on $branch ends this permission"
     [ -n "$action" ] || echo "  this covers every listed action that takes a commit, for that commit; a deploy that"
     [ -n "$action" ] || echo "  fails may be tried once more, and one that succeeds ends this permission"
-    echo "  it also covers the listed plan actions that take no commit, any number of times"
-    echo "  (but not an action that is given files of secrets: only a permission that names one"
-    echo "  of those covers them, its plan too -- and such a run's code is handed those files)"
-    echo "  a run that fails in its first minute does not count, three times at most"
-    echo "  an earlier permission of this kind for '$project' '$env' is replaced"
+    [ "$look" = 1 ] || echo "  it also covers the listed plan actions that take no commit, any number of times"
+    [ "$look" = 1 ] || echo "  (but not an action that is given files of secrets: only a permission that names one"
+    [ "$look" = 1 ] || echo "  of those covers them, its plan too -- and such a run's code is handed those files)"
+    [ "$look" = 1 ] || echo "  a run that fails in its first minute does not count, three times at most"
+    if [ "$look" = 1 ]; then echo "  an earlier permission to look at '$project' '$env' is replaced; one for a change is left as it is"
+    elif [ -n "$action" ]; then echo "  an earlier permission for '$action' on '$project' '$env' is replaced"
+    else echo "  an earlier permission for a commit of '$project' '$env' is replaced"; fi
     echo "  within $t (until about $until), or until the box restarts or you revoke it"
     echo "Confirm with the vault admin key (Touch ID)…"
   } >&2

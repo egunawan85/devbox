@@ -165,7 +165,8 @@ Each requirement is observable — you can check whether a given box satisfies i
   project, env and level, which are root-only on the box; and runs it as a locked user in
   a unit of its own. In a `touch` env, `plan` and `apply` actions need a live permission
   slip (`devbox deploy allow`, vault admin key): one project and env, at most 8 hours, one
-  successful apply. Each project and env has a locked user of its own, and slip-covered runs another again; their homes are root's.
+  successful apply -- or, asked for by naming a plan that takes no commit and is given
+  no files of secrets, a slip to look: such plans only, and no apply. Each project and env has a locked user of its own, and slip-covered runs another again; their homes are root's.
   A caller passes named values only: no flags, no environment. Every run, refusal and
   slip is a line in the action log.
 - **A13** _Operator-started._ **Final lock-out.** `devbox admin lockout`, run as the

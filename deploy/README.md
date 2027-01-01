@@ -609,6 +609,7 @@ A slip is made on your machine, with the vault admin key (a touch):
 devbox deploy allow example-web prd            the newest commit on the branch, within 2 hours
 devbox deploy allow example-web prd 1a2b3c4    that commit
 devbox deploy allow example-web prd rollback   one run of an action that takes no commit
+devbox deploy allow example-web prd verify     to look: plan actions only, nothing that changes
 devbox deploy allow example-web prd 30m
 devbox deploy allowed | revoke [project [env]]
 ```
@@ -621,21 +622,31 @@ the branch ends the slip: no code pushed to the branch after the touch runs unde
 (What the branch's code reads when it runs is not held still: other branches, tags, and
 the notes the orca kit keeps in the repository. See "To look at again" below.)
 
-It also names one of two things:
+It is also of one of three kinds:
 
 - **A commit**, the newest unless you name an earlier one. The slip covers the actions
   that take a commit (plan, deploy), for that commit only, with any other values. An
   apply whose command ended well uses the slip up, whatever was asked of the run after; one that failed part-way can be tried once more
   without a second touch.
 - **An action** that takes no commit and changes things (a rollback, clearing a lock):
-  one run of it, with any values.
+  one run of it, with any values. (A plan that is given files of secrets is named this
+  way too, and the slip covers its runs: below.)
+- **To look**, asked for by naming a plan action that takes no commit and is given no
+  files of secrets (a verify, a rollback plan; a status or a log, where the list gives
+  those the level `plan` so that they need your touch). It covers every such plan of that
+  env, any number of times until it runs out, and nothing that changes things: not an
+  apply, not a plan that takes a commit, not an action given files of secrets. It is
+  written on the box as a slip to look, so it stays one whatever a later list says of
+  the name you asked by. (Such a run still signs in with the `change` logins, to a
+  project's servers too: that it changes nothing is the project's code to keep.)
 
-Either kind also covers a plan action that takes no commit (a verify, a rollback plan),
+Each of the three covers a plan action that takes no commit (a verify, a rollback plan),
 any number of times: a plan is meant to change nothing, which is the project's to keep.
 The exception is an action that is given files of secrets (below): only a slip that
 names one of those covers it.
 
-A new slip takes the place of an older one of its kind for that project and env. `revoke`
+A new slip takes the place of an older one of its kind for that project and env (a
+commit's; the same action's; one to look). `revoke`
 and `allowed` go the way `allow` does, by the vault admin key (a touch), not through the
 login user. A run that is going on when you revoke may already be past its last look at
 the slip: `devbox deploy stop` ends it. (`stop` is asked through the login user; on a box
@@ -674,6 +685,7 @@ project example-web https://github.com/example/example-web.git        # [branch]
 env     example-web dev open
 env     example-web prd touch
 action  example-web status   read  deploy/status.sh {env}
+action  example-web verify   plan  deploy/verify.sh {env}
 action  example-web plan     plan  deploy/release.sh {env} {commit}
 action  example-web deploy   apply deploy/release.sh {env} {commit} --apply
 action  example-web rollback apply deploy/release.sh rollback {env} {release} --apply
