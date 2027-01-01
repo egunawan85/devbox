@@ -53,6 +53,16 @@ otherwise do work on a repo, follow this workflow:
      rather than locking tests against a design that may
      change — note that tests are pending, or ask me.
 
+   - **Keep tests fast: waiting for them is most of the time
+     a change takes.** Write new tests to run quickly: small
+     fixtures, no fixed sleeps, and a way to run only the part
+     a change touches. You run the tests anyway while you work,
+     so note how long they take. When a suite or one test is
+     slow, measure where the time goes before changing
+     anything, fix what is cheap to fix as part of the same
+     work, and tell me about the rest. Never buy speed by
+     checking less: a faster test must catch the same mistakes.
+
    - **Learn how a project's tests run from the project
      itself.** Which suites exist, which command is the full
      check, and what each needs: read it from the project's
