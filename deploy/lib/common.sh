@@ -590,21 +590,48 @@ box_fact_unset() { rm -f "$(box_fact_file "$1" "$2")"; }
 #   - DEVBOX_ROOT_VIA_LOGIN=1 forces the login user's way, for a box whose login user
 #     still has sudo. Never set it for a box that has been locked out.
 box_root() {
-  local host=$1 script rc said
+  local host=$1 script rc said share n
   if ! admin_enabled || [ "${DEVBOX_ROOT_VIA_LOGIN:-}" = 1 ]; then
     ssh_box "$host" 'sudo bash -s'
     return
   fi
   script=$(cat)
-  # Said once per devbox command. A file, not a variable: callers run in subshells,
-  # and $$ is the same in all of them. An old file (a reused
-  # process number) does not count.
+  share="-o ControlMaster=auto -o ControlPath=$HOME/.ssh/dbr-$$-%C -o ControlPersist=30"
+  # Said in full once per devbox command. A file, not a variable: callers run in
+  # subshells, and $$ is the same in all of them. An old file (a reused process number)
+  # does not count.
   said="${DEVBOX_STATE:-$HOME/.config/devbox-state}/.root-said.$$.$host"
   ( umask 077; mkdir -p "$(dirname "$said")" ) 2>/dev/null || true
-  [ -n "$(find "$said" -mmin -10 2>/dev/null)" ] || log "root on $host goes through '$ADMIN_USER' — have a security key plugged in, and touch it when it blinks"
-  : >"$said" 2>/dev/null || true
+  if [ "${BOX_ROOT_FIRST:-}" = 1 ] && ! box_fact admin "$host"; then
+    # A first install: the admin may not exist yet, and a refusal sends this through the
+    # login user below. One try, as it ever was.
+    [ -n "$(find "$said" -mmin -10 2>/dev/null)" ] || log "root on $host goes through '$ADMIN_USER' — have a security key plugged in, and touch it when it blinks"
+    : >"$said" 2>/dev/null || true
+  elif ! ADMIN_SSH_SHARE="$share -O check" admin_ssh "$host" </dev/null >/dev/null 2>&1; then
+    # No connection of this run is open (the first call, or the last one closed while
+    # something else took its time): the key is asked for now. The login is made apart
+    # from the script, so that a touch that came too late is asked for again without the
+    # script being sent twice. It says so each time, since the key blinks without a word.
+    n=1
+    while :; do
+      if [ "$n" = 1 ] && [ -z "$(find "$said" -mmin -10 2>/dev/null)" ]; then
+        log "root on $host goes through '$ADMIN_USER' — have a security key plugged in, and touch it when it blinks"
+      elif [ "$n" = 1 ]; then
+        log ">>> the security key again, for root on $host: touch it now, it is blinking"
+      fi
+      : >"$said" 2>/dev/null || true
+      [ ! -t 2 ] || printf '\a' >&2
+      if ADMIN_SSH_SHARE="$share" admin_ssh "$host" true </dev/null; then break; fi
+      if [ "$n" -ge 3 ]; then
+        warn "'$ADMIN_USER' could not log in to $host in three tries: is the security key plugged in? Nothing was run there"
+        return 255
+      fi
+      n=$((n + 1))
+      log ">>> no touch in time (ssh may call that 'invalid format'), or the key is not plugged in: touch it now — try $n of 3"
+    done
+  fi
   rc=0
-  printf '%s\n' "$script" | ADMIN_SSH_SHARE="-o ControlMaster=auto -o ControlPath=$HOME/.ssh/dbr-$$-%C -o ControlPersist=30" \
+  printf '%s\n' "$script" | ADMIN_SSH_SHARE="$share" \
     admin_ssh "$host" 'sudo bash -s' || rc=$?
   if [ "$rc" = 255 ] && [ "${BOX_ROOT_FIRST:-}" = 1 ] && ! box_fact admin "$host"; then
     log "'$ADMIN_USER' cannot log in to $host yet (a first install): going through '$DEVBOX_USER' this once"

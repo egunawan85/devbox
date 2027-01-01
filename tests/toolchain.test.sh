@@ -99,7 +99,17 @@ way() { # $1 = extra conf lines, then env assignments and a command, run with bo
     for l in common setup secretsdir vaultlock vaulthelper lockout loginlock; do . "$SCRIPT_DIR/lib/$l.sh"; done
     DEVBOX_PROFILE=example; CONF=$DEVBOX_CONF; load_conf
     ssh_box()   { echo "LOGIN_WAY $*"; cat >/dev/null; return "${LOGIN_RC:-0}"; }
-    admin_ssh() { echo "ADMIN_WAY $*"; cat >/dev/null; return "${ADMIN_RC:-0}"; }
+    # ADMIN_OPEN_FAILS=n: no connection is open yet, and the first n logins are not touched in time.
+    admin_ssh() {
+      case "${ADMIN_SSH_SHARE:-}" in *"-O check"*) [ -z "${ADMIN_OPEN_FAILS:-}" ] && return "${ADMIN_RC:-0}"; [ -f "$HOME/open" ]; return ;; esac
+      if [ "${2:-}" = true ]; then
+        [ -n "${ADMIN_OPEN_FAILS:-}" ] || return "${ADMIN_RC:-0}"
+        echo "LOGIN_TRY"; c=$(cat "$HOME/tries" 2>/dev/null || echo 0); c=$((c + 1)); echo "$c" > "$HOME/tries"
+        [ "$c" -gt "$ADMIN_OPEN_FAILS" ] || return 255
+        : > "$HOME/open"; return 0
+      fi
+      echo "ADMIN_WAY $*"; cat >/dev/null; return "${ADMIN_RC:-0}"; }
+    twice() { echo x | box_root "$1"; rm -f "$HOME/open"; echo x | box_root "$1"; }   # the connection closes in between
     "$@"' _ "$@" 2>&1
 }
 echo "ssh-ed25519 AAAAfakeadminblob0001 example@key" > "$H/.ssh/id_admin.pub"
@@ -117,6 +127,18 @@ check "except on a first install, by the callers that make the admin user" 'has 
 mkdir -p "$H/.config/devbox-state/example"; : > "$H/.config/devbox-state/example/admin.192.0.2.1"
 s=$(echo x | ADMIN_RC=255 BOX_ROOT_FIRST=1 way "$ADMINCONF" box_root 192.0.2.1); rc=$?
 check "and never once the admin has been reached before" '[ $rc -ne 0 ] && ! has "$s" "LOGIN_WAY"'
+rm -rf "$H/.config/devbox-state" "$H/tries" "$H/open"
+s=$(echo x | ADMIN_OPEN_FAILS=2 way "$ADMINCONF" box_root 192.0.2.1); rc=$?
+check "a touch that comes too late is asked for again, and the script is sent once, after the login" '[ $rc -eq 0 ] && [ "$(printf "%s\n" "$s" | grep -c LOGIN_TRY)" = 3 ] && [ "$(printf "%s\n" "$s" | grep -c ADMIN_WAY)" = 1 ] && has "$s" "try 3 of 3"' "$s"
+s=$(echo x | ADMIN_OPEN_FAILS=0 way "$ADMINCONF" box_root 192.0.2.1); rc=$?
+check "while a connection of the run is open the key is not asked for again" '[ $rc -eq 0 ] && ! has "$s" "LOGIN_TRY" && ! has "$s" "security key"' "$s"
+rm -f "$H/open" "$H/tries"
+s=$(ADMIN_OPEN_FAILS=0 way "$ADMINCONF" twice 192.0.2.1); rc=$?
+check "once it has closed within one command, it says plainly that the key is wanted again" '[ $rc -eq 0 ] && has "$s" "the security key again" && [ "$(printf "%s\n" "$s" | grep -c ADMIN_WAY)" = 2 ] && [ "$(printf "%s\n" "$s" | grep -c "have a security key plugged in")" = 1 ]' "$s"
+rm -f "$H/open" "$H/tries"
+s=$(echo x | ADMIN_OPEN_FAILS=9 way "$ADMINCONF" box_root 192.0.2.1); rc=$?
+check "after three tries it gives up, with nothing run on the box and the login user not used" '[ $rc -ne 0 ] && [ "$(printf "%s\n" "$s" | grep -c LOGIN_TRY)" = 3 ] && ! has "$s" "ADMIN_WAY" && ! has "$s" "LOGIN_WAY" && has "$s" "Nothing was run there"' "$s"
+rm -rf "$H/.config/devbox-state" "$H/tries" "$H/open"; mkdir -p "$H/.config/devbox-state/example"
 VCONF="$ADMINCONF
 VAULT_ADMIN_PUBKEY_FILE=\"$H/.ssh/id_admin.pub\""
 : > "$H/.config/devbox-state/example/vault-locked.192.0.2.1"
