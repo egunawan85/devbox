@@ -842,6 +842,72 @@ of a customer.
 - Never an apply: what a change printed is the record of it. Nor an action that is given
   files of secrets: what it printed is how a value that slipped past the masking is found.
 
+### A project's own commands
+
+A project has things an operator does to it that no kit knows: looking at a queue,
+rebuilding an index, publishing a result. Writing each into this list would mean a
+change here for every new one. A `commands` line lets the project keep them itself:
+
+```
+commands example-web                 # its own commands: ops/commands.list in its repository
+look     example-web queue-depth,cache-stats   # the ones that only look
+```
+
+The project's file is a line for each command, a name and what to run, and nothing else:
+
+```
+# what an operator can ask of example-web
+queue-depth   scripts/ops/queue-depth.sh {env}
+reindex       scripts/ops/reindex.sh {env} {index}
+```
+
+It says nothing of permissions and nothing of this box: it is a list of commands, as a
+Makefile is a list of targets. The words follow the rules of an `action` line (plain
+words, a program or a path inside the project first, `{name}` for a value), and a
+command takes no `{commit}`. `commands example-web deploy/ops.list` names another place.
+
+- **Any name this list does not have is looked for there**:
+  `devbox-deploy example-web prd reindex index=users`.
+- **What it may do is this list's to say, never the project's.** A command is taken to
+  change things, and in a touch env needs a slip that names it
+  (`devbox deploy allow example-web prd reindex`). That slip covers that command and
+  nothing else, for one run (one that fails in its first minute does not count, three
+  times at most); no slip for a commit or for a listed action covers it. A command a
+  `look` line names goes with the listed plans: by the slip to look, and by any other
+  slip of that env, as a plan does. Moving a command to a `look` line is the
+  operator's act: an edit here and `devbox configure --admin`.
+- **It runs as the commit last deployed has it.** This command notes the commit of each
+  deploy that ends well, and a project's own command runs from a copy at that commit:
+  its file of commands and its scripts both. A command added to the repository is there
+  to run after the next deploy, which a slip let through. Which actions are deploys is
+  this list's to say: a kit's `deploy` is one, and a `deploys example-web <action>[,...]`
+  line names a project's own (an apply; where it takes no commit, what is noted is the
+  branch as that run had it). `devbox-deploy list` shows the commit on record.
+  - Where this box has no deploy to that env on record, it is the branch as it is now,
+    and the slip is for the branch as the operator saw it, as for any action. That is
+    so for every project until its next deploy through this box.
+  - A rollback does not move the note: the commands stay those of the last deploy.
+  - The note counts for the repository, the branch and the kind of env (open or touch)
+    it was made for. Change one of them in this list and there is none.
+  - If the commit on record is no longer on the branch (its history was rewritten), a
+    command of the project's own is refused and says so; the next deploy notes a new one.
+- **Files of secrets are this list's to give**: a `vaultfile` line may name a command
+  of the project's own, which then goes only by a slip that names it. `unkept` may name
+  one that a `look` line names. (In a project with a `commands` line, a `vaultfile`
+  line's action name is no longer checked against the list: a misspelt one is taken
+  for a command of the project's own. `devbox-deploy list` shows each as the list has it.)
+- **It runs with the env's change logins**, on the project's servers too. That a command
+  on a `look` line changes nothing is the project's code to keep, as for any plan; what
+  stands behind it is that the commit was reviewed and a deploy of it was let through.
+- A name the project's file does not have, or a line this box will not run, is refused
+  by line number once the run has its copy, and a slip is not spent on it. The file is
+  plain text: a character that is not (a line break only some editors show) refuses it.
+  The operator's machine cannot know what the file holds, so `allow` for a misspelt
+  name goes through; the slip it makes covers nothing.
+- The operator's machine asks the box for such a slip as what it is (`own=<name>`): a
+  box whose list has that name as an action refuses, and so does the other way round,
+  so that what was shown before the touch is what can run.
+
 ### The logins
 
 Master on your machine, in the protected folder:

@@ -732,6 +732,307 @@ check "an unkept action's run: its lines reach the caller and not the run's file
 out=$(wire "")
 check "and the same run of an action the list does not name is kept whole" \
   'has "$out" "rc=3" && has "$out" "FILE has the customer" && has "$out" "FILE ends, does not say not kept" && has "$out" "LOG is plain" && has "$out" "LIST is plain"' "$out"
+# A project's own commands: names the list does not have, looked for in the project's
+# file of commands as the commit last deployed has it. The real cmd_run again, with what
+# only root can do replaced by stand-ins.
+echo "a project's own commands"
+own() { # $1 = what to run (words), then: CMDS= the project's file, WAS= the commit on record, SLIP= kind=name, LIST= lines to add
+  SRC="$PY" TMPD="$SCRATCH" ARGS="$1" python3 -I - <<'PYT' 2>&1
+import importlib.machinery, importlib.util, json, os, sys, subprocess, types, pwd, tempfile, time, re
+ld = importlib.machinery.SourceFileLoader("dd", os.environ["SRC"])
+spec = importlib.util.spec_from_loader("dd", ld); dd = importlib.util.module_from_spec(spec); ld.exec_module(dd)
+T = tempfile.mkdtemp(dir=os.environ["TMPD"])
+dd.USERS_DIR = T + "/u"; dd.RUN = T + "/r"; dd.OUT_DIR = T + "/o"; dd.STATE = T + "/state"; dd.ALLOW_DIR = T + "/allow"
+os.makedirs(T + "/o"); os.makedirs(T + "/allow"); dd.boot_id = lambda: "b"
+TIP, WAS = "a" * 40, os.environ.get("WAS", "")
+base = "project p https://github.com/example/p.git\nenv p prd touch\nenv p dev open\naction p deploy apply sh dep.sh {commit}\naction p ship apply sh dep.sh tip\naction p tidy apply sh dep.sh tidy\naction p status plan sh st.sh\ndeploys p deploy,ship\n"
+P, e = dd.parse_list(base + os.environ.get("LIST", "commands p\nlook p depth\n"))
+assert not e, e
+dd.load_list = lambda: P
+me = pwd.getpwuid(os.getuid()); dd.pwd = types.SimpleNamespace(getpwnam=lambda n: me)
+for env in ("prd", "dev"):
+    for kind in ("open", "gated"):
+        b = dd.USERS_DIR + "/" + dd.run_user("p", env, kind)
+        os.makedirs(b + "/run"); os.makedirs(b + "/work")
+if WAS:
+    dd.deployed_note("p", "prd", P["p"], WAS, "r0")
+if os.environ.get("SLIP"):
+    k, v = os.environ["SLIP"].split("=")
+    a = {"project": "p", "env": "prd", "expires": time.time() + 600, "boot": "b", "made": 1, "starts": 0, "uses": 0, "tip": os.environ.get("SLIPTIP", TIP), k: (v if len(v) == 40 else TIP) if k == "commit" else v}
+    if k == "own":
+        del a["own"]; a.update(action=v, own=True)
+    json.dump(a, open(T + "/allow/s", "w"))
+dd.os = types.SimpleNamespace(**{k: getattr(os, k) for k in dir(os)})
+dd.os.lstat = lambda p: types.SimpleNamespace(st_uid=me.pw_uid if p.endswith("/work") else 0) if p.startswith(dd.USERS_DIR) else os.lstat(p)
+dd.os.lchown = lambda *a: None
+real = subprocess.Popen
+where = {}
+dd.subprocess = types.SimpleNamespace(call=lambda *a, **k: 1, Popen=lambda cmd, **k: real(cmd[cmd.index("--") + 1:], cwd=where["src"], **k),
+                                      PIPE=subprocess.PIPE, STDOUT=subprocess.STDOUT, DEVNULL=subprocess.DEVNULL)
+logs = []; dd.log = lambda *a: logs.append(a)
+dd.docker_down = lambda u: None; dd.docker_up = lambda u: None; dd.cred_dirs = lambda *a: []; dd.copy_home = lambda *a: None
+dd.ssh_into_home = lambda *a: {}; dd.azure_for = lambda *a: None; dd.give_tree = lambda *a: None; dd.cred_env = lambda d: {}
+dd.vault_file = lambda mount, entry, values=False: (b"X=fake\n", [])
+ru = dd.run_unit
+asked = {}
+def run_unit(unit, user, cwd, ef, argv, out, stdin=None, may_stop=True):
+    if out is not None:
+        return ru(unit, user, cwd, ef, argv, out, stdin, may_stop)
+    if unit.endswith("-src"):
+        sc = stdin.decode()
+        asked["commit"] = re.search(r"^COMMIT='(.*)'$", sc, re.M).group(1); asked["at"] = "AT='1'" in sc
+        src = re.search(r"^D='(.*)'$", sc, re.M).group(1); where["src"] = src
+        os.makedirs(src + "/ops", exist_ok=True)
+        open(src + "/ops/run.sh", "w").write('echo "RAN $*"\nexit ${RC:-0}\n')
+        open(src + "/dep.sh", "w").write('echo "DEPLOYED $1"\nexit ${DEPRC:-0}\n')
+        return 0, ("%s\n%s\n" % (os.environ.get("BRANCHTIP", TIP), asked["commit"] or os.environ.get("BRANCHTIP", TIP))).encode()
+    if unit.endswith("-cmds"):
+        asked["file"] = argv[-1]
+        if "CMDS" not in os.environ:
+            return 4, b""
+        return 0, os.environ["CMDS"].encode()
+    return 0, b""
+dd.run_unit = run_unit
+r, w = os.pipe(); saved = os.dup(1); os.dup2(w, 1); saved2 = os.dup(2); os.dup2(w, 2)
+try:
+    rc = dd.cmd_run("me", os.environ["ARGS"].split())
+except SystemExit as e:
+    rc = "die %s" % e.code
+except Exception:
+    import traceback
+    rc = "crash " + traceback.format_exc()
+sys.stdout.flush(); sys.stderr.flush(); os.dup2(saved, 1); os.dup2(saved2, 2); os.close(w)
+shown = b""
+while True:
+    d = os.read(r, 65536)
+    if not d:
+        break
+    shown += d
+print("rc=%s" % rc)
+print("asked: commit=%s at=%s file=%s" % (asked.get("commit", "-") [:4] or "tip", asked.get("at"), asked.get("file")))
+print("record=%s" % (dd.deployed_commit("p", "prd", P["p"]) or "none")[:4])
+print("slip=%s" % ("left" if os.path.exists(T + "/allow/s") else "gone"))
+print(shown.decode())
+PYT
+}
+F='# what an operator can ask of p
+depth    sh ops/run.sh depth {env}
+reindex  sh ops/run.sh reindex {env} {index}   # one index
+bad      sh ops/run.sh $(id)
+twice    sh ops/run.sh 1
+twice    sh ops/run.sh 2
+pinned   sh ops/run.sh {commit}'
+B=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+out=$(CMDS="$F" WAS=$B own "p prd reindex index=users")
+check "with no slip, a command of the project's own is refused, and told what to type" 'has "$out" "rc=die 1" && has "$out" "devbox deploy allow p prd reindex" && ! has "$out" "RAN"' "$out"
+out=$(CMDS="$F" WAS=$B SLIP=own=reindex own "p prd reindex index=users")
+check "with a slip that names it, it runs what the project's file says, with the values given" 'has "$out" "rc=0" && has "$out" "RAN reindex prd users"' "$out"
+check "from the copy as the commit last deployed has it, not as the branch has it now" 'has "$out" "asked: commit=bbbb at=True file=ops/commands.list" && has "$out" "the commit last deployed here (bbbbbbbbbbbb)"' "$out"
+check "and its slip is used up by that one run" 'has "$out" "slip=gone"' "$out"
+out=$(CMDS="$F" SLIP=own=reindex own "p prd reindex index=users")
+check "where this box has deployed nothing yet, it is the branch as the slip saw it, and says so" 'has "$out" "rc=0" && has "$out" "asked: commit=tip at=False" && has "$out" "no deploy of p prd on record"' "$out"
+out=$(CMDS="$F" WAS=$B SLIP=look=depth own "p prd depth")
+check "a command a look line names goes by a slip to look, which is not used up" 'has "$out" "rc=0" && has "$out" "RAN depth prd" && has "$out" "slip=left"' "$out"
+out=$(CMDS="$F" WAS=$B SLIP=look=depth own "p prd reindex index=users")
+check "a slip to look covers no command the look line does not name" 'has "$out" "rc=die 1" && ! has "$out" "RAN"' "$out"
+out=$(CMDS="$F" WAS=$B SLIP=commit=x own "p prd reindex index=users")
+check "nor does a slip for a commit" 'has "$out" "rc=die 1" && ! has "$out" "RAN"' "$out"
+out=$(CMDS="$F" WAS=$B SLIP=action=reindex own "p prd reindex index=users")
+check "nor one made for a listed action of that name (the two lists disagreed)" 'has "$out" "rc=die 1" && ! has "$out" "RAN"' "$out"
+out=$(CMDS="$F" WAS=$B SLIP=own=reindex own "p prd depth")
+check "a slip for one command of the project's own covers no other, not even one that only looks" 'has "$out" "rc=die 1" && ! has "$out" "RAN"' "$out"
+out=$(CMDS="$F" WAS=$B SLIP=own=status own "p prd status")
+check "nor a listed action, whatever its name" 'has "$out" "rc=die 1"' "$out"
+out=$(CMDS="$F" WAS=$B SLIP=commit=x own "p prd depth")
+check "a slip for a commit covers a command that only looks, as it covers a listed plan" 'has "$out" "rc=0" && has "$out" "RAN depth prd"' "$out"
+out=$(CMDS="$F" WAS=$B SLIP=own=reindex SLIPTIP=cccccccccccccccccccccccccccccccccccccccc own "p prd reindex index=users")
+check "a slip made when the branch was elsewhere covers nothing" 'has "$out" "rc=1" && has "$out" "not for this" && ! has "$out" "RAN"' "$out"
+out=$(CMDS="$F" WAS=$B LIST='commands p
+look p depth
+vaultfile p prd depth a/.env p.x' SLIP=own=depth VAULT=1 own "p prd depth")
+check "a slip for a command that is given files of secrets is used up by its one run, look line or not" 'has "$out" "rc=0" && has "$out" "RAN depth prd" && has "$out" "slip=gone"' "$out"
+V='commands p
+look p depth
+vaultfile p prd depth a/.env p.x'
+out=$(CMDS="$F" WAS=$B LIST="$V" SLIP=look=status own "p prd depth")
+check "a command that is given files of secrets is not covered by a slip to look, look line or not" 'has "$out" "rc=die 1" && ! has "$out" "RAN"' "$out"
+out=$(CMDS="$F" WAS=$B LIST="$V" SLIP=commit=x own "p prd depth")
+check "nor by a slip for a commit" 'has "$out" "rc=die 1" && ! has "$out" "RAN"' "$out"
+printf '# tidy note\xe2\x80\xa8reindex sh ops/run.sh hidden\n' > "$SCRATCH/sneak.list"
+out=$(CMDS="$(cat "$SCRATCH/sneak.list")" WAS=$B SLIP=own=reindex own "p prd reindex")
+check "a command hidden in a comment by a line break only some readers see is refused" 'has "$out" "rc=1" && has "$out" "not plain text" && ! has "$out" "RAN"' "$out"
+out=$(CMDS="$(printf 'depth sh ops/run.sh depth {env}\r\nother sh ops/run.sh x\r\n')" WAS=$B SLIP=look=depth own "p prd depth")
+check "a file with the line endings of Windows is read" 'has "$out" "rc=0" && has "$out" "RAN depth prd"' "$out"
+out=$(CMDS="$F" WAS=$B SLIP=own=list own "p prd list")
+check "a word of the deploy command's own is no command's name" 'has "$out" "rc=die 1" && has "$out" "not in the deploy list"' "$out"
+out=$(CMDS="$F" WAS=$B SLIP=own=nope own "p prd nope")
+check "a name the project's file does not have is refused, and the slip is not spent on it" 'has "$out" "rc=1" && has "$out" "have no '"'"'nope'"'"'" && has "$out" "slip=left" && ! has "$out" "RAN"' "$out"
+out=$(CMDS="$F" WAS=$B SLIP=own=bad own "p prd bad")
+check "a line with a piece of shell in it is refused by its number, and nothing of it is shown or run" 'has "$out" "rc=1" && has "$out" "line 4 of the project" && ! has "$out" "id)" && ! has "$out" "RAN"' "$out"
+out=$(CMDS="$F" WAS=$B SLIP=own=twice own "p prd twice")
+check "a name the file has twice is refused" 'has "$out" "rc=1" && has "$out" "twice (lines 5 and 6)" && ! has "$out" "RAN"' "$out"
+out=$(CMDS="$F" WAS=$B SLIP=own=pinned own "p prd pinned")
+check "a command of the project's own takes no {commit}" 'has "$out" "rc=1" && has "$out" "takes no {commit}" && ! has "$out" "RAN"' "$out"
+out=$(CMDS="$F" WAS=$B SLIP=own=reindex own "p prd reindex index=users commit=$B")
+check "and the caller names none for it" 'has "$out" "rc=die" && has "$out" "takes no commit" && ! has "$out" "RAN"' "$out"
+out=$(CMDS="$F" WAS=$B SLIP=own=reindex own "p prd reindex")
+check "the values it takes are asked for as for a listed action, and the slip is left" 'has "$out" "rc=1" && has "$out" "p reindex takes: index=..." && has "$out" "slip=left"' "$out"
+out=$(WAS=$B SLIP=own=reindex own "p prd reindex index=users")
+check "a project with no file of commands in that commit: refused, plainly" 'has "$out" "rc=1" && has "$out" "no usable file of commands at ops/commands.list" && has "$out" "slip=left"' "$out"
+out=$(CMDS="$(head -c 70000 /dev/zero | tr '\0' 'x')" WAS=$B SLIP=own=reindex own "p prd reindex index=users")
+check "a file too long to be a list of commands is refused" 'has "$out" "rc=1" && has "$out" "it is too long"' "$(printf '%s' "$out" | head -c 600)"
+out=$(CMDS="$F" LIST="" own "p prd reindex index=users")
+check "a project the list gives no commands line runs nothing of its own" 'has "$out" "rc=die 1" && has "$out" "not in the deploy list" && has "$out" "asked: commit=- "' "$out"
+out=$(CMDS="$F" LIST="commands p deploy/ops.list" WAS=$B SLIP=own=reindex own "p prd reindex index=users")
+check "the list may say where the project keeps the file" 'has "$out" "rc=0" && has "$out" "file=deploy/ops.list"' "$out"
+out=$(CMDS="$F" own "p dev depth")
+check "in an open env it needs no slip" 'has "$out" "rc=0" && has "$out" "RAN depth dev"' "$out"
+out=$(SLIP=commit=x own "p prd deploy")
+check "a deploy that ends well is put on record as what is deployed there" 'has "$out" "rc=0" && has "$out" "DEPLOYED aaaa" && has "$out" "record=aaaa"' "$out"
+out=$(WAS=$B SLIP=action=ship own "p prd ship")
+check "so is one that takes no commit (it deploys the branch as it is): a deploys line says which actions are deploys" 'has "$out" "rc=0" && has "$out" "record=aaaa"' "$out"
+E=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+out=$(WAS=$B SLIP=action=ship own "p prd ship commit=$E")
+check "a commit named for a deploy that takes none is refused: it would be noted, and never deployed" 'has "$out" "rc=die" && has "$out" "p ship takes: no values" && has "$out" "record=bbbb" && ! has "$out" "DEPLOYED"' "$out"
+out=$(WAS=$B SLIP=commit=$E own "p prd deploy commit=$E")
+check "a deploy of an earlier commit notes that commit, not where the branch is" 'has "$out" "rc=0" && has "$out" "DEPLOYED eeee" && has "$out" "record=eeee"' "$out"
+out=$(WAS=$B SLIP=action=tidy own "p prd tidy")
+check "an apply that is no deploy leaves the record as it was" 'has "$out" "rc=0" && has "$out" "DEPLOYED tidy" && has "$out" "record=bbbb"' "$out"
+out=$(CMDS="$F" WAS=$B SLIP=own=reindex own "p prd reindex index=users")
+check "and so does a command of the project's own" 'has "$out" "rc=0" && has "$out" "record=bbbb"' "$out"
+out=$(DEPRC=3 WAS=$B SLIP=commit=x own "p prd deploy")
+check "one that fails leaves the record as it was" 'has "$out" "rc=3" && has "$out" "record=bbbb"' "$out"
+out=$(WAS=$B SLIP=look=status own "p prd status")
+check "a listed action still runs from the branch as it is, whatever is on record" 'has "$out" "asked: commit=tip at=False"' "$out"
+# The copy itself, against a real repository: at the commit asked for, and the branch's
+# newest commit still reported as where the branch is.
+G="$SCRATCH/ownrepo"; mkdir -p "$G"
+git -C "$G" init -q -b main; git -C "$G" config user.email t@example.invalid; git -C "$G" config user.name t
+mkdir "$G/ops"; echo "depth sh ops/one.sh" > "$G/ops/commands.list"; git -C "$G" add -A; git -C "$G" commit -q -m one; C_ONE=$(git -C "$G" rev-parse HEAD)
+echo "depth sh ops/two.sh" > "$G/ops/commands.list"; git -C "$G" add -A; git -C "$G" commit -q -m two; C_TWO=$(git -C "$G" rev-parse HEAD)
+SRC="$PY" python3 -I -c 'import importlib.machinery, importlib.util, os
+ld = importlib.machinery.SourceFileLoader("dd", os.environ["SRC"]); m = importlib.util.module_from_spec(importlib.util.spec_from_loader("dd", ld)); ld.exec_module(m)
+print(m.CHECKOUT); print("#####"); print(m.READ_COMMANDS)' > "$SCRATCH/co.txt"
+sed '/^#####$/,$d' "$SCRATCH/co.txt" > "$SCRATCH/co.sh"; sed '1,/^#####$/d' "$SCRATCH/co.txt" > "$SCRATCH/rc.sh"
+got=$(D="$SCRATCH/owncopy" URL="file://$G" BR=main COMMIT=$C_ONE AT=1 bash "$SCRATCH/co.sh" 2>&1 | tr '\n' ' ')
+check "the copy is the commit asked for, and the branch is still said to be where it is" '[ "$got" = "$C_TWO $C_ONE " ] && grep -q one.sh "$SCRATCH/owncopy/ops/commands.list"' "$got"
+got=$(D="$SCRATCH/owncopy" URL="file://$G" BR=main COMMIT= bash "$SCRATCH/co.sh" 2>&1 | tr '\n' ' ')
+check "without that, the copy is the branch as it is now, as for every listed action" '[ "$got" = "$C_TWO $C_TWO " ] && grep -q two.sh "$SCRATCH/owncopy/ops/commands.list"' "$got"
+got=$(cd "$SCRATCH/owncopy" && bash -c "$(cat "$SCRATCH/rc.sh")" read ops/commands.list 2>&1)
+check "the file of commands is read out of the copy" '[ "$got" = "depth sh ops/two.sh" ]' "$got"
+echo "depth sh ops/changed-on-disk.sh" > "$SCRATCH/owncopy/ops/commands.list"
+got=$(cd "$SCRATCH/owncopy" && bash -c "$(cat "$SCRATCH/rc.sh")" read ops/commands.list 2>&1)
+check "as the commit has it, whatever the copy on disk shows" '[ "$got" = "depth sh ops/two.sh" ]' "$got"
+mkdir "$SCRATCH/elsewhere"; echo "secret sh x" > "$SCRATCH/elsewhere/c.list"
+ln -s "$SCRATCH/elsewhere/c.list" "$G/ops/linked.list"; git -C "$G" add -A; git -C "$G" commit -q -m link
+D="$SCRATCH/owncopy" URL="file://$G" BR=main COMMIT= bash "$SCRATCH/co.sh" >/dev/null 2>&1
+got=$(cd "$SCRATCH/owncopy" && bash -c "$(cat "$SCRATCH/rc.sh")" read ops/linked.list 2>&1; echo "rc=$?")
+check "never through a link in its place" 'has "$got" "rc=4" && ! has "$got" "secret"' "$got"
+got=$(cd "$SCRATCH/owncopy" && bash -c "$(cat "$SCRATCH/rc.sh")" read ops/nothing.list 2>&1; echo "rc=$?")
+check "a file the commit does not have is said to be missing" 'has "$got" "rc=4" && has "$got" "no such file"' "$got"
+# The record is of one project and env, and of the repository, branch and kind of env it was made for.
+out=$(SRC="$PY" TMPD="$SCRATCH" python3 -I - <<'PYT' 2>&1
+import importlib.machinery, importlib.util, os, tempfile
+ld = importlib.machinery.SourceFileLoader("dd", os.environ["SRC"])
+m = importlib.util.module_from_spec(importlib.util.spec_from_loader("dd", ld)); ld.exec_module(m)
+m.STATE = tempfile.mkdtemp(dir=os.environ["TMPD"])
+def t(name, cond): print(("ok   " if cond else "FAIL ") + name)
+L = "project a.b https://github.com/example/x.git\nenv a.b c touch\naction a.b deploy apply sh d.sh\ncommands a.b\nproject a https://github.com/example/x.git\nenv a b.c open\naction a deploy apply sh d.sh\ncommands a\n"
+P, e = m.parse_list(L); assert not e, e
+C1, C2 = "1" * 40, "2" * 40
+m.deployed_note("a", "b.c", P["a"], C1, "r1")
+t("two projects and envs whose names run together with a dot do not share a record", m.deployed_commit("a.b", "c", P["a.b"]) is None and m.deployed_commit("a", "b.c", P["a"]) == C1)
+m.deployed_note("a.b", "c", P["a.b"], C2, "r2")
+Q, e = m.parse_list(L.replace("env a.b c touch", "env a.b c open")); assert not e, e
+t("a record made for an env of another kind does not count", m.deployed_commit("a.b", "c", Q["a.b"]) is None and m.deployed_commit("a.b", "c", P["a.b"]) == C2)
+Q, e = m.parse_list(L.replace("example/x.git\nenv a.b", "example/y.git\nenv a.b")); assert not e, e
+t("nor one made for another repository", m.deployed_commit("a.b", "c", Q["a.b"]) is None)
+open(m.deployed_path("a.b", "c"), "w").write('{"commit": "zz", "url": "https://github.com/example/x.git", "branch": "main", "gate": "touch"}')
+t("a record that names no commit is none", m.deployed_commit("a.b", "c", P["a.b"]) is None)
+m.deployed_note("a.b", "c", P["a.b"], C2, "r3")
+Q, e = m.parse_list(L.replace("https://github.com/example/x.git\nenv a.b", "https://github.com/example/x.git release\nenv a.b")); assert not e, e
+t("nor one made for another branch", m.deployed_commit("a.b", "c", Q["a.b"]) is None and m.deployed_commit("a.b", "c", P["a.b"]) == C2)
+import json, time
+m.ALLOW_DIR = tempfile.mkdtemp(dir=os.environ["TMPD"]); m.boot_id = lambda: "b"; m.log = lambda *a: None
+O, e = m.parse_list("project p https://github.com/example/p.git\nenv p prd touch\naction p status plan sh st.sh\ncommands p\n"); assert not e, e
+m.load_list = lambda: O
+import io, contextlib
+with contextlib.redirect_stdout(io.StringIO()):
+    m.op_allow("op", ["p", "prd", "600", "own=reindex", "tip=" + C1])
+got = m.slips()
+t("the box makes a slip for a command of the project's own as one: for that command, and marked", len(got) == 1 and got[0].get("action") == "reindex" and got[0].get("own") is True)
+f = lambda act, lvl, own: bool(m.slips_for("p", "prd", act, lvl, False, own=own))
+t("which covers that command, and neither a listed plan nor another command", f("reindex", "apply", True) and not f("status", "plan", False) and not f("other", "apply", True))
+st = m.slip_take(got[0]); got[0]["starts"] += 1
+t("taken for a run and put back, it is still that", m.slip_back(got[0], st, time.time() + 5) and m.slips()[0].get("own") is True and not f("status", "plan", False))
+# what the box grants, by the word it is asked with
+R, e = m.parse_list("project p https://github.com/example/p.git\nenv p prd touch\naction p deploy apply sh dep.sh {commit}\naction p status plan sh st.sh\naction p restart apply sh r.sh\ncommands p\nlook p depth,files\nvaultfile p prd files a/.env p.x\n"); assert not e, e
+r = lambda kind, val: m.slip_refusal("p", "prd", R["p"], kind, val)
+t("own= is granted for a command of the project's own that changes things, or is given files", r("own", "reindex") is None and r("own", "files") is None)
+t("and not for one that only looks, a listed action, or a word of the command's own", all(r("own", x) for x in ("depth", "status", "restart", "list")))
+t("look= is granted for a command a look line names, and no other of the project's own", r("look", "depth") is None and r("look", "reindex") and r("look", "files"))
+t("action= is not granted for a name this box's list does not have", r("action", "reindex") and r("action", "depth") and r("action", "restart") is None)
+U, e = m.parse_list("project only https://github.com/example/o.git\nenv only prd touch\ncommands only\n")
+t("a project may have commands of its own and no listed action", not e)
+t("and its runs under a slip have their user", [x[3] for x in m.list_users(U)] == ["gated"])
+K, e = m.parse_list("project k https://github.com/example/k.git\nenv k prd touch\nkit k linux deploy/kit\n")
+t("a kit's deploy is a deploy", not e and "deploy" in K["k"]["deploys"] and "rollback" not in K["k"]["deploys"])
+t("deploys names apply actions of the list", m.parse_list("project k https://github.com/example/k.git\nenv k prd touch\naction k st plan sh s.sh\ndeploys k st\n")[1] and m.parse_list("project k https://github.com/example/k.git\nenv k prd touch\naction k st plan sh s.sh\ndeploys k nope\n")[1])
+import io, contextlib
+said = io.StringIO()
+with contextlib.redirect_stdout(said):
+    m.load_list = lambda: R; m.cmd_list("me", [])
+g = said.getvalue()
+t("list says where the project's own commands are, and which the list knows", "ops/commands.list" in g and "no deploy there on record" in g and "needs a permission slip that names it" in g
+  and any("depth" in l and "only looks" in l for l in g.splitlines()) and any("files" in l and "only a slip that names it" in l and "only looks" not in l for l in g.splitlines()))
+PYT
+)
+while IFS= read -r line; do
+  case "$line" in "ok   "*) ok "${line#ok   }" ;; "FAIL "*) bad "${line#FAIL }" ;; *) bad "unexpected output" "$line" ;; esac
+done <<EOT
+$out
+EOT
+# The list's side of it.
+cl() { printf 'project p https://github.com/example/p.git\nenv p prd touch\naction p deploy apply sh dep.sh {commit}\naction p status plan sh st.sh\n%s\n' "$1" > "$L"; chk; }
+cl 'commands p
+look p depth,queue'
+s=$(python3 -I "$PY" slips "$L" | tr '\n' ';')
+check "what a slip can name: the commands a look line names, and a row that says the project has its own" '[ $rc -eq 0 ] && has "$s" "p prd look depth;" && has "$s" "p prd look queue;" && has "$s" "p prd commands ops/commands.list;"' "$rc $out $s"
+cl 'commands p
+look p depth
+vaultfile p prd depth,reindex a/.env p.x'
+s=$(python3 -I "$PY" slips "$L" | tr '\n' ';')
+check "a command that is given files of secrets is asked for by name, look line or not" '[ $rc -eq 0 ] && has "$s" "p prd own depth;" && ! has "$s" "look depth"' "$rc $out $s"
+clrefuse() { cl "$2"; want=$3; check "$1 is refused" '[ $rc -ne 0 ] && has "$out" "$want"' "rc=$rc $out"; }
+clrefuse "a look line for a project with no commands line" 'look p depth' "has none"
+clrefuse "a look line that names a listed action" 'commands p
+look p status' "is an action of this list"
+clrefuse "two commands lines" 'commands p
+commands p ops/other.list' "two commands lines"
+clrefuse "a file of commands that climbs out of the project" 'commands p ../ops.list' "needs: commands"
+clrefuse "a file of commands inside .git" 'commands p .git/cmds' "needs: commands"
+clrefuse "a look line that names a command twice" 'commands p
+look p depth,depth' "needs: look"
+clrefuse "unkept for a command no look line names" 'commands p
+unkept p reindex' "unkept names"
+clrefuse "a vaultfile for a name of nothing, where the project has no commands line" 'vaultfile p prd reindex a/.env p.x' "a vaultfile names"
+cl 'commands p
+look p depth
+unkept p depth'
+check "a command that only looks may have its output not kept" '[ $rc -eq 0 ]' "$out"
+# The operator's machine: a name the list does not have is asked for as that command, once.
+good; cp "$L" "$DH/deploy.list"; printf 'commands example-web\nlook example-web depth\n' >> "$DH/deploy.list"
+s=$(render eval 'deploy_commit() { echo "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa first line"; }; vaulthelper_host() { echo 192.0.2.7; }; vault_admin() { echo "SENT $*"; }; deploy_allow example-web prd reindex 10m')
+check "allow: a name the list does not have, in a project with its own commands, is asked for as that command" 'has "$s" "SENT" && has "$s" "own=reindex" && has "$s" "one run" && has "$s" "that command and nothing else" && has "$s" "ops/commands.list" && ! has "$s" "it also covers"' "$s"
+s=$(render eval 'deploy_commit() { echo "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa first line"; }; vaulthelper_host() { echo 192.0.2.7; }; vault_admin() { echo "SENT $*"; }; deploy_allow example-web prd list')
+check "allow: a word of the deploy command's own is refused before the touch" '! has "$s" "SENT" && has "$s" "can be no command"' "$s"
+s=$(render eval 'deploy_commit() { echo "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa first line"; }; vaulthelper_host() { echo 192.0.2.7; }; vault_admin() { echo "SENT $*"; }; deploy_allow example-web prd')
+check "allow: a slip for a commit says it covers the commands a look line names too" 'has "$s" "SENT" && has "$s" "the project'"'"'s own commands that the list'"'"'s look line names"' "$s"
+s=$(render eval 'deploy_commit() { echo "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa first line"; }; vaulthelper_host() { echo 192.0.2.7; }; vault_admin() { echo "SENT $*"; }; deploy_allow example-web prd depth')
+check "allow: a command a look line names is asked for as one to look" 'has "$s" "look=depth" && has "$s" "LOOK"' "$s"
+good; cp "$L" "$DH/deploy.list"
+s=$(render eval 'deploy_commit() { echo x; }; vault_admin() { echo "SENT $*"; }; deploy_allow example-web prd reindex')
+check "allow: with no commands line, such a name is still refused before the touch" '! has "$s" "SENT" && has "$s" "is not an action of"' "$s"
 # The list is read once for a command, and again when it has changed.
 s=$(render eval 'deploy_list_prime; deploy_ask users | wc -l; printf "project example-two https://github.com/example/two.git\nenv example-two dev open\naction example-two status read x.sh\n" >> "$DEVBOX_HOME/deploy.list"; deploy_ask users | wc -l; echo "action nope x apply y.sh" >> "$DEVBOX_HOME/deploy.list"; deploy_ask users || echo REFUSED')
 check "a list changed in the middle of a command is read again, and a bad one refused" '[ "$(printf "%s\n" "$s" | sed -n 1p | tr -d " ")" != "$(printf "%s\n" "$s" | sed -n 2p | tr -d " ")" ] && has "$s" "REFUSED"' "$s"

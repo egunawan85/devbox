@@ -233,6 +233,14 @@ Where it is present:
 - Some environments need a permission from me first. The
   command says so when it refuses. Ask me for it; do not retry
   or try another route.
+- Where the list says a project has commands of its own, any
+  other name is looked for in the project's own file of
+  commands (the list names the file):
+  `sudo devbox-deploy <project> <env> <name>`. The list shows,
+  for each env, which commit's copy of that file is used: the
+  one last deployed, so a command added to the file can be
+  run after the next deploy. Each needs a permission from me
+  that names it, unless the list says it only looks.
 - `sudo devbox-deploy output [run]` shows a run again (not
   the output of an action the list marks as not kept, such as
   a log: that is shown once, to whoever ran it), and

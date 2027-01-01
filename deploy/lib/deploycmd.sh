@@ -297,7 +297,7 @@ deploy_commit() { # url branch [commit]
 #   time is 90s, 15m or 2h; default 2h, most 8h.
 deploy_allow() {
   deploy_list_prime
-  local project=${1:-} env=${2:-} t=2h secs n unit host until x commit= action= line url branch got tip subject id what csubject= can names hint kind looks look
+  local project=${1:-} env=${2:-} t=2h secs n unit host until x commit= action= line url branch got tip subject id what csubject= can names hint kind looks look own=0 cmdfile=
   local usage="usage: $(basename "$0") deploy allow <project> <env> [commit | action] [time, e.g. 30m or 2h]"
   deploy_name_ok "$project" && deploy_name_ok "$env" || die "$usage"
   shift 2
@@ -347,15 +347,27 @@ CAN
   or: }$(basename "$0") deploy allow $project $env <$names>"
   [ -z "$looks" ] || hint="${hint:+$hint
   or: }to look and change nothing, $(basename "$0") deploy allow $project $env <$looks>"
+  # A project whose own commands the box runs: any other name is one of those, and is
+  # asked for as that (own=<name>): a slip that covers that command and nothing else.
+  # (Whether the project has it is known on the box, from the commit last deployed: a
+  # name it does not have gives a slip that covers nothing.)
+  case "$can" in *$'\ncommands '*) cmdfile=${can##*$'\ncommands '}; cmdfile=${cmdfile%%$'\n'*}
+    hint="${hint:+$hint
+  or: }for a command of the project's own (its $cmdfile), $(basename "$0") deploy allow $project $env <its name>   (action=<its name>, if it reads as a commit or a time)" ;; esac
   [ -n "$hint" ] && hint="Type: $hint" || hint="The list gives '$project' '$env' nothing a slip could be for."
   look=0
   if [ -n "$action" ]; then
     case "$can" in
       *$'\n'"action $action"$'\n'*) ;;
       *$'\n'"look $action"$'\n'*) look=1 ;;
+      *$'\n'"own $action"$'\n'*) own=1 ;;
       *$'\n'"covered $action read"$'\n'*) die "allow: '$action' only reads, and needs no slip. Nothing was asked of you. Run it: $(basename "$0") deploy $project $env $action   (with the values it takes, if any)" ;;
       *$'\n'"takes $action"$'\n'*) die "allow: '$action' takes a commit, so its slip names the commit and not the action. Nothing was asked of you. Type: $(basename "$0") deploy allow $project $env" ;;
-      *) die "allow: '$action' is not an action of '$project' in the deploy list. Nothing was asked of you. $hint" ;;
+      *) [ -n "$cmdfile" ] || die "allow: '$action' is not an action of '$project' in the deploy list. Nothing was asked of you. $hint"
+         # What the box would never take for a command's name is refused here, before the touch.
+         case "$can" in *$'\n'"reserved $action"$'\n'*) die "allow: '$action' is a word of the deploy command's own, and can be no command's name. Nothing was asked of you. $hint" ;; esac
+         [ "${#action}" -le 64 ] || die "allow: a command's name is 64 characters at most. Nothing was asked of you."
+         own=1 ;;
     esac
   else
     case "$can" in *$'\ncommit\n'*) ;; *) die "allow: no action of '$project' that needs a slip takes a commit, so a slip names the action. Nothing was asked of you. $hint" ;; esac
@@ -365,6 +377,8 @@ CAN
   tip=${got%% *}; subject=; [ "$got" = "$tip" ] || subject=${got#* }
   if [ "$look" = 1 ]; then
     what="look=$action"   # said to the box as what it is: it gives no slip to look for a name that changes things there
+  elif [ "$own" = 1 ]; then
+    what="own=$action"      # said to the box as what it is: it gives no such slip for a name its list has as an action
   elif [ -n "$action" ]; then
     what="action=$action"
   elif [ -n "$commit" ]; then
@@ -385,6 +399,19 @@ CAN
       echo "    $(printf '%s' "$looks" | sed 's/ | /, /g; s/action=//g')"
       echo "  (these log in with the project's change logins, to its servers too: that they change"
       echo "  nothing is the project's code to keep, as for any plan. '$DEVBOX_USER' reads what they print)"
+      case "$can" in *$'\nownlook '*)
+        echo "  (those of them that are the project's own commands run what its $cmdfile says in the"
+        echo "  commit last deployed to '$env' from the box, or in $branch as it is now where the box has"
+        echo "  no deploy there on record: the list's look line is what says they only look)" ;; esac
+    elif [ "$own" = 1 ]; then
+      echo "  let '$DEVBOX_USER' run '$action' on '$project' '$env', with the values it chooses: one run."
+      echo "  '$action' is not an action of the deploy list: it is a command of the project's own, and"
+      echo "  what it runs is what the project's $cmdfile says in the commit last deployed to '$env'"
+      echo "  from the box (where the box has no deploy there on record: in $branch as it is now)."
+      echo "  It runs with the project's change logins, on its servers too, and may change anything"
+      echo "  there. This permission covers that command and nothing else: if the project has no"
+      echo "  such command, it covers nothing."
+      echo "  if the deploy list gives '$action' files of secrets, that run is handed them"
     elif [ -n "$action" ]; then
       echo "  let '$DEVBOX_USER' run '$action' on '$project' '$env', with the values it chooses:"
       echo "  once if it changes things; a plan (a dry run) any number of times until the time is up"
@@ -400,9 +427,10 @@ CAN
     echo "  a new commit on $branch ends this permission"
     [ -n "$action" ] || echo "  this covers every listed action that takes a commit, for that commit; a deploy that"
     [ -n "$action" ] || echo "  fails may be tried once more, and one that succeeds ends this permission"
-    [ "$look" = 1 ] || echo "  it also covers the listed plan actions that take no commit, any number of times"
-    [ "$look" = 1 ] || echo "  (but not an action that is given files of secrets: only a permission that names one"
-    [ "$look" = 1 ] || echo "  of those covers them, its plan too -- and such a run's code is handed those files)"
+    [ "$look" = 1 ] || [ "$own" = 1 ] || echo "  it also covers the listed plan actions that take no commit, any number of times"
+    case "$can" in *$'\nownlook '*) [ "$look" = 1 ] || [ "$own" = 1 ] || echo "  and the project's own commands that the list's look line names" ;; esac
+    [ "$look" = 1 ] || [ "$own" = 1 ] || echo "  (but not an action that is given files of secrets: only a permission that names one"
+    [ "$look" = 1 ] || [ "$own" = 1 ] || echo "  of those covers them, its plan too -- and such a run's code is handed those files)"
     [ "$look" = 1 ] || echo "  a run that fails in its first minute does not count, three times at most"
     if [ "$look" = 1 ]; then echo "  an earlier permission to look at '$project' '$env' is replaced; one for a change is left as it is"
     elif [ -n "$action" ]; then echo "  an earlier permission for '$action' on '$project' '$env' is replaced"
