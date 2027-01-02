@@ -1016,7 +1016,10 @@ def op_allow(actor, args):
         "%ds, branch at %s%s" % (secs, tip[:12], "" if values is None else ", with exactly: %s" % (values_text(values) or "no values")))
     print("allowed: %s %s, %s: %s, within %ds" % (
         project, env, slip_what(a), "its plan actions, and an apply (tried again once if it fails)" if kind == "commit"
-        else "one run of it, as %s has it, and nothing else" % ("the commit last deployed here (%s)" % was[:12] if was else "the branch now (this box has no deploy there on record)") if kind in ("own", "ask")
+        else "one run of it, as %s has it, and nothing else" % (
+            "the commit last deployed here (%s)" % was[:12] if was
+            else "the branch now (this box has no deploy there on record)" if deployed_readable(project, env)
+            else "the commit last deployed here (or the branch now, where there is none)") if kind in ("own", "ask")
         else "the plan actions that take no commit and are given no files of secrets (%s), any number of times; nothing that changes things" % ", ".join(slip_looks(P[project], env)) if kind == "look"
         else "one apply" if action_level(P[project], val) == "apply"
         else "its runs (a plan: any number, each given its files of secrets)", secs))
@@ -1245,12 +1248,28 @@ def deployed_commit(project, env, p):
         return None
 
 
+def deployed_readable(project, env):
+    """Can this process tell whether there is a note: it can read the folder the note would be in."""
+    d = os.path.dirname(deployed_path(project, env))
+    top = os.path.dirname(d)
+    if not os.path.isdir(top):
+        return os.access(STATE, os.R_OK | os.X_OK)
+    if not os.path.isdir(d):
+        return os.access(top, os.R_OK | os.X_OK)
+    return os.access(d, os.R_OK | os.X_OK) and (not os.path.exists(deployed_path(project, env)) or os.access(deployed_path(project, env), os.R_OK))
+
+
 def deployed_note(project, env, p, commit, rid):
     d = os.path.dirname(deployed_path(project, env))
-    os.makedirs(d, mode=0o700, exist_ok=True)
+    os.makedirs(d, mode=0o755, exist_ok=True)
     tmp = os.path.join(d, ".%s.%s" % (env, rid))
     with open(tmp, "w") as f:
         json.dump({"commit": commit, "at": int(time.time()), "run": rid, "url": p["url"], "branch": p["branch"], "gate": p["envs"][env]}, f)
+    # A commit's id is no secret, and whoever makes slips (a user of its own, not root)
+    # says which commit a slip's command is read from: root's to write, anyone's to read.
+    for x in (os.path.dirname(d), d):
+        os.chmod(x, 0o755)
+    os.chmod(tmp, 0o644)
     os.rename(tmp, deployed_path(project, env))
 
 # In the run's own ~/.gitconfig, not in GIT_CONFIG_* variables: a project's deploy script
