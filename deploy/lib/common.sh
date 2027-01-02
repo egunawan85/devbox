@@ -1262,7 +1262,7 @@ main() {
     doctor)    cmd_doctor "$@" ;;
     toolchain) cmd_toolchain "$@" ;;
     vault)     cmd_vault "$@" ;;
-    deploy)    cmd_deploy "$@" ;;
+    deploy|ops) cmd_deploy "$@" ;;   # `ops`: the same, under the name the box's command has now (devbox-ops)
     test-login) cmd_test_login "$@" ;;
     down)      cmd_down "$@" ;;
     help|-h|--help) usage ;;

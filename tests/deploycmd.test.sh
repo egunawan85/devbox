@@ -345,7 +345,10 @@ s=$(render deploycmd_box_script); rc=$?
 check "with one, it builds" '[ $rc -eq 0 ]' "$s"
 check "it is valid bash" 'printf "%s\n" "$s" | bash -n'
 check "it carries the list" 'has "$s" "action  example-web deploy   apply make -C infra release"'
-check "the sudo rule names the script and nothing else" 'has "$s" "ALL=(root) NOPASSWD: /usr/local/sbin/devbox-deploy\\n"'
+rule=$(printf '%s\n' "$s" | grep -F 'NOPASSWD' | grep -F 'printf')
+check "the sudo rule names the script, under its two names, and nothing else" '[ "$rule" = "t=\$(mktemp); printf '"'"'%s ALL=(root) NOPASSWD: /usr/local/sbin/devbox-deploy\\n%s ALL=(root) NOPASSWD: /usr/local/sbin/devbox-ops\\n'"'"' \"\$LOGIN\" \"\$LOGIN\" > \"\$t\"" ]' "$rule"
+check "and no other line of the script writes a sudo rule for the login user" '[ "$(printf "%s\n" "$s" | grep -c "NOPASSWD")" = 1 ]' "$(printf '%s\n' "$s" | grep "NOPASSWD")"
+check "devbox-ops is installed as a link to the one script, in both folders" 'has "$s" "for l in /usr/local/sbin/devbox-ops /usr/local/bin/devbox-ops; do" && has "$s" "ln -s /usr/local/sbin/devbox-deploy \"\$l\"" && has "$s" "devbox-ops is that same script"'
 check "it makes a locked user for each project and env, whose home is root's" 'has "$s" "opd-" && has "$s" "passwd -l" && has "$s" "install -d -o root -g root -m 0711 \"\$d\" \"\$d/run\""'
 check "logins are kept for root alone" 'has "$s" "install -d -o root -g root -m 0700 /etc/devbox/deploy/cred"'
 s=$(render admin_root_body)

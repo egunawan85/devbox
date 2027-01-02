@@ -1,7 +1,9 @@
 #!/usr/bin/python3 -I
 # Managed by devbox configure. Do not edit.
-"""devbox-deploy <project> <env> <action> [name=value ...]
-devbox-deploy list | allowed | revoke [project [env]] | output [run id] | stop [run id]
+"""devbox-ops <project> <env> <action> [name=value ...]
+devbox-ops list | allowed | revoke [project [env]] | output [run id] | stop [run id]
+(devbox-deploy is the same command under its first name: it deploys, and does the rest
+of what an operator does to a project's servers.)
 
 Runs one of a project's listed actions (deploy, rollback, status, ...) with logins the
 login user cannot read. Root-owned; the login user may start it (one sudo rule) but cannot
@@ -649,7 +651,7 @@ def slip_refusal(project, env, p, kind, val):
     if val not in acts:
         lv = command_level(p, val)
         if lv is None:
-            return "not in the deploy list: %s %s   (see: devbox-deploy list)" % (project, val[:64])
+            return "not in the deploy list: %s %s   (see: devbox-ops list)" % (project, val[:64])
         # A command of the project's own: one a look line names, and that is given no
         # files of secrets, goes by a slip to look; any other by a slip that names it.
         looky = val in slip_looks(p, env)
@@ -867,7 +869,7 @@ def write_mark(project, env):
             os.unlink(tmp)
         except OSError:
             pass
-        sys.stderr.write("devbox-deploy: could not mark %s %s (%s): a run going on now may keep its slip -- stop it: devbox-deploy stop\n" % (project, env, err.strerror))
+        sys.stderr.write("devbox-deploy: could not mark %s %s (%s): a run going on now may keep its slip -- stop it: devbox-ops stop\n" % (project, env, err.strerror))
         return False
 
 
@@ -1565,12 +1567,12 @@ def write_envfile(path, env):
 def cmd_run(actor, args):
     P = load_list()
     if len(args) < 3:
-        die("usage: devbox-deploy <project> <env> <action> [name=value ...]   (see: devbox-deploy list)")
+        die("usage: devbox-ops <project> <env> <action> [name=value ...]   (see: devbox-ops list)")
     project, envn, action = args[0], args[1], args[2]
     what = "%s/%s" % (project[:64], envn[:64])
     if project not in P or envn not in P[project]["envs"] or action_level(P[project], action) is None:
         log(actor, "deploy", what, action[:64], "refused: not in the list")
-        die("not in the deploy list: %s %s %s   (see: devbox-deploy list)" % (project, envn, action), 1)
+        die("not in the deploy list: %s %s %s   (see: devbox-ops list)" % (project, envn, action), 1)
     p = P[project]
     # A name the list does not have is one of the project's own commands: what it runs is
     # known once this run has its copy of the project (below).
@@ -1632,7 +1634,7 @@ def cmd_run(actor, args):
     try:
         fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        die("another run for %s %s is going on -- see: devbox-deploy stop" % (project, envn), 1)
+        die("another run for %s %s is going on -- see: devbox-ops stop" % (project, envn), 1)
     slip, cands = None, []
     t0 = time.time()       # a revoke from here on stops this run, and its slip is not put back
     takes_commit = "commit" in need
@@ -1843,7 +1845,7 @@ def cmd_run(actor, args):
         # be made to wait, and nothing may wait between that look and the action.
         out.say("running: %s" % " ".join(argv))
         if action in p["unkept"]:
-            out.say("the list says %s's output is not kept: it is shown here, and `devbox-deploy output` will not have it" % action)
+            out.say("the list says %s's output is not kept: it is shown here, and `devbox-ops output` will not have it" % action)
         if STOP["n"]:
             raise RuntimeError("stopped before the action began")
         if slip is not None:
@@ -1883,7 +1885,7 @@ def cmd_run(actor, args):
         mark = os.path.join(RUN, "lock", rid + ".stopped")
         if os.path.exists(mark):
             os.unlink(mark)
-            out.say("stopped on request (devbox-deploy stop)")
+            out.say("stopped on request (devbox-ops stop)")
             rc = rc or 143        # a stopped run is never a success
             stopped = True
         stopped = stopped or STOP["n"] > 0
@@ -1944,7 +1946,7 @@ def cmd_list(actor, args):
         if p["kit"]:
             print("  kit:     %s, in %s" % p["kit"])
         if p["commands"]:
-            print("  its own: any command in the project's %s:  devbox-deploy %s <env> <name> [name=value ...]" % (p["commands"], name))
+            print("  its own: any command in the project's %s:  devbox-ops %s <env> <name> [name=value ...]" % (p["commands"], name))
             for e, g in sorted(p["envs"].items()):
                 was = deployed_commit(name, e, p)
                 print("           %s: as %s has it%s" % (e, "the commit last deployed here (%s)" % was[:12] if was else "the branch now (this box has no deploy there on record)",
@@ -1961,7 +1963,7 @@ def cmd_list(actor, args):
             level, words = p["actions"][a]
             vals = " ".join("%s=..." % k for k in places(words) if k not in ("env", "project"))
             vf = len({(x[0], x[2]) for x in p["vaultfiles"] if x[1] == a})
-            print("  action:  %-10s %-5s  devbox-deploy %s <env> %s %s%s" % (a, level, name, a, vals, ("   (given %d file(s) from the vault)" % vf if vf else "") + ("   (its output is not kept)" if a in p["unkept"] else "")))
+            print("  action:  %-10s %-5s  devbox-ops %s <env> %s %s%s" % (a, level, name, a, vals, ("   (given %d file(s) from the vault)" % vf if vf else "") + ("   (its output is not kept)" if a in p["unkept"] else "")))
     return 0
 
 
@@ -1978,7 +1980,7 @@ def cmd_stop(actor, args):
         return 0
     rid = args[0]
     if len(args) != 1 or not re.match(r"[0-9TZ]{16}-[0-9a-f]{6}\Z", rid) or rid not in going:
-        die("no such run going on: %s   (see: devbox-deploy stop)" % rid[:40], 1)
+        die("no such run going on: %s   (see: devbox-ops stop)" % rid[:40], 1)
     log(actor, "deploy-stop", rid, "", "")
     with open(os.path.join(RUN, "lock", rid + ".stopped"), "w"):
         pass

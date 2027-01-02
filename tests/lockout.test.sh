@@ -63,6 +63,7 @@ check "no confirmation is given unless asked for" 'has "$s" "DEPLOYS_OK='\''0'\'
 check "it refuses before it changes: the refusals come first" '[ "$(printf "%s\n" "$s" | grep -n "nothing was changed" | head -1 | cut -d: -f1)" -lt "$(printf "%s\n" "$s" | grep -n "gpasswd -d" | head -1 | cut -d: -f1)" ]'
 check "a failed check undoes the change" 'has "$s" "check(s) FAILED -- undoing everything"'
 check "the helpers'\'' own sudo rules are kept" 'has "$s" "92-devbox-vault|95-devbox-deploy) continue"'
+check "the deploy command has a second name: its rule is one the lock-out expects, and it checks that name is that program" 'has "$s" "NOPASSWD: /usr/local/sbin/devbox-ops" && has "$s" "devbox-ops is devbox-deploy itself" && has "$s" "readlink -f /usr/local/sbin/devbox-ops"'
 check "old vault copies are moved, not deleted" 'has "$s" "mv \"\$HOMEDIR/\$f\" \"\$B/old-vault/\$n\""'
 s=$(render admin_root_body)
 check "configure --admin removes links from root'\''s PATH into the login user'\''s home" 'has "$s" "it pointed into"'

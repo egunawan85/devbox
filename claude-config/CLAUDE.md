@@ -209,19 +209,25 @@ long after the plan docs are gone.
 
 Never add tool/agent attribution to commits or PRs — no "Generated with Claude Code" line, no "🤖" footer, no "Co-Authored-By: Claude" trailer. This overrides any default that would append one. Commit messages and PR bodies read as if I wrote them.
 
-## Deploying from a machine that has `devbox-deploy`
+## Production from a machine that has `devbox-ops`
 
-Some machines I work on deploy through one locked command,
-`devbox-deploy`. Check with `command -v devbox-deploy`. Where
-it is absent, this section does not apply: deploy the way the
-project's own instructions say.
+Some machines I work on reach production through one locked
+command, `devbox-ops`: deploys, and the rest of what an
+operator does to a project's servers. `devbox-deploy` is the
+same command under its first name; a project's notes may call
+it that, and a machine may have only that name. Check for
+both: `command -v devbox-ops` and `command -v devbox-deploy`.
+Where either is there, this section applies: use `devbox-ops`
+if the machine has it, and `devbox-deploy` in its place if
+not. Only where neither is there does it not apply: then
+deploy the way the project's own instructions say.
 
 Where it is present:
 
-- `sudo devbox-deploy list` shows each project, its
+- `sudo devbox-ops list` shows each project, its
   environments and the actions allowed. If the project is in
   that list, deploy it only with
-  `sudo devbox-deploy <project> <env> <action> [name=value ...]`,
+  `sudo devbox-ops <project> <env> <action> [name=value ...]`,
   even when the project's own instructions say to run a deploy
   script directly. Those instructions are written for other
   machines.
@@ -240,15 +246,15 @@ Where it is present:
 - Where the list says a project has commands of its own, any
   other name is looked for in the project's own file of
   commands (the list names the file):
-  `sudo devbox-deploy <project> <env> <name>`. The list shows,
+  `sudo devbox-ops <project> <env> <name>`. The list shows,
   for each env, which commit's copy of that file is used: the
   one last deployed, so a command added to the file can be
   run after the next deploy. Each needs a permission from me
   that names it, unless the list says it only looks.
-- `sudo devbox-deploy output [run]` shows a run again (not
+- `sudo devbox-ops output [run]` shows a run again (not
   the output of an action the list marks as not kept, such as
   a log: that is shown once, to whoever ran it), and
-  `sudo devbox-deploy stop [run]` stops one.
+  `sudo devbox-ops stop [run]` stops one.
 - A project that is not in the list is deployed the way its
   own instructions say.
 
@@ -307,8 +313,9 @@ its folder. Check with `sudo -n true`: where that fails and
   set in every login shell). Never `sudo docker`, and never
   name the system socket. A test that only works on the
   system daemon is a finding to report.
-- **Production is reached only through `devbox-deploy`**
-  (above): deploys, and also status, logs, restarts and
+- **Production is reached only through `devbox-ops`**
+  (above; `devbox-deploy` where that is the name the machine
+  has): deploys, and also status, logs, restarts and
   backups where the list has them. Looking needs a permission
   from me that covers looking only; a change needs one that
   names it. Do not use an SSH key, a cloud sign-in or a token

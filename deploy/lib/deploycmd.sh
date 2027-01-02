@@ -221,13 +221,22 @@ if put /usr/local/sbin/devbox-deploy 0755 < "$PY"; then echo "deploy: installed 
   rm -f /usr/local/bin/devbox-deploy; ln -s /usr/local/sbin/devbox-deploy /usr/local/bin/devbox-deploy
   echo "deploy: installed the devbox-deploy command"
 }
+# devbox-ops: the same program under the name that says what it is for (it deploys, and
+# does the rest of what an operator does to a project's servers). Links, root's, in
+# folders that are root's: the one file is what runs under either name.
+for l in /usr/local/sbin/devbox-ops /usr/local/bin/devbox-ops; do
+  [ "$(readlink "$l" 2>/dev/null)" = /usr/local/sbin/devbox-deploy ] || {
+    rm -f "$l"; ln -s /usr/local/sbin/devbox-deploy "$l"
+    echo "deploy: installed the devbox-ops command ($l)"
+  }
+done
 if printf '{"login":"%s","op":"%s","mount":"%s"}\n' "$LOGIN" "$OP" "$MOUNT" | put /etc/devbox/deploy/conf.json 0644; then
   echo "deploy: installed its settings"
 fi
 if printf '%s\n' "$LIST" | put /etc/devbox/deploy/list 0644; then
   echo "deploy: installed the list ($(printf '%s\n' "$LIST" | awk '$1 == "project"' | grep -c . || true) project(s))"
 fi
-t=$(mktemp); printf '%s ALL=(root) NOPASSWD: /usr/local/sbin/devbox-deploy\n' "$LOGIN" > "$t"
+t=$(mktemp); printf '%s ALL=(root) NOPASSWD: /usr/local/sbin/devbox-deploy\n%s ALL=(root) NOPASSWD: /usr/local/sbin/devbox-ops\n' "$LOGIN" "$LOGIN" > "$t"
 visudo -cf "$t" >/dev/null || { rm -f "$t"; echo "deploy: sudo rule failed visudo's check" >&2; exit 1; }
 if put /etc/sudoers.d/95-devbox-deploy 0440 < "$t"; then echo "deploy: installed its sudo rule"; fi
 rm -f "$t"
@@ -241,6 +250,8 @@ check "their homes are root's; each writes only in its own work folder" \
   'each '"'"'d=/var/lib/devbox-deploy/u/$u; [ "$(stat -c %U:%a "$d")" = root:711 ] && [ "$(stat -c %U:%a "$d/run")" = root:711 ] && [ "$(stat -c %U:%a "$d/work")" = "$u:700" ] && [ "$(stat -c %U:%a "$d/.ssh")" = root:755 ]'"'"
 check "script, list and settings root-owned, not writable by others" \
   'for f in /usr/local/sbin/devbox-deploy /etc/devbox/deploy/list /etc/devbox/deploy/conf.json /etc/devbox/deploy; do [ "$(stat -c %U:%G "$f")" = root:root ] && [ "$(( 0$(stat -c %a "$f") & 022 ))" = 0 ] || exit 1; done'
+check "devbox-ops is that same script, by a link that is root's" \
+  '[ "$(readlink /usr/local/sbin/devbox-ops)" = /usr/local/sbin/devbox-deploy ] && [ "$(stat -c %U:%G /usr/local/sbin/devbox-ops)" = root:root ] && [ "$(stat -c %U:%a /usr/local/sbin)" = root:755 ]'
 if [ "$DOCKER" = 1 ]; then
   check "the deploy users' Docker unit is root-owned and not started at boot" \
     '[ "$(stat -c %U:%a /etc/systemd/system/devbox-deploy-docker@.service)" = root:644 ]'

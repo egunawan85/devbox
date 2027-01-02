@@ -647,6 +647,15 @@ As with the rest: **not a barrier while the login user has sudo or docker.**
 
 ## `devbox-deploy` — deploying with logins the login user cannot read
 
+The command is also installed as **`devbox-ops`**, which is what it calls itself when it
+says what to type, and what the shared instructions call it: it began as a deploy command
+and is by now how every operator's action on a project's servers is run. Both names are
+the one root-owned file (`devbox-ops` is a link to it, in a folder that is root's), the
+sudo rule allows both, and `devbox ops ...` on the operator's machine is `devbox deploy
+...`. The folders, log files and unit names on the box keep `devbox-deploy` in their
+names, and so does `DEVBOX_DEPLOY=1`, which a run's environment carries. This section
+uses the first name throughout.
+
 A project's deploy needs logins that can change production: a cloud login, a repository
 token, an SSH key to a server. While those sit in the login user's home, every session of
 that user holds them, an AI session included, and can use them without going near a deploy
