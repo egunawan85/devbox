@@ -498,6 +498,8 @@ if ! systemctl --user show-environment >/dev/null 2>&1; then
   echo "devbox-secrets: no active login session — secrets will materialize on next login"
   exit 0
 fi
+# A locked-out box has no such service: the linked files are gone, and there is nothing to do or say.
+systemctl --user cat devbox-secrets.service >/dev/null 2>&1 || exit 0
 if systemctl --user restart devbox-secrets.service 2>/dev/null; then
   echo "devbox-secrets: re-materialized for the active session"
 else
