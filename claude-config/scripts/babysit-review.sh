@@ -12,8 +12,8 @@
 # re-review (so the session grades each prior concern for closure) and stripped
 # otherwise.
 #
-# The review runs read-only — `claude -p` is given gh/git/Read/Grep/Glob and
-# nothing that can write, so it cannot post, merge, or modify files. The
+# The review runs read-only — `claude -p` is given Read/Grep/Glob and a named
+# list of gh and git commands that only read, so it cannot post, merge, or modify files. The
 # orchestrator (babysit-post.sh) does all the publishing.
 #
 # Usage:
@@ -26,8 +26,11 @@
 set -euo pipefail
 
 # Read-only toolset: enough to read the PR, diff, and repo context — nothing
-# that can mutate GitHub or the working tree.
-ALLOWED_TOOLS='Bash(gh:*),Bash(git:*),Read,Grep,Glob'
+# that can mutate GitHub or the working tree. The commands are named one by one:
+# the session reads text that other people wrote (the PR, its comments, the code),
+# and "any gh, any git" would let that text talk it into a merge or a push.
+# (`gh api` is left out on purpose: it can write as well as read.)
+ALLOWED_TOOLS='Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),Bash(gh pr list:*),Bash(gh issue view:*),Bash(gh run view:*),Bash(gh run list:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*),Bash(git blame:*),Bash(git ls-files:*),Bash(git grep:*),Bash(git rev-parse:*),Bash(git merge-base:*),Read,Grep,Glob'
 # MODEL=opus   # uncomment to pin a specific model for reviews
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
