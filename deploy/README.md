@@ -814,8 +814,9 @@ gives it, as if they were listed (`devbox-deploy list` shows them all):
 | Family | Actions | |
 |---|---|---|
 | `linux` | `releases`, `verify` | read: no slip |
-| | `plan`, `rollback-plan`, `rollback-db-plan`, `secrets-plan`, `status`, `logs`, `restart-plan`, `backups` | plan: a slip, and one to look covers them (but `secrets-plan` where it is given files) |
-| | `deploy`, `rollback`, `rollback-db`, `secrets-push`, `restart`, `backup` | apply: a slip that names it |
+| | `plan`, `rollback-plan`, `rollback-db-plan`, `secrets-plan`, `status`, `logs`, `restart-plan`, `backups`, `restore-plan`, `restore-undo-plan` | plan: a slip, and one to look covers them (but `secrets-plan` where it is given files) |
+| | `deploy`, `rollback`, `rollback-db`, `secrets-push`, `restart`, `backup`, `restore-undo` | apply: a slip that names it |
+| | `restore` | apply, and strict: a slip that names it AND the backup (`backup=<name>`) |
 | `windows` | `releases` | read |
 | | `verify`, `plan`, `rollback-plan` | plan (`plan` takes a commit: the commit's slip. It is not a look: it builds the commit and puts the build in the store) |
 | | `deploy`, `rollback`, `clear-lock` | apply (`clear-lock` takes over a release lock a session that died left behind; its slip names it) |
@@ -825,8 +826,29 @@ gives it, as if they were listed (`devbox-deploy list` shows them all):
   that family. A kit gains a command: it is added there, and every such project has it
   after the next `devbox configure --admin`.
 - `logs` shows its output and keeps none (as an `unkept` line would say).
-- Not offered by any kit line, on purpose: restoring a database, the restore drill, and
-  what sets a server up (provision, harden, tunnel, uptime). Those are yours to run.
+- `restore` puts a named backup in place of the database in use. The kit loads it beside
+  the one in use, takes a last backup of that one, lets the two change places and keeps
+  the old one on the server, set aside: `restore-undo` goes back to it. Which backup is
+  the operator's to say, so `restore` is strict (below). What takes the way back away is
+  not offered: forgetting the database that was set aside, and restoring without a last
+  backup. Those are done by hand, as the box's admin. Opening a backup takes the role
+  Key Vault Crypto User on the backups' key: an `azure` line for the change login.
+  Every run under a slip gets the change login, a plan under a slip to look too: with
+  that line, the project's code as main has it can open a backup whenever a slip of any
+  kind is live. That is the trust the deploy logins already put in main.
+  A restore that is killed leaves no opened backup behind: the run's clean-up removes
+  the kit's scratch folder with the rest.
+- Not offered by any kit line yet: the restore drill, and what sets a server up
+  (provision, harden, tunnel, uptime).
+- A **`strict`** line names actions whose slip has to name the values it is for:
+  `strict example-web restart` makes `devbox deploy allow example-web prd restart` refuse
+  until it is written `... restart service=web`, and a run with any other value is
+  refused. For what must not be left to the caller: which backup, which merchant. It
+  names an apply action that takes values and no commit, or a command of the project's
+  own that changes things. A kit's `restore` is strict without a line; a `restore` a
+  project lists itself, with the kit's left out (`without=restore`), needs its own. A
+  command of the project's own that takes no values cannot be strict: there would be
+  nothing to name, and no slip for it could be made.
 - `without=a,b` leaves some of the kit's actions out. A project's own action may not take
   a kit action's name: leave the kit's out first, or use another name.
 - The lines that are a project's own facts stay: its envs, its `azure` and `github`

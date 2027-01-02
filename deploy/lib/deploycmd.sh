@@ -406,6 +406,14 @@ CAN
   else
     case "$can" in *$'\ncommit\n'*) ;; *) die "allow: no action of '$project' that needs a slip takes a commit, so a slip names the action. Nothing was asked of you. $hint" ;; esac
   fi
+  # An action whose slip has to name the values it is for: refused here, before the touch,
+  # when none are named. (The box refuses it too, when the run comes.)
+  if [ -z "$vals" ] && [ -n "$action" ]; then
+    case "$can" in *$'\n'"strict $action"$'\n'*)
+      x=$action; ! printf '%s' "$x" | grep -Eq '^([0-9a-f]{7,40}|[0-9]+[smh])$' || x="action=$x"
+      die "allow: a permission for '$action' has to name the values it is for: they are yours to say, not the box's. Nothing was asked of you. Type: $(basename "$0") deploy allow $project $env $x name=value ...   (a listed action's values: $(basename "$0") deploy list; a command of the project's own: its file of commands)" ;;
+    esac
+  fi
   [ -z "$vals" ] || [ "$look" != 1 ] || die "allow: '$action' only looks, and goes by the slip to look, which is for every such action: values are not named for it. Nothing was asked of you. Type: $(basename "$0") deploy allow $project $env $action"
   got=$(deploy_commit "$url" "$branch") \
     || die "allow: could not find the newest commit on $branch of $url from this machine (sign in with gh, or check that git can reach it)"

@@ -103,8 +103,8 @@ def plain_path(x):
 #   apply  needs a slip that names it, or the commit it takes.
 # {kit} is the folder the line names. What a project has of its own (a command of its own
 # scripts, a kit command with its own words) it lists as an `action`, under another name.
-# Not here on purpose: restoring a database, the restore drill, and everything that sets
-# a server up (provision, harden, tunnel, uptime). Those are the operator's own to run.
+# Not here yet: the restore drill, and everything that sets a server up (provision,
+# harden, tunnel, uptime). Never here: what takes a restore's way back away.
 KITS = {
     # orca's Linux kit: a server reached over ssh, its records in a key vault.
     "linux": (
@@ -124,6 +124,14 @@ KITS = {
         ("restart",          "apply", "{kit}/ops.sh restart {env} {service} --confirm"),
         ("backup",           "apply", "{kit}/ops.sh backup {env}"),
         ("backups",          "plan",  "{kit}/ops.sh restore {env}"),
+        # A backup put in place of the database in use. The kit loads it beside the one in
+        # use, takes a last backup of that one, lets the two change places, and keeps the
+        # old one on the server, set aside: --undo goes back to it. What takes that way
+        # back away (--forget, --without-backup) is not offered here.
+        ("restore-plan",      "plan",  "{kit}/ops.sh restore {env} {backup}"),
+        ("restore",           "apply", "{kit}/ops.sh restore {env} {backup} --confirm"),
+        ("restore-undo-plan", "plan",  "{kit}/ops.sh restore {env} --undo"),
+        ("restore-undo",      "apply", "{kit}/ops.sh restore {env} --undo --confirm"),
     ),
     # orca's Windows kit: a machine reached through Azure, its builds in a storage container.
     # Its `plan` is not a look: without --apply, deploy.sh still builds the commit, puts the
@@ -148,6 +156,9 @@ KIT_UNKEPT = {"linux": ("logs",)}
 # A kit's actions that put a commit into service: the commit of one that ends well is
 # noted as what is deployed there (as a `deploys` line would say).
 KIT_DEPLOYS = {"linux": ("deploy",), "windows": ("deploy",)}
+# A kit's actions whose slip has to name the values it is for (as a `strict` line would
+# say): which backup replaces the database is the operator's to say, not the login user's.
+KIT_STRICT = {"linux": ("restore",)}
 
 
 COMMANDS_FILE = "ops/commands.list"
@@ -232,10 +243,10 @@ def parse_list(text):
                 err(n, "bad repository url"); continue
             if not BRANCH.match(br) or ".." in br:
                 err(n, "bad branch name"); continue
-            P[a[0]] = {"url": a[1], "branch": br, "envs": {}, "actions": {}, "azure": [], "github": [], "settings": [], "vaultfiles": [], "unkept": {}, "kit": None, "commands": None, "looks": {}, "asks": {}, "deploys": {}}
+            P[a[0]] = {"url": a[1], "branch": br, "envs": {}, "actions": {}, "azure": [], "github": [], "settings": [], "vaultfiles": [], "unkept": {}, "kit": None, "commands": None, "looks": {}, "asks": {}, "deploys": {}, "strict": {}}
             continue
-        if kind not in ("env", "action", "azure", "github", "settings", "vaultfile", "unkept", "kit", "commands", "look", "ask", "deploys"):
-            err(n, "unknown line (project | env | kit | action | deploys | commands | look | ask | azure | github | settings | vaultfile | unkept)"); continue
+        if kind not in ("env", "action", "azure", "github", "settings", "vaultfile", "unkept", "kit", "commands", "look", "ask", "deploys", "strict"):
+            err(n, "unknown line (project | env | kit | action | deploys | strict | commands | look | ask | azure | github | settings | vaultfile | unkept)"); continue
         if not a or a[0] not in P:
             err(n, "names a project that has no 'project' line above it"); continue
         p = P[a[0]]
@@ -265,6 +276,17 @@ def parse_list(text):
                     p["unkept"][name] = n
                 if name in KIT_DEPLOYS.get(a[1], ()):
                     p["deploys"][name] = n
+                if name in KIT_STRICT.get(a[1], ()):
+                    p["strict"][name] = n
+        elif kind == "strict":
+            # Actions whose slip has to name the values it is for: a slip that names the
+            # action alone, and leaves the values to the login user, does not cover them.
+            # For what must not be left to the caller: which backup, which merchant.
+            acts = a[1].split(",") if len(a) == 2 else []
+            if not acts or len(set(acts)) != len(acts) or not all(NAME.match(x) for x in acts):
+                err(n, "needs: strict <project> <action>[,<action>...]"); continue
+            for x in acts:
+                p["strict"][x] = n
         elif kind == "deploys":
             # The listed actions that put a commit into service (a kit's own deploy is one
             # already): the commit of one that ends well is what is deployed there, and
@@ -382,6 +404,15 @@ def parse_list(text):
             # `base` goes to every run, the ones that need no slip included.
             if role == PUSH_ROLE and level == "base" and p["envs"].get(e) == "touch":
                 errs.append("project %s: in a touch env (%s) the role that sets secrets goes on the change login, not base" % (name, e))
+        for act, n in sorted(p["strict"].items()):
+            # An action of this list that changes things and takes values, or a command of
+            # the project's own (whose values are known only once a run has its copy).
+            if act in p["actions"]:
+                lv, w = p["actions"][act]
+                if lv != "apply" or "commit" in places(w) or not [k for k in places(w) if k not in ("env", "project")]:
+                    err(n, "strict names an apply action that takes values and no {commit} (%s is not one)" % act)
+            elif command_level(p, act) != "apply":
+                err(n, "strict names an apply action of its project, or a command of its own that changes things (%s is not one)" % act)
         for act, n in sorted(p["deploys"].items()):
             if act not in p["actions"] or p["actions"][act][0] != "apply":
                 err(n, "deploys names an apply action of its project (%s is not one)" % act)
@@ -597,6 +628,14 @@ def slip_hint(p, env, action, level, takes_commit):
     nothing for an action that takes a commit (the slip names the commit), and otherwise
     the action itself -- for a plan that is a slip to look, which lets nothing be changed."""
     return "" if takes_commit else " " + slip_word(action)
+
+
+def strict_hint(p, action, typed):
+    """For an action whose slip has to name its values: those values, as they are typed
+    after the action's name -- or a word that says they are wanted, when none were given."""
+    if action not in p["strict"]:
+        return ""
+    return " " + (values_text(typed) if typed else "name=value ...")
 
 
 def slip_names(p, env):
@@ -974,6 +1013,10 @@ def op_allow(actor, args):
     why = slip_refusal(project, env, P[project], kind, val)
     if why:
         die(why, 1)
+    if values is None and val in P[project]["strict"] and kind in ("action", "own"):
+        # Such a slip would cover nothing, and would take the place of one that does.
+        die("a slip for '%s' has to name the values it is for: devbox deploy allow %s %s %s name=value ...   "
+            "(Is your machine's devbox the one this box has? devbox configure --admin)" % (val, project, env, slip_word(val)), 1)
     if values is not None:
         # Values are named for one action that is asked for by name: a slip to look and
         # one for a commit cover several, each with values of its own.
@@ -1290,10 +1333,12 @@ WRITE = ('set -eu; umask 077; d=$(dirname -- "$1"); no() { echo "refused: $1 is 
          'p=; oldifs=$IFS; IFS=/; for c in $d; do p=${p:+$p/}$c; [ ! -L "$p" ] || no "$1"; done; IFS=$oldifs; '
          'mkdir -p -- "$d"; [ "$d" = . ] || [ "$(realpath -- "$d")" = "$(pwd -P)/$d" ] || no "$1"; '
          '[ ! -d "$1" ] || [ -L "$1" ] || { echo "refused: $1 is a folder" >&2; exit 9; }; rm -f -- "$1"; cat > "$1"')
+# (orca-ops-*: where the kit's restore opens a backup. A run that is killed outright never
+  # gets to remove it, and what it holds is a database that is not encrypted.)
 # After a run that was given files of secrets: its whole copy, not only what git calls new.
 CLEAN_ALL = 'chmod -R u+rwX "$1" 2>/dev/null || true; rm -rf -- "$1"'
 CLEAN = ('cd "$1" 2>/dev/null || exit 0; git clean -q -fdx; '
-         'rm -rf .git/orca-release-* .git/orca-taken-err-* .git/orca-receipt-err-*')
+         'rm -rf .git/orca-release-* .git/orca-taken-err-* .git/orca-receipt-err-* .git/orca-ops-*')
 
 
 MASK_MIN = 8
@@ -1639,11 +1684,19 @@ def cmd_run(actor, args):
     t0 = time.time()       # a revoke from here on stops this run, and its slip is not put back
     takes_commit = "commit" in need
     if gated:
+        typed = dict((k, v) for k, v in given.items() if k not in ("env", "project", "commit"))
         cands = slips_for(project, envn, action, level, takes_commit, vf=vault_actions(p, envn), own=own_cmd, ask=own_cmd and action in p["asks"])
         # A slip that names values covers a run with exactly those, and no other.
-        typed = dict((k, v) for k, v in given.items() if k not in ("env", "project", "commit"))
         other = [a for a in cands if a.get("values") is not None and a["values"] != typed]
         cands = [a for a in cands if a not in other]
+        if action in p["strict"] and typed:
+            loose = [a for a in cands if a.get("values") is None]
+            cands = [a for a in cands if a not in loose]
+            if not cands and loose and not other:
+                log(actor, "deploy:" + action, what, "", "refused: the permission slip names no values")
+                die("%s %s: a slip for '%s' has to name the values it is for, and the one there names none.\n"
+                    "  On the operator's machine:  devbox deploy allow %s %s %s %s" % (
+                        project, envn, action, project, envn, slip_word(action), values_text(typed)), 1)
         if not cands and other:
             log(actor, "deploy:" + action, what, "", "refused: the permission slip is for other values (asked with: %s; the slip: %s)" % (
                 values_text(typed)[:300] or "none", values_text(other[0]["values"])[:300] or "none"))
@@ -1654,8 +1707,8 @@ def cmd_run(actor, args):
         if not cands:
             log(actor, "deploy:" + action, what, given.get("commit", ""), "refused: no permission slip")
             die("%s %s is a touch env: '%s' needs the operator's go-ahead first.\n"
-                "  On the operator's machine:  devbox deploy allow %s %s%s" % (
-                    project, envn, action, project, envn, slip_hint(p, envn, action, level, takes_commit)), 1)
+                "  On the operator's machine:  devbox deploy allow %s %s%s%s" % (
+                    project, envn, action, project, envn, slip_hint(p, envn, action, level, takes_commit), strict_hint(p, action, typed)), 1)
         slip = cands[0]
 
     # Nothing of an earlier run is left to meet this one. Under the lock no run of this
@@ -1963,7 +2016,8 @@ def cmd_list(actor, args):
             level, words = p["actions"][a]
             vals = " ".join("%s=..." % k for k in places(words) if k not in ("env", "project"))
             vf = len({(x[0], x[2]) for x in p["vaultfiles"] if x[1] == a})
-            print("  action:  %-10s %-5s  devbox-ops %s <env> %s %s%s" % (a, level, name, a, vals, ("   (given %d file(s) from the vault)" % vf if vf else "") + ("   (its output is not kept)" if a in p["unkept"] else "")))
+            print("  action:  %-10s %-5s  devbox-ops %s <env> %s %s%s" % (a, level, name, a, vals, ("   (given %d file(s) from the vault)" % vf if vf else "") + ("   (its output is not kept)" if a in p["unkept"] else "")
+                + ("   (its slip names the values)" if a in p["strict"] else "")))
     return 0
 
 
@@ -2053,6 +2107,9 @@ def main():
                     # ("look" and "ownlook" for one that a slip to look covers; "own" for one
                     # that is given files of secrets, and is asked for by name; "reserved" for
                     # the words that can be no command's name)
+                    # "strict <action>" for one whose slip has to name its values
+                    for a in sorted(P[name]["strict"]):
+                        out["slips"].append("%s %s strict %s" % (name, env, a))
                     if P[name]["commands"]:
                         for a in sorted(P[name]["looks"]):
                             if a in slip_looks(P[name], env):

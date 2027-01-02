@@ -82,15 +82,29 @@ action  example-kit restart-plan     plan  deploy/kit/ops.sh restart {env} {serv
 action  example-kit restart          apply deploy/kit/ops.sh restart {env} {service} --confirm
 action  example-kit backup           apply deploy/kit/ops.sh backup {env}
 action  example-kit backups          plan  deploy/kit/ops.sh restore {env}
+action  example-kit restore-plan      plan  deploy/kit/ops.sh restore {env} {backup}
+action  example-kit restore           apply deploy/kit/ops.sh restore {env} {backup} --confirm
+action  example-kit restore-undo-plan plan  deploy/kit/ops.sh restore {env} --undo
+action  example-kit restore-undo      apply deploy/kit/ops.sh restore {env} --undo --confirm
 unkept  example-kit logs
+deploys example-kit deploy
+strict  example-kit restore
 """
 hand, e2 = dd.parse_list(by_hand)
 assert not e1 and not e2, (e1, e2)
 a, b = kit["example-kit"], hand["example-kit"]
-print("SAME" if a["actions"] == b["actions"] and sorted(a["unkept"]) == sorted(b["unkept"]) else "DIFFERENT %r" % (sorted(set(a["actions"].items()) ^ set((k, (v[0], tuple(v[1]))) for k, v in b["actions"].items())),))
+same = a["actions"] == b["actions"] and all(sorted(a[k]) == sorted(b[k]) for k in ("unkept", "deploys", "strict"))
+print("SAME" if same else "DIFFERENT %r" % (sorted(set(a["actions"]) ^ set(b["actions"])) or [k for k in a["actions"] if a["actions"][k] != b["actions"].get(k)] or [(k, sorted(a[k]), sorted(b[k])) for k in ("unkept", "deploys", "strict")],))
 # Nothing of a kit sets a server up, or puts a database back: those are not offered.
 words = " ".join(" ".join(w) for fam in dd.KITS.values() for _, _, w in [(n, l, x.split()) for n, l, x in fam])
-print("NARROW" if not any(x in words for x in ("harden", "tunnel", "provision-and-bootstrap", "uptime", "gate", "restore-drill", "--undo", "--forget", "--without-backup")) else "WIDE")
+print("NARROW" if not any(x in words for x in ("harden", "tunnel", "provision-and-bootstrap", "uptime", "gate", "restore-drill", "--forget", "--without-backup")) else "WIDE")
+# A restore is offered with its way back, and never what takes the way back away.
+lin = dict((n, (l, w.split())) for n, l, w in dd.KITS["linux"])
+print("RESTORE ok" if lin["restore"] == ("apply", ["{kit}/ops.sh", "restore", "{env}", "{backup}", "--confirm"])
+      and lin["restore-plan"] == ("plan", ["{kit}/ops.sh", "restore", "{env}", "{backup}"])
+      and lin["restore-undo"] == ("apply", ["{kit}/ops.sh", "restore", "{env}", "--undo", "--confirm"])
+      and lin["restore-undo-plan"] == ("plan", ["{kit}/ops.sh", "restore", "{env}", "--undo"])
+      and "restore" in kit["example-kit"]["strict"] and "restore-undo" not in kit["example-kit"]["strict"] else "RESTORE wrong")
 # Every command of a kit that changes something says so to its script, and is an apply here.
 bad = [n for fam in dd.KITS.values() for n, lvl, w in fam if (("--confirm" in w or "--apply" in w or "--clear-lock" in w) != (lvl == "apply")) and n != "backup"]
 print("LEVELS ok" if not bad else "LEVELS wrong: %s" % bad)
@@ -113,7 +127,8 @@ print("CLEARLOCK ok" if "{commit}" not in want["clear-lock"][1] and "--apply" no
 PYT
 )
 check "a kit line stands for exactly the lines it replaces, with the log's output not kept" 'has "$out" "SAME"' "$out"
-check "a kit offers nothing that sets a server up or puts a database back" 'has "$out" "NARROW"' "$out"
+check "a kit offers nothing that sets a server up, and nothing that takes a restore's way back away" 'has "$out" "NARROW"' "$out"
+check "the linux kit puts a backup in place of the database by name, with its plan and its way back; the slip for it names the backup" 'has "$out" "RESTORE ok"' "$out"
 check "a kit's command that changes something is an apply here" 'has "$out" "LEVELS ok"' "$out"
 check "the windows kit brings exactly its release commands, each as the kit's own script takes it" 'has "$out" "WINDOWS ok"' "$out"
 check "its clear-lock takes the lock over by the one command that changes nothing else" 'has "$out" "CLEARLOCK ok"' "$out"
@@ -751,7 +766,7 @@ T = tempfile.mkdtemp(dir=os.environ["TMPD"])
 dd.USERS_DIR = T + "/u"; dd.RUN = T + "/r"; dd.OUT_DIR = T + "/o"; dd.STATE = T + "/state"; dd.ALLOW_DIR = T + "/allow"
 os.makedirs(T + "/o"); os.makedirs(T + "/allow"); dd.boot_id = lambda: "b"
 TIP, WAS = "a" * 40, os.environ.get("WAS", "")
-base = "project p https://github.com/example/p.git\nenv p prd touch\nenv p dev open\naction p deploy apply sh dep.sh {commit}\naction p ship apply sh dep.sh tip\naction p tidy apply sh dep.sh tidy\naction p status plan sh st.sh\ndeploys p deploy,ship\n"
+base = "project p https://github.com/example/p.git\nenv p prd touch\nenv p dev open\naction p deploy apply sh dep.sh {commit}\naction p ship apply sh dep.sh tip\naction p tidy apply sh dep.sh tidy\naction p status plan sh st.sh\naction p roll apply sh dep.sh {backup}\ndeploys p deploy,ship\nstrict p roll\n"
 P, e = dd.parse_list(base + os.environ.get("LIST", "commands p\nlook p depth\n"))
 assert not e, e
 dd.load_list = lambda: P
@@ -885,6 +900,24 @@ out=$(WAS=$B SLIP=action=ship SLIPVALS="" own "p prd status")
 check "a slip that names values covers its own action alone: not a listed plan, which a slip without them would" 'has "$out" "rc=die 1"' "$out"
 out=$(WAS=$B SLIP=action=ship own "p prd status")
 check "(a slip for that action without values does cover the plan, as before)" 'has "$out" "running: sh st.sh"' "$out"
+# A strict action: its slip has to name the values. One that names the action alone does not cover it.
+S='commands p
+strict p reindex'
+out=$(CMDS="$F" WAS=$B LIST="$S" SLIP=own=reindex own "p prd reindex index=users")
+check "a strict action is not covered by a slip that names no values, and says what to type" 'has "$out" "rc=die 1" && has "$out" "has to name the values" && has "$out" "devbox deploy allow p prd reindex index=users" && has "$out" "slipleft=1" && ! has "$out" "RAN"' "$out"
+out=$(CMDS="$F" WAS=$B LIST="$S" SLIP=own=reindex SLIPVALS="index=users" own "p prd reindex index=users")
+check "it is covered by one that names exactly them" 'has "$out" "rc=0" && has "$out" "RAN reindex prd users"' "$out"
+out=$(CMDS="$F" WAS=$B LIST="$S" SLIP=own=reindex SLIPVALS="index=orders" own "p prd reindex index=users")
+check "and not by one that names others" 'has "$out" "rc=die 1" && has "$out" "is for exactly these values: index=orders" && ! has "$out" "RAN"' "$out"
+# The same for an action of the list, as a kit's restore is: the backup is the operator's to name.
+out=$(WAS=$B SLIP=action=roll own "p prd roll backup=db-20270101-000000Z.dump.enc")
+check "a listed strict action is not covered by a slip that names no values" 'has "$out" "rc=die 1" && has "$out" "has to name the values" && has "$out" "devbox deploy allow p prd roll backup=db-20270101-000000Z.dump.enc" && ! has "$out" "DEPLOYED"' "$out"
+out=$(WAS=$B SLIP=action=roll SLIPVALS="backup=db-20270101-000000Z.dump.enc" own "p prd roll backup=db-20270101-000000Z.dump.enc")
+check "it runs under one that names exactly that backup" 'has "$out" "rc=0" && has "$out" "DEPLOYED db-20270101-000000Z.dump.enc" && has "$out" "slip=gone"' "$out"
+out=$(WAS=$B SLIP=action=roll SLIPVALS="backup=db-20270101-000000Z.dump.enc" own "p prd roll backup=db-20261231-000000Z.dump.enc")
+check "and not under one that names another backup" 'has "$out" "rc=die 1" && has "$out" "is for exactly these values" && ! has "$out" "DEPLOYED"' "$out"
+out=$(WAS=$B own "p prd roll backup=db-20270101-000000Z.dump.enc")
+check "with no slip at all, what it is told to type names the values too" 'has "$out" "rc=die 1" && has "$out" "devbox deploy allow p prd roll backup=db-20270101-000000Z.dump.enc"' "$out"
 # A command on an ask line: it only looks, and is asked for by name each time; what it prints is kept nowhere.
 A='commands p
 look p depth
@@ -1055,6 +1088,11 @@ t("more than 16 values, or a value with .. in it, is refused", allow("p", "prd",
 t("values are not named for a slip to look or for a commit", allow("p", "prd", "600", "look=depth", "tip=" + C1, b64("a=b\n")) is None and allow("p", "prd", "600", "commit=" + C1, "tip=" + C1, b64("a=b\n")) is None)
 t("a value that is not one is refused: an option, a piece of shell, a name of this command's own, a value twice",
   all(allow("p", "prd", "600", "own=reindex", "tip=" + C1, b64(x)) is None for x in ("a=--force\n", "a=b;id\n", "env=dev\n", "commit=" + C1 + "\n", "a=1\na=2\n", "A=b\n", "nothing\n")) and allow("p", "prd", "600", "own=reindex", "tip=" + C1, "values=not base64!") is None)
+RS, e = m.parse_list("project p https://github.com/example/p.git\nenv p prd touch\naction p roll apply sh r.sh {backup}\naction p st plan sh s.sh\ncommands p\nstrict p roll,reindex\n"); assert not e, e
+m.load_list = lambda: RS
+t("the box makes no slip without values for a strict action, listed or the project's own", allow("p", "prd", "600", "action=roll", "tip=" + C1) is None and allow("p", "prd", "600", "own=reindex", "tip=" + C1) is None)
+t("and makes one that names them", bool(allow("p", "prd", "600", "action=roll", "tip=" + C1, b64("backup=db-1\n"))) and bool(allow("p", "prd", "600", "own=reindex", "tip=" + C1, b64("index=users\n"))))
+m.load_list = lambda: RV
 t("a command on an ask line may be allowed with its values too", (allow("p", "prd", "600", "ask=full", "tip=" + C1, b64("call=latest\n")) or [{}])[0].get("values") == {"call": "latest"})
 m.load_list = lambda: RA
 for n in os.listdir(m.ALLOW_DIR): os.unlink(os.path.join(m.ALLOW_DIR, n))
@@ -1096,6 +1134,13 @@ while IFS= read -r line; do
 done <<EOT
 $out
 EOT
+# What a run leaves in its copy is removed, and with it where the kit opens a backup.
+mkdir -p "$SCRATCH/owncopy/.git/orca-ops-abc123" "$SCRATCH/owncopy/.git/orca-release-x"; echo plain > "$SCRATCH/owncopy/.git/orca-ops-abc123/dump"
+SRC="$PY" python3 -I -c 'import importlib.machinery, importlib.util, os
+ld = importlib.machinery.SourceFileLoader("dd", os.environ["SRC"]); m = importlib.util.module_from_spec(importlib.util.spec_from_loader("dd", ld)); ld.exec_module(m)
+print(m.CLEAN)' > "$SCRATCH/clean.sh"
+bash -c "$(cat "$SCRATCH/clean.sh")" clean "$SCRATCH/owncopy"
+check "the clean-up after a run removes a backup the kit had opened, which a killed restore leaves behind" '[ ! -e "$SCRATCH/owncopy/.git/orca-ops-abc123" ] && [ ! -e "$SCRATCH/owncopy/.git/orca-release-x" ] && [ -d "$SCRATCH/owncopy/.git/objects" ]' "$(ls "$SCRATCH/owncopy/.git")"
 # The list's side of it.
 cl() { printf 'project p https://github.com/example/p.git\nenv p prd touch\naction p deploy apply sh dep.sh {commit}\naction p status plan sh st.sh\n%s\n' "$1" > "$L"; chk; }
 cl 'commands p
@@ -1117,6 +1162,23 @@ clrefuse "a file of commands that climbs out of the project" 'commands p ../ops.
 clrefuse "a file of commands inside .git" 'commands p .git/cmds' "needs: commands"
 clrefuse "a look line that names a command twice" 'commands p
 look p depth,depth' "needs: look"
+clrefuse "strict for an action that only plans" 'strict p status' "strict names an apply action"
+clrefuse "strict for a plan that takes a value" 'action p peek plan sh p.sh {what}
+strict p peek' "strict names an apply action"
+clrefuse "strict for an apply that takes no value" 'action p flush apply sh f.sh
+strict p flush' "strict names an apply action"
+clrefuse "strict for an action that takes a commit" 'strict p deploy' "strict names an apply action"
+clrefuse "strict for a command a look line names" 'commands p
+look p depth
+strict p depth' "strict names an apply action"
+clrefuse "strict for a name of nothing, where the project has no commands line" 'strict p reindex' "strict names an apply action"
+cl 'action p restart apply sh r.sh {service}
+strict p restart'
+s=$(python3 -I "$PY" slips "$L" | tr '\n' ';')
+check "what a slip can name: a strict action is said to be one" '[ $rc -eq 0 ] && has "$s" "p prd strict restart;" && has "$s" "p prd action restart;"' "$rc $out $s"
+kitlist 'kit example-kit linux deploy/kit'
+s=$(python3 -I "$PY" slips "$L" | tr '\n' ';')
+check "a kit restore is strict, and its undo, which takes no value, is not" 'has "$s" "example-kit prd strict restore;" && ! has "$s" "strict restore-undo"' "$rc $out $s"
 clrefuse "a command on both a look line and an ask line" 'commands p
 look p depth
 ask p depth' "and not both"
@@ -1202,6 +1264,13 @@ check "allow: values are not named for a command that goes by the slip to look" 
 printf '%s\n' example-web prd when=now > "$ACROSS"
 s=$(render eval "$allowv")
 check "allow: nor without an action" '! has "$s" "SENT" && has "$s" "values are named with an action"' "$s"
+good; cp "$L" "$DH/deploy.list"; printf 'commands example-web\nstrict example-web reindex\n' >> "$DH/deploy.list"
+printf '%s\n' example-web prd reindex > "$ACROSS"
+s=$(render eval "$allowv")
+check "allow: a strict action with no values named is refused before the touch, and told to name them" '! has "$s" "SENT" && has "$s" "has to name the values"' "$s"
+printf '%s\n' example-web prd reindex index=users > "$ACROSS"
+s=$(render eval "$allowv")
+check "allow: with its values named it goes through" 'has "$s" "SENT" && has "$s" "own=reindex" && has "$s" "ONLY WITH EXACTLY THESE VALUES"' "$s"
 good; cp "$L" "$DH/deploy.list"
 s=$(render eval 'deploy_commit() { echo x; }; vault_admin() { echo "SENT $*"; }; deploy_allow example-web prd reindex')
 check "allow: with no commands line, such a name is still refused before the touch" '! has "$s" "SENT" && has "$s" "is not an action of"' "$s"
