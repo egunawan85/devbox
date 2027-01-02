@@ -883,6 +883,13 @@ command takes no `{commit}`. `commands example-web deploy/ops.list` names anothe
   `look` line names goes with the listed plans: by the slip to look, and by any other
   slip of that env, as a plan does. Moving a command to a `look` line is the
   operator's act: an edit here and `devbox configure --admin`.
+- **A slip may name the values too.** A slip that names an action (a listed one, or a
+  command of the project's own) lets the login user choose the values it is run with.
+  Where that is too loose (which merchant is let in, which service is restarted), name
+  them: `devbox deploy allow example-web prd reindex index=users`. They are shown before
+  the touch, and the slip then covers a run with exactly those values, no more and no
+  fewer, and nothing else: not another plan either. A run with other values is refused
+  and told which the slip is for. Values are not named for a slip to look or for a commit.
 - **An `ask` line is for a command that only looks, and shows what is not for every
   look**: what people said, who a customer's staff are. In a touch env each run is
   asked for by name (`devbox deploy allow example-web prd call-log`), by a slip that

@@ -739,8 +739,8 @@ check "and the same run of an action the list does not name is kept whole" \
 # file of commands as the commit last deployed has it. The real cmd_run again, with what
 # only root can do replaced by stand-ins.
 echo "a project's own commands"
-own() { # $1 = what to run (words), then: CMDS= the project's file, WAS= the commit on record, SLIP= kind=name, LIST= lines to add
-  SRC="$PY" TMPD="$SCRATCH" ARGS="$1" python3 -I - <<'PYT' 2>&1
+own() { # $1 = what to run (words), $2 = one more argument that may hold spaces; then: CMDS= the project's file, WAS= the commit on record, SLIP= kind=name, SLIPVALS= a=b;c=d, LIST= lines to add
+  SRC="$PY" TMPD="$SCRATCH" ARGS="$1" MORE="${2:-}" python3 -I - <<'PYT' 2>&1
 import importlib.machinery, importlib.util, json, os, sys, subprocess, types, pwd, tempfile, time, re
 ld = importlib.machinery.SourceFileLoader("dd", os.environ["SRC"])
 spec = importlib.util.spec_from_loader("dd", ld); dd = importlib.util.module_from_spec(spec); ld.exec_module(dd)
@@ -766,6 +766,8 @@ if os.environ.get("SLIP"):
         del a[k]; a.update(action=v, own=True)
         if k == "ask":
             a["ask"] = True
+    if "SLIPVALS" in os.environ:
+        a["values"] = dict(x.split("=", 1) for x in os.environ["SLIPVALS"].split(";") if x)
     json.dump(a, open(T + "/allow/s", "w"))
 dd.os = types.SimpleNamespace(**{k: getattr(os, k) for k in dir(os)})
 dd.os.lstat = lambda p: types.SimpleNamespace(st_uid=me.pw_uid if p.endswith("/work") else 0) if p.startswith(dd.USERS_DIR) else os.lstat(p)
@@ -800,7 +802,7 @@ def run_unit(unit, user, cwd, ef, argv, out, stdin=None, may_stop=True):
 dd.run_unit = run_unit
 r, w = os.pipe(); saved = os.dup(1); os.dup2(w, 1); saved2 = os.dup(2); os.dup2(w, 2)
 try:
-    rc = dd.cmd_run("me", os.environ["ARGS"].split())
+    rc = dd.cmd_run("me", os.environ["ARGS"].split() + ([os.environ["MORE"]] if os.environ.get("MORE") else []))
 except SystemExit as e:
     rc = "die %s" % e.code
 except Exception:
@@ -817,6 +819,9 @@ print("rc=%s" % rc)
 print("asked: commit=%s at=%s file=%s" % (asked.get("commit", "-") [:4] or "tip", asked.get("at"), asked.get("file")))
 print("record=%s" % (dd.deployed_commit("p", "prd", P["p"]) or "none")[:4])
 print("slip=%s" % ("left" if os.path.exists(T + "/allow/s") else "gone"))
+left = [json.load(open(os.path.join(T, "allow", n))) for n in os.listdir(T + "/allow") if not n.startswith(".")]
+print("slipvalues=%s" % ";".join("%s=%s" % kv for a in left for kv in sorted((a.get("values") or {}).items())))
+print("slipleft=%d" % len(left))
 kept = "".join(open(T + "/o/" + f).read() for f in os.listdir(T + "/o"))
 print("file=%s" % ("has what it printed" if "RAN " in kept else "is without what it printed"))
 print(shown.decode())
@@ -858,6 +863,25 @@ out=$(CMDS="$F" WAS=$B LIST='commands p
 look p depth
 vaultfile p prd depth a/.env p.x' SLIP=own=depth VAULT=1 own "p prd depth")
 check "a slip for a command that is given files of secrets is used up by its one run, look line or not" 'has "$out" "rc=0" && has "$out" "RAN depth prd" && has "$out" "slip=gone"' "$out"
+# A slip that names values: for a run with exactly those, and no other.
+out=$(CMDS="$F" WAS=$B SLIP=own=reindex SLIPVALS="index=users" own "p prd reindex index=users")
+check "a slip that names values covers a run with exactly those" 'has "$out" "rc=0" && has "$out" "RAN reindex prd users" && has "$out" "slip=gone"' "$out"
+out=$(CMDS="$F" WAS=$B SLIP=own=reindex SLIPVALS="index=users" own "p prd reindex index=orders")
+check "a run with another value is refused, told which values the slip is for, and the slip is left" 'has "$out" "rc=die 1" && has "$out" "is for exactly these values: index=users" && has "$out" "slipleft=1" && ! has "$out" "RAN"' "$out"
+out=$(CMDS="$F" WAS=$B SLIP=own=reindex SLIPVALS="index=users" own "p prd reindex index=Users")
+check "values are compared letter for letter: Users is not users" 'has "$out" "rc=die 1" && ! has "$out" "RAN"' "$out"
+out=$(RC=1 CMDS="$F" WAS=$B SLIP=own=reindex SLIPVALS="index=users" own "p prd reindex index=users")
+check "a slip put back after a run that failed at once still names its values" 'has "$out" "rc=1" && has "$out" "slip=left" && has "$out" "slipvalues=index=users"' "$out"
+out=$(CMDS="$F" WAS=$B SLIP=own=reindex SLIPVALS="index=users;extra=1" own "p prd reindex index=users")
+check "so is a run with one value fewer than the slip names" 'has "$out" "rc=die 1" && ! has "$out" "RAN"' "$out"
+out=$(CMDS="$F" WAS=$B SLIP=own=reindex SLIPVALS="" own "p prd reindex index=users")
+check "and a slip that names no values at all covers only a run given none" 'has "$out" "rc=die 1" && has "$out" "(none)" && ! has "$out" "RAN"' "$out"
+out=$(CMDS="$F" WAS=$B SLIP=own=reindex SLIPVALS="index=Example Co" own "p prd reindex" "index=Example Co")
+check "a value of several words is compared whole" 'has "$out" "rc=0" && has "$out" "RAN reindex prd Example Co"' "$out"
+out=$(WAS=$B SLIP=action=ship SLIPVALS="" own "p prd status")
+check "a slip that names values covers its own action alone: not a listed plan, which a slip without them would" 'has "$out" "rc=die 1"' "$out"
+out=$(WAS=$B SLIP=action=ship own "p prd status")
+check "(a slip for that action without values does cover the plan, as before)" 'has "$out" "running: sh st.sh"' "$out"
 # A command on an ask line: it only looks, and is asked for by name each time; what it prints is kept nowhere.
 A='commands p
 look p depth
@@ -1004,6 +1028,36 @@ m.load_list = lambda: RA
 with contextlib.redirect_stdout(io.StringIO()):
     m.op_allow("op", ["p", "prd", "600", "ask=full", "tip=" + C1])
 got = m.slips()
+import base64
+b64 = lambda text: "values=" + base64.b64encode(text.encode()).decode()
+def allow(*a):
+    for n in os.listdir(m.ALLOW_DIR): os.unlink(os.path.join(m.ALLOW_DIR, n))
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as e:
+            m.op_allow("op", list(a))
+    except SystemExit:
+        return None
+    return m.slips()
+RV, e = m.parse_list("project p https://github.com/example/p.git\nenv p prd touch\naction p deploy apply sh d.sh {commit}\naction p restart apply sh r.sh {service}\naction p status plan sh st.sh\ncommands p\nlook p depth\nask p full\n"); assert not e, e
+m.load_list = lambda: RV
+v = allow("p", "prd", "600", "own=reindex", "tip=" + C1, b64("index=users\nname=Example Co\n"))
+t("the box keeps the values an operator named in the slip", v and v[0].get("values") == {"index": "users", "name": "Example Co"} and 'with exactly index=users name="Example Co"' in m.slip_what(v[0]))
+t("a listed action's slip may name its values, and none it has no place for", allow("p", "prd", "600", "action=restart", "tip=" + C1, b64("service=web\n")) and allow("p", "prd", "600", "action=restart", "tip=" + C1, b64("service=web\nforce=1\n")) is None)
+t("nor may it leave out one the action takes: that slip could never be used", allow("p", "prd", "600", "action=restart", "tip=" + C1, b64("")) is None)
+seen = []; keep_log = m.log; m.log = lambda *a: seen.append(a)
+allow("p", "prd", "600", "action=restart", "tip=" + C1, b64("service=web\n"))
+m.log = keep_log
+t("the log says which values a slip was made for", any("with exactly: service=web" in str(x) for a in seen for x in a))
+t("more than 16 values, or a value with .. in it, is refused", allow("p", "prd", "600", "own=reindex", "tip=" + C1, b64("".join("k%d=v\n" % i for i in range(17)))) is None and allow("p", "prd", "600", "own=reindex", "tip=" + C1, b64("a=x..y\n")) is None)
+t("values are not named for a slip to look or for a commit", allow("p", "prd", "600", "look=depth", "tip=" + C1, b64("a=b\n")) is None and allow("p", "prd", "600", "commit=" + C1, "tip=" + C1, b64("a=b\n")) is None)
+t("a value that is not one is refused: an option, a piece of shell, a name of this command's own, a value twice",
+  all(allow("p", "prd", "600", "own=reindex", "tip=" + C1, b64(x)) is None for x in ("a=--force\n", "a=b;id\n", "env=dev\n", "commit=" + C1 + "\n", "a=1\na=2\n", "A=b\n", "nothing\n")) and allow("p", "prd", "600", "own=reindex", "tip=" + C1, "values=not base64!") is None)
+t("a command on an ask line may be allowed with its values too", (allow("p", "prd", "600", "ask=full", "tip=" + C1, b64("call=latest\n")) or [{}])[0].get("values") == {"call": "latest"})
+m.load_list = lambda: RA
+for n in os.listdir(m.ALLOW_DIR): os.unlink(os.path.join(m.ALLOW_DIR, n))
+with contextlib.redirect_stdout(io.StringIO()):
+    m.op_allow("op", ["p", "prd", "600", "ask=full", "tip=" + C1])
+got = m.slips()
 t("the box makes a slip for a command on an ask line as one, marked so", len(got) == 1 and got[0].get("action") == "full" and got[0].get("own") is True and got[0].get("ask") is True)
 g2 = lambda act, lvl, own, ask: bool(m.slips_for("p", "prd", act, lvl, False, own=own, ask=ask))
 t("which covers that command while the list has it on an ask line, and nothing else", g2("full", "plan", True, True) and not g2("full", "apply", True, False) and not g2("depth", "plan", True, False) and not g2("status", "plan", False, False))
@@ -1094,11 +1148,57 @@ s=$(render eval 'deploy_commit() { echo "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 check "allow: a slip for a commit says it covers the commands a look line names too" 'has "$s" "SENT" && has "$s" "the project'"'"'s own commands that the list'"'"'s look line names"' "$s"
 s=$(render eval 'deploy_commit() { echo "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa first line"; }; vaulthelper_host() { echo 192.0.2.7; }; vault_admin() { echo "SENT $*"; }; deploy_allow example-web prd depth')
 check "allow: a command a look line names is asked for as one to look" 'has "$s" "look=depth" && has "$s" "LOOK"' "$s"
-good; cp "$L" "$DH/deploy.list"; printf 'commands example-web\nask example-web call-log\n' >> "$DH/deploy.list"
+good; cp "$L" "$DH/deploy.list"; printf 'commands example-web\nask example-web call-log\nlook example-web depth\n' >> "$DH/deploy.list"
 s=$(render eval 'deploy_commit() { echo "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa first line"; }; vaulthelper_host() { echo 192.0.2.7; }; vault_admin() { echo "SENT $*"; }; deploy_allow example-web prd call-log 10m')
 check "allow: a command on an ask line is asked for as one, and the operator is told it only looks, is one run and is kept nowhere" 'has "$s" "SENT" && has "$s" "ask=call-log" && has "$s" "says only looks" && has "$s" "kept in no file" && has "$s" "however it ends" && has "$s" "that command and nothing else" && ! has "$s" "may change anything" && ! has "$s" "first minute"' "$s"
 s=$(render eval 'deploy_commit() { echo "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa first line"; }; vaulthelper_host() { echo 192.0.2.7; }; vault_admin() { echo "SENT $*"; }; deploy_allow example-web prd call 10m')
 check "allow: a name that only begins like one on an ask line is not taken for it" 'has "$s" "own=call " && has "$s" "may change anything" && ! has "$s" "says only looks"' "$s"
+# The operator names the values: they are shown before the touch, and go to the box as one word.
+export ACROSS="$SCRATCH/across.args"
+sent() { printf '%s\n' "$1" | sed -n 's/.*values=\([A-Za-z0-9+/=]*\).*/\1/p' | base64 -d 2>/dev/null || printf '%s\n' "$1" | sed -n 's/.*values=\([A-Za-z0-9+/=]*\).*/\1/p' | base64 -D; }
+allowv='deploy_commit() { echo "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa first line"; }; vaulthelper_host() { echo 192.0.2.7; }; vault_admin() { echo "SENT $*"; }; a=(); while IFS= read -r l; do a+=("$l"); done < "$ACROSS"; deploy_allow "${a[@]}"'
+printf '%s\n' example-web prd reindex index=users "name=Example Co" 10m > "$ACROSS"
+s=$(render eval "$allowv")
+check "allow: values named after the action are shown before the touch, as the only ones the run may have" 'has "$s" "ONLY WITH EXACTLY THESE VALUES" && has "$s" "    index=users" && has "$s" "    name=Example Co" && has "$s" "own=reindex" && ! has "$s" "name values after the action"' "$s"
+check "and go to the box whole, a line each" '[ "$(sent "$s")" = "index=users
+name=Example Co" ]' "$(sent "$s")"
+printf '%s\n' example-web prd reindex > "$ACROSS"
+s=$(render eval "$allowv")
+check "allow: with no values named, none are sent, and the operator is told they can be" 'has "$s" "SENT" && ! has "$s" "values=" && has "$s" "name values after the action"' "$s"
+while IFS= read -r bad; do
+  printf '%s\n' example-web prd reindex "$bad" > "$ACROSS"
+  s=$(render eval "$allowv")
+  check "allow: refused before the touch: $bad" '! has "$s" "SENT"' "$s"
+done <<'EOT'
+index=--force
+index=a;id
+index=a  b
+env=dev
+Index=users
+index=../x
+index=_x
+index=.x
+index=/srv/x
+index=x -y
+index=x --force
+index=x .y
+action2=ok=no;
+EOT
+printf '%s\n' example-web prd reindex "index=$(printf 'a%.0s' $(seq 1 129))" > "$ACROSS"
+s=$(render eval "$allowv")
+check "allow: a value over 128 characters is refused before the touch" '! has "$s" "SENT"' "$s"
+printf '%s\n' example-web prd reindex index=users > "$ACROSS"
+s=$(LC_ALL=en_US.UTF-8 render eval "$allowv")
+check "allow: what is shown does not say the login user chooses the values, when they are named" 'has "$s" "with the values named below and no others" && ! has "$s" "with the values it chooses"' "$s"
+printf '%s\n' example-web prd reindex index=a index=b > "$ACROSS"
+s=$(render eval "$allowv")
+check "allow: a value named twice is refused before the touch" '! has "$s" "SENT" && has "$s" "named twice"' "$s"
+printf '%s\n' example-web prd depth when=now > "$ACROSS"
+s=$(render eval "$allowv")
+check "allow: values are not named for a command that goes by the slip to look" '! has "$s" "SENT" && has "$s" "values are not named for it"' "$s"
+printf '%s\n' example-web prd when=now > "$ACROSS"
+s=$(render eval "$allowv")
+check "allow: nor without an action" '! has "$s" "SENT" && has "$s" "values are named with an action"' "$s"
 good; cp "$L" "$DH/deploy.list"
 s=$(render eval 'deploy_commit() { echo x; }; vault_admin() { echo "SENT $*"; }; deploy_allow example-web prd reindex')
 check "allow: with no commands line, such a name is still refused before the touch" '! has "$s" "SENT" && has "$s" "is not an action of"' "$s"

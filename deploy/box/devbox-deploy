@@ -572,9 +572,16 @@ def slip_same(a, b):
         and (slip_kind(a) != "action" or a["action"] == b["action"])
 
 
+def values_text(values):
+    """name=value ... as it would be typed: a value of several words in quotes."""
+    return " ".join('%s="%s"' % kv if " " in kv[1] else "%s=%s" % kv for kv in sorted(values.items()))
+
+
 def slip_what(a):
     w = "commit %s" % a["commit"][:12] if a.get("commit") else "to look (asked for as '%s')" % a["look"] if a.get("look") \
         else "the project's own command '%s'" % a["action"] if a.get("own") else "action '%s'" % a["action"]
+    if a.get("values") is not None:
+        w += " with exactly %s" % (values_text(a["values"]) or "no values")
     return w if a.get("commit") == a["tip"] else "%s, with the branch at %s" % (w, a["tip"][:12])
 
 
@@ -709,6 +716,8 @@ def slips_for(project, env, action, level, takes_commit, commit=None, vf=None, o
         if a["project"] != project or a["env"] != env:
             continue
         kind = slip_kind(a)
+        if a.get("values") is not None and a.get("action") != action:
+            continue                           # made for one action with the values it names: it covers no other, not a plan either
         if a.get("own"):
             ok = own and a.get("action") == action and bool(a.get("ask")) == ask
         elif ask:
@@ -921,10 +930,31 @@ def show_slips():
     return 0
 
 
+def slip_values(text):
+    """The values an operator named for a slip -> {name: value}. They come as base64 of
+    `name=value` lines (a value may hold spaces, and the way here splits words at them)."""
+    try:
+        lines = base64.b64decode(text.encode(), validate=True).decode("ascii").split("\n")
+    except (ValueError, UnicodeError):
+        die("the values are not readable: they are sent by `devbox deploy allow`, not typed here")
+    out = {}
+    for line in lines:
+        if not line:
+            continue
+        k, sep, v = line.partition("=")
+        if not sep or not re.match(r"[a-z][a-z0-9_]*\Z", k) or not VALUE.match(v) or ".." in v or k in out or k in ("env", "project", "commit", "action"):
+            die("bad value '%s' -- a slip names values as name=value" % line[:80])
+        out[k] = v
+    if len(out) > 16:
+        die("a slip names 16 values at most")
+    return out
+
+
 def op_allow(actor, args):
-    if len(args) != 5 or not args[2].isdigit() or args[3].partition("=")[0] not in ("commit", "action", "look", "own", "ask") \
-            or not args[4].startswith("tip=") or not COMMIT.match(args[4][4:]):
-        die("usage: deploy-allow <project> <env> <seconds> commit=<40 hex>|action=<name>|look=<name>|own=<name>|ask=<name> tip=<40 hex>")
+    if len(args) not in (5, 6) or not args[2].isdigit() or args[3].partition("=")[0] not in ("commit", "action", "look", "own", "ask") \
+            or not args[4].startswith("tip=") or not COMMIT.match(args[4][4:]) or (len(args) == 6 and not args[5].startswith("values=")):
+        die("usage: deploy-allow <project> <env> <seconds> commit=<40 hex>|action=<name>|look=<name>|own=<name>|ask=<name> tip=<40 hex> [values=<base64 of name=value lines>]")
+    values = slip_values(args[5][7:]) if len(args) == 6 else None
     project, env, secs = args[0], args[1], int(args[2])
     kind, _, val = args[3].partition("=")
     tip = args[4][4:]
@@ -942,11 +972,26 @@ def op_allow(actor, args):
     why = slip_refusal(project, env, P[project], kind, val)
     if why:
         die(why, 1)
+    if values is not None:
+        # Values are named for one action that is asked for by name: a slip to look and
+        # one for a commit cover several, each with values of its own.
+        if kind not in ("action", "own", "ask"):
+            die("values are named with an action that is asked for by name, not with a slip %s" % ("to look" if kind == "look" else "for a commit"), 1)
+        if kind == "action":
+            # A listed action's places are known here: a value it has no place for is refused now.
+            need = [k for k in places(acts[val][1]) if k not in ("env", "project")]
+            odd = sorted(k for k in values if k not in need) + sorted(k for k in need if k not in values)
+            if odd:
+                # One too many or one too few: such a slip could never be used, and would
+                # have taken the place of one that could.
+                die("%s %s takes exactly: %s   (not as named: %s)" % (project, val, " ".join("%s=..." % k for k in need) or "no values", " ".join(odd)), 1)
     # A new slip takes the place of an older one of its kind: they do not add up. (One a
     # run is holding now is not in the folder: slip_back sees this newer one and does
     # not put it back.)
     now = int(time.time())
     a = {"project": project, "env": env, "expires": now + secs, "boot": boot_id(), "made": now, "starts": 0, "uses": 0, "tip": tip, kind: val}
+    if values is not None:
+        a["values"] = values
     if kind in ("own", "ask"):
         # Kept as a slip for an action of that name, marked as the project's own: it
         # covers that command and nothing else (slips_for). One for a command on an ask
@@ -967,7 +1012,8 @@ def op_allow(actor, args):
     with open(tmp, "w") as f:
         json.dump(a, f)
     os.rename(tmp, os.path.join(ALLOW_DIR, name))
-    log(actor, "deploy-allow", "%s/%s" % (project, env), val[:12] if kind == "commit" else "%s %s" % (kind, val) if kind in ("look", "own", "ask") else val, "%ds, branch at %s" % (secs, tip[:12]))
+    log(actor, "deploy-allow", "%s/%s" % (project, env), val[:12] if kind == "commit" else "%s %s" % (kind, val) if kind in ("look", "own", "ask") else val,
+        "%ds, branch at %s%s" % (secs, tip[:12], "" if values is None else ", with exactly: %s" % (values_text(values) or "no values")))
     print("allowed: %s %s, %s: %s, within %ds" % (
         project, env, slip_what(a), "its plan actions, and an apply (tried again once if it fails)" if kind == "commit"
         else "one run of it, as %s has it, and nothing else" % ("the commit last deployed here (%s)" % was[:12] if was else "the branch now (this box has no deploy there on record)") if kind in ("own", "ask")
@@ -1573,6 +1619,17 @@ def cmd_run(actor, args):
     takes_commit = "commit" in need
     if gated:
         cands = slips_for(project, envn, action, level, takes_commit, vf=vault_actions(p, envn), own=own_cmd, ask=own_cmd and action in p["asks"])
+        # A slip that names values covers a run with exactly those, and no other.
+        typed = dict((k, v) for k, v in given.items() if k not in ("env", "project", "commit"))
+        other = [a for a in cands if a.get("values") is not None and a["values"] != typed]
+        cands = [a for a in cands if a not in other]
+        if not cands and other:
+            log(actor, "deploy:" + action, what, "", "refused: the permission slip is for other values (asked with: %s; the slip: %s)" % (
+                values_text(typed)[:300] or "none", values_text(other[0]["values"])[:300] or "none"))
+            die("the permission slip for %s %s '%s' is for exactly these values: %s\n"
+                "  Run it with those, or on the operator's machine:  devbox deploy allow %s %s%s [name=value ...]" % (
+                    project, envn, action, values_text(other[0]["values"]) or "(none)",
+                    project, envn, slip_hint(p, envn, action, level, takes_commit)), 1)
         if not cands:
             log(actor, "deploy:" + action, what, given.get("commit", ""), "refused: no permission slip")
             die("%s %s is a touch env: '%s' needs the operator's go-ahead first.\n"

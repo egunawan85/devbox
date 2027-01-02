@@ -259,6 +259,16 @@ EOF2
 
 # ---- operator side -----------------------------------------------------------------
 deploy_name_ok() { case "$1" in ''|[!A-Za-z0-9]*|*[!A-Za-z0-9._-]*) return 1 ;; esac; }
+# A value as the box takes one (its VALUE), so that what the box would refuse is refused
+# here, before a touch: plain words, each starting with a letter or a digit, single
+# spaces between them, 128 characters at most, no `..`. In the C locale: a letter is a-z.
+deploy_value_ok() {
+  [ "${#1}" -le 128 ] || return 1
+  case "$1" in *..*) return 1 ;; esac
+  printf '%s' "$1" | LC_ALL=C grep -Eq '^[A-Za-z0-9][A-Za-z0-9._/@+:,_-]*( [A-Za-z0-9][A-Za-z0-9._/@+:,_-]*)*$' || return 1
+  [ "$(printf '%s' "$1" | wc -l | tr -d ' ')" = 0 ]
+}
+deploy_key_ok() { printf '%s' "$1" | LC_ALL=C grep -Eq '^[a-z][a-z0-9_]*$' && [ "$(printf '%s' "$1" | wc -l | tr -d ' ')" = 0 ]; }
 
 # The newest commit on a project's branch (or the full id of the one named), with its
 # first line where GitHub can be asked: "<40 hex> <first line>". Asked from this machine,
@@ -298,21 +308,33 @@ deploy_commit() { # url branch [commit]
 deploy_allow() {
   deploy_list_prime
   local project=${1:-} env=${2:-} t=2h secs n unit host until x commit= action= line url branch got tip subject id what csubject= can names hint kind looks look own=0 ask=0 cmdfile=
-  local usage="usage: $(basename "$0") deploy allow <project> <env> [commit | action] [time, e.g. 30m or 2h]"
+  local usage="usage: $(basename "$0") deploy allow <project> <env> [commit | action [name=value ...]] [time, e.g. 30m or 2h]"
+  local vals= nvals=0 plain=0 k
   deploy_name_ok "$project" && deploy_name_ok "$env" || die "$usage"
   shift 2
-  [ $# -le 2 ] || die "$usage"
   for x in "$@"; do
     # action=<name> and commit=<id> say which is meant, for a name that reads as the other
     case "$x" in
-      action=*) [ -z "$action$commit" ] && deploy_name_ok "${x#action=}" || die "$usage"; action=${x#action=}; continue ;;
+      action=*) [ -z "$action$commit" ] && deploy_name_ok "${x#action=}" || die "$usage"; action=${x#action=}; plain=$((plain + 1)); continue ;;
       commit=*) x=${x#commit=}; printf '%s' "$x" | grep -Eq '^[0-9a-f]{7,40}$' || die "$usage" ;;
+      [a-z]*=*)
+        # A value the slip is for: with these, it covers a run with exactly these values
+        # and no other. What the box takes for a value, a line each (one may hold spaces).
+        k=${x%%=*}
+        deploy_key_ok "$k" || die "allow: '$k' is not a value's name"
+        case "$k" in env|project|commit|action) die "allow: '$k' is not a value's name" ;; esac
+        deploy_value_ok "${x#*=}" || die "allow: bad value '$x' (words of letters, digits and ._/@+:,_- , each starting with a letter or a digit, single spaces between them, 128 characters at most)"
+        case $'\n'"$vals" in *$'\n'"$k="*) die "allow: '$k' is named twice" ;; esac
+        vals="$vals$x"$'\n'; nvals=$((nvals + 1)); continue ;;
     esac
+    plain=$((plain + 1))
     if printf '%s' "$x" | grep -Eq '^[0-9]+[smh]$'; then t=$x
     elif printf '%s' "$x" | grep -Eq '^[0-9a-f]{7,40}$'; then [ -z "$action$commit" ] || die "allow: name one commit or one action"; commit=$x
     elif deploy_name_ok "$x"; then [ -z "$action$commit" ] || die "allow: name one commit or one action"; action=$x
     else die "$usage"; fi
   done
+  [ "$plain" -le 2 ] && [ "$nvals" -le 16 ] || die "$usage"
+  [ -z "$vals" ] || [ -n "$action" ] || die "allow: values are named with an action: $(basename "$0") deploy allow $project $env <action> name=value ..."
   n=${t%[smh]}; unit=${t#"$n"}
   # Digits and nothing else, and few of them, before any arithmetic: an argument with a
   # line break in it passes the test above on one line alone.
@@ -373,6 +395,7 @@ CAN
   else
     case "$can" in *$'\ncommit\n'*) ;; *) die "allow: no action of '$project' that needs a slip takes a commit, so a slip names the action. Nothing was asked of you. $hint" ;; esac
   fi
+  [ -z "$vals" ] || [ "$look" != 1 ] || die "allow: '$action' only looks, and goes by the slip to look, which is for every such action: values are not named for it. Nothing was asked of you. Type: $(basename "$0") deploy allow $project $env $action"
   got=$(deploy_commit "$url" "$branch") \
     || die "allow: could not find the newest commit on $branch of $url from this machine (sign in with gh, or check that git can reach it)"
   tip=${got%% *}; subject=; [ "$got" = "$tip" ] || subject=${got#* }
@@ -393,6 +416,7 @@ CAN
   fi
   host=$(vaulthelper_host) || exit 1
   until=$(date -v "+${secs}S" '+%H:%M' 2>/dev/null || date -d "+${secs} seconds" '+%H:%M' 2>/dev/null || echo "?")
+  local how="with the values it chooses"; [ -z "$vals" ] || how="with the values named below and no others"
   {
     echo "Request, for box '$DROPLET_NAME' ($host):"
     if [ "$look" = 1 ]; then
@@ -407,7 +431,7 @@ CAN
         echo "  commit last deployed to '$env' from the box, or in $branch as it is now where the box has"
         echo "  no deploy there on record: the list's look line is what says they only look)" ;; esac
     elif [ "$ask" = 1 ]; then
-      echo "  let '$DEVBOX_USER' run '$action' on '$project' '$env', with the values it chooses: one run,"
+      echo "  let '$DEVBOX_USER' run '$action' on '$project' '$env', $how: one run,"
       echo "  however it ends."
       echo "  '$action' is a command of the project's own that the deploy list says only looks, and"
       echo "  asks for each time: what it shows is not for every look. What it prints is shown to"
@@ -417,7 +441,7 @@ CAN
       echo "  that it changes nothing is the project's code to keep."
       echo "  This permission covers that command and nothing else."
     elif [ "$own" = 1 ]; then
-      echo "  let '$DEVBOX_USER' run '$action' on '$project' '$env', with the values it chooses: one run."
+      echo "  let '$DEVBOX_USER' run '$action' on '$project' '$env', $how: one run."
       echo "  '$action' is not an action of the deploy list: it is a command of the project's own, and"
       echo "  what it runs is what the project's $cmdfile says in the commit last deployed to '$env'"
       echo "  from the box (where the box has no deploy there on record: in $branch as it is now)."
@@ -426,7 +450,7 @@ CAN
       echo "  such command, it covers nothing."
       echo "  if the deploy list gives '$action' files of secrets, that run is handed them"
     elif [ -n "$action" ]; then
-      echo "  let '$DEVBOX_USER' run '$action' on '$project' '$env', with the values it chooses:"
+      echo "  let '$DEVBOX_USER' run '$action' on '$project' '$env', $how:"
       echo "  once if it changes things; a plan (a dry run) any number of times until the time is up"
       echo "  if the deploy list gives '$action' files of secrets, each of those runs is handed them"
     elif [ "$id" = "$tip" ]; then
@@ -435,15 +459,22 @@ CAN
       echo "  let '$DEVBOX_USER' plan and deploy '$project' to '$env': an earlier commit,"
       echo "    ${id:0:12}  ${csubject:-(first line not known)}"
     fi
+    if [ -n "$vals" ]; then
+      echo "  ONLY WITH EXACTLY THESE VALUES (a run with any other, or with one more or fewer, is refused):"
+      printf '%s' "$vals" | sed 's/^/    /'
+    elif [ -n "$action" ] && [ "$look" != 1 ]; then
+      echo "  (name values after the action to allow a run with those values only: name=value ...)"
+    fi
     echo "  with $branch as it is now:"
     echo "    ${tip:0:12}  ${subject:-(first line not known: GitHub was not asked)}"
     echo "  a new commit on $branch ends this permission"
     [ -n "$action" ] || echo "  this covers every listed action that takes a commit, for that commit; a deploy that"
     [ -n "$action" ] || echo "  fails may be tried once more, and one that succeeds ends this permission"
-    [ "$look" = 1 ] || [ "$own" = 1 ] || echo "  it also covers the listed plan actions that take no commit, any number of times"
-    case "$can" in *$'\nownlook '*) [ "$look" = 1 ] || [ "$own" = 1 ] || echo "  and the project's own commands that the list's look line names" ;; esac
-    [ "$look" = 1 ] || [ "$own" = 1 ] || echo "  (but not an action that is given files of secrets: only a permission that names one"
-    [ "$look" = 1 ] || [ "$own" = 1 ] || echo "  of those covers them, its plan too -- and such a run's code is handed those files)"
+    [ "$look" = 1 ] || [ "$own" = 1 ] || [ -n "$vals" ] || echo "  it also covers the listed plan actions that take no commit, any number of times"
+    case "$can" in *$'\nownlook '*) [ "$look" = 1 ] || [ "$own" = 1 ] || [ -n "$vals" ] || echo "  and the project's own commands that the list's look line names" ;; esac
+    [ "$look" = 1 ] || [ "$own" = 1 ] || [ -n "$vals" ] || echo "  (but not an action that is given files of secrets: only a permission that names one"
+    [ "$look" = 1 ] || [ "$own" = 1 ] || [ -n "$vals" ] || echo "  of those covers them, its plan too -- and such a run's code is handed those files)"
+    [ -z "$vals" ] || [ "$own" = 1 ] || echo "  it covers '$action' with those values and nothing else"
     [ "$look" = 1 ] || [ "$ask" = 1 ] || echo "  a run that fails in its first minute does not count, three times at most"
     if [ "$look" = 1 ]; then echo "  an earlier permission to look at '$project' '$env' is replaced; one for a change is left as it is"
     elif [ -n "$action" ]; then echo "  an earlier permission for '$action' on '$project' '$env' is replaced"
@@ -451,7 +482,10 @@ CAN
     echo "  within $t (until about $until), or until the box restarts or you revoke it"
     echo "Confirm with the vault admin key (Touch ID)…"
   } >&2
-  VAULT_ADMIN_FRESH=1 vault_admin "$host" deploy-allow "$project" "$env" "$secs" "$what" "tip=$tip" </dev/null \
+  # (The values go as one word: the way to the box splits words at spaces.)
+  set -- "$project" "$env" "$secs" "$what" "tip=$tip"
+  [ -z "$vals" ] || set -- "$@" "values=$(printf '%s' "$vals" | base64 | tr -d '\n ')"
+  VAULT_ADMIN_FRESH=1 vault_admin "$host" deploy-allow "$@" </dev/null \
     || die "allow failed (see above) — nothing was allowed. (A box whose devbox-deploy is older than this machine's refuses: devbox configure --admin)"
 }
 
