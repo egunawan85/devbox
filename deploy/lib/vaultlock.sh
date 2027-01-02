@@ -241,6 +241,8 @@ case "$cmd" in
     unset key
     state
     if app_ok; then echo "app token: valid"; else echo "app token: missing or dead"; fi
+    # Where the operator looks every day: said here when the box's disk is filling.
+    [ ! -x /usr/local/sbin/devbox-housekeep ] || /usr/local/sbin/devbox-housekeep warn 2>/dev/null || true
     # With an auto-seal time set, (re)start its countdown from now.
     if [ -f /etc/systemd/system/devbox-openbao-seal.timer ]; then
       if sudo -n /usr/bin/systemctl restart devbox-openbao-seal.timer; then

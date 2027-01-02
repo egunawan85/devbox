@@ -144,9 +144,58 @@ out=$(thru 'printf "example-api.prd\nexample-api.prd.__raw__\nexample-gone\n"' '
 check "entries: the names, without the files kept beside them" '[ $rc -eq 0 ] && [ "$(printf "%s\n" "$out" | grep -v "^ADMIN" | tr "\n" " ")" = "example-api.prd example-gone " ]' "$rc $out"
 out=$(thru 'return 2' 'vault_entries'); rc=$?
 check "entries that could not be had are a failure, not an empty vault" '[ $rc -ne 0 ] && case "$out" in *"could not list"*) true ;; *) false ;; esac' "$rc $out"
+# Every entry with no file here, in one go.
+echo "EXAMPLE_KEY=fake-value" > "$H/.config/devbox/example/secrets/example-api.prd.env"
+BOX='case "$1" in entries) printf "example-api.prd\nexample-api.prd.__raw__\nexample-gone\nexample-half.__raw__\n" ;; forget) echo "forgot $3" ;; esac'
+out=$(thru "$BOX" 'vault_at_terminal() { true; }; vault_forget --no-file <<< yes'); rc=$?
+check "forget --no-file removes what has no file here, and only that" '[ $rc -eq 0 ] && [ "$(printf "%s\n" "$out" | grep -o "ADMIN forget secret [^ ]*" | tr "\n" " ")" = "ADMIN forget secret example-gone ADMIN forget secret example-half " ]' "$rc $out"
+out=$(thru "$BOX" 'vault_at_terminal() { true; }; vault_forget --no-file <<< no'); rc=$?
+check "anything but yes removes nothing" '[ $rc -ne 0 ] && ! printf "%s\n" "$out" | grep -q "ADMIN forget" && case "$out" in *"example-gone"*"nothing was removed"*) true ;; *) false ;; esac' "$rc $out"
+out=$(thru "$BOX" 'vault_forget --no-file < /dev/null'); rc=$?
+check "away from a terminal nothing is removed" '[ $rc -ne 0 ] && ! printf "%s\n" "$out" | grep -q "ADMIN forget" && case "$out" in *"2 of the 3 entries"*"answered at a terminal"*) true ;; *) false ;; esac' "$rc $out"
+out=$(thru 'case "$1" in entries) printf "example-api.prd\nexample-bad\nexample-gone\n" ;; forget) [ "$3" != example-bad ] ;; esac' 'vault_at_terminal() { true; }; vault_forget --no-file <<< yes'); rc=$?
+check "one that would not go does not keep the rest, and is named" '[ $rc -ne 0 ] && printf "%s\n" "$out" | grep -q "ADMIN forget secret example-gone" && case "$out" in *"removed from the vault on box: 1 entries"*"NOT removed"*"example-bad"*) true ;; *) false ;; esac' "$rc $out"
+out=$(thru 'case "$1" in entries) return 1 ;; esac' 'vault_at_terminal() { true; }; vault_forget --no-file <<< yes'); rc=$?
+check "a vault that could not be listed: nothing is removed" '[ $rc -ne 0 ] && ! printf "%s\n" "$out" | grep -q "ADMIN forget" && case "$out" in *"could not list"*) true ;; *) false ;; esac' "$rc $out"
+rm -f "$H/.config/devbox/example/secrets/example-api.prd.env"
+out=$(thru "$BOX" 'vault_at_terminal() { true; }; vault_forget --no-file <<< yes'); rc=$?
+check "an empty secrets folder does not make every entry a leftover" '[ $rc -ne 0 ] && ! printf "%s\n" "$out" | grep -q "^ADMIN" && case "$out" in *"holds no files"*) true ;; *) false ;; esac' "$rc $out"
 out=$(render vault_forget); rc=$?
 check "no name: the usage" '[ $rc -ne 0 ] && case "$out" in *"vault forget <entry>"*) true ;; *) false ;; esac' "$rc $out"
 rm -rf "$H/.config/devbox/example/secrets"
+
+echo "the disk kept from filling"
+hk=$(HOME="$H" SCRIPT_DIR="$ROOT/deploy" bash -c 'set -euo pipefail; . "$SCRIPT_DIR/lib/housekeep.sh"; DEVBOX_USER=example; housekeep_box_script'); rc=$?
+check "the root part is built, and is valid bash" '[ $rc -eq 0 ] && printf "%s\n" "$hk" | bash -n' "$rc"
+printf '%s\n' "$hk" | sed -n "/<<.HOUSEKEEP. /,/^HOUSEKEEP\$/p" | sed '1d;$d' > "$SCRATCH/housekeep"
+check "the program it installs is valid bash" '[ -s "$SCRATCH/housekeep" ] && bash -n "$SCRATCH/housekeep"'
+mkdir -p "$SCRATCH/hkbin"
+printf '#!/bin/bash\necho "docker $*" >> "$HKLOG"\n' > "$SCRATCH/hkbin/docker"
+printf '#!/bin/bash\nprintf "Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/x 100 %%s 1 %%s%%%% /\\n" "$HKFULL" "$HKFULL"\n' > "$SCRATCH/hkbin/df"
+chmod +x "$SCRATCH/hkbin/docker" "$SCRATCH/hkbin/df"
+sed "s|^PATH=.*|PATH=$SCRATCH/hkbin:/usr/bin:/bin|" "$SCRATCH/housekeep" > "$SCRATCH/housekeep.run"
+hkrun() { : > "$SCRATCH/hklog"; HKLOG="$SCRATCH/hklog" HKFULL="$1" bash "$SCRATCH/housekeep.run" "${@:2}" 2>&1; }
+out=$(hkrun 79 warn); rc=$?
+check "under 80% full nothing is said" '[ $rc -eq 0 ] && [ -z "$out" ]' "$rc $out"
+out=$(hkrun 80 warn); rc=$?
+check "at 80% full it is said" '[ $rc -eq 0 ] && case "$out" in "DISK: the box"*"disk is 80% full"*) true ;; *) false ;; esac' "$rc $out"
+out=$(hkrun 50 warn 40); rc=$?
+check "the mark can be set" 'case "$out" in DISK:*) true ;; *) false ;; esac' "$rc $out"
+out=$(hkrun 50 warn x); rc=$?
+check "a mark that is not a number is refused" '[ $rc -eq 2 ]' "$rc $out"
+out=$(hkrun 50 user); rc=$?
+check "a user whose Docker is not running: nothing is asked of Docker" '[ $rc -eq 0 ] && [ ! -s "$SCRATCH/hklog" ]' "$rc $out"
+mkdir -p "$SCRATCH/run"; sed "s|sock=/run/user/.*|sock=$SCRATCH/run/docker.sock|; s|\[ -S \"\$sock\" \]|[ -e \"\$sock\" ]|" "$SCRATCH/housekeep.run" > "$SCRATCH/housekeep.user"; : > "$SCRATCH/run/docker.sock"
+hkuser() { : > "$SCRATCH/hklog"; HKLOG="$SCRATCH/hklog" HKFULL="$1" bash "$SCRATCH/housekeep.user" user 2>&1; }
+out=$(hkuser 50); rc=$?
+check "with room on the disk: old build cache and nameless images, and no image that only lacks a container" '[ $rc -eq 0 ] && [ "$(tr "\n" ";" < "$SCRATCH/hklog")" = "docker builder prune -af --filter until=168h;docker image prune -f;" ]' "$rc $out $(cat "$SCRATCH/hklog")"
+out=$(hkuser 70); rc=$?
+check "at 70% full: every image no container uses as well" '[ $rc -eq 0 ] && [ "$(tail -1 "$SCRATCH/hklog")" = "docker image prune -af" ]' "$rc $out $(cat "$SCRATCH/hklog")"
+check "a Docker that hangs is given up on" '[ "$(printf "%s\n" "$hk" | grep -c "^TimeoutStartSec=")" = 2 ]'
+check "never a volume, a container or everything at once" '! grep -Eq "volume (prune|rm)|container prune|system prune|--volumes" "$SCRATCH/housekeep"'
+check "the login user's Docker is pruned as that user, in its own unit" 'printf "%s\n" "$hk" | grep -qx "LOGIN=.example." && printf "%s\n" "$hk" | grep -qxF "User=\$LOGIN" && printf "%s\n" "$hk" | grep -qx "NoNewPrivileges=yes"'
+check "the system log is capped" 'printf "%s\n" "$hk" | grep -qx "SystemMaxUse=500M"'
+check "the vault's unseal says when the disk is filling" 'grep -q "devbox-housekeep warn" "$SCRATCH/admin"'
 
 echo "keys that are refused"
 echo "ssh-rsa AAAAfakersablob0001 example" > "$H/.ssh/devbox_vault_admin.pub"

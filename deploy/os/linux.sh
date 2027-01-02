@@ -529,6 +529,8 @@ admin_root_body() {
   if vaulthelper_enabled; then echo '('; secretspush_gone_script; echo ')'; fi
   if deploycmd_enabled; then echo '('; deploycmd_box_script; echo ')'; fi
   if lockout_enabled; then echo '('; lockout_hygiene_script; echo ')'; fi
+  # (loaded by the devbox command; a caller that sources the libraries one by one may leave it out)
+  if declare -F housekeep_box_script >/dev/null; then echo '('; housekeep_box_script; echo ')'; fi
 }
 admin_root_script() { # -> stdout: the body, then the lines that record its fingerprint
   local body hash

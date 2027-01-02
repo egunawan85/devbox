@@ -103,6 +103,7 @@ devbox vault load myapp # (re)push one project's ~/.config/devbox/<profile>/secr
 devbox vault refresh myapp # load + re-materialize into a live session (no re-login)
 devbox vault entries       # the names of what the box's vault holds (names only)
 devbox vault forget myapp  # take an entry out of the box's vault, once its file is gone from here
+devbox vault forget --no-file  # the same for every entry with no file here: shown first, removed on a typed yes
 devbox vault status    # initialized / sealed?
 devbox down       # destroy droplet + firewall
 ```

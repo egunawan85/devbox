@@ -1202,11 +1202,41 @@ vault_entries() {
   printf '%s\n' "$out" | grep -v -e '\.__raw__$' -e '^$' || true
 }
 
+# Every entry that has no file here, in one go: shown first, and removed only on a
+# typed yes. (One touch, when the answer comes within the minute the connection is kept.)
+vault_forget_nofile() {
+  case "$VAULT_MOUNT" in ''|-*|*[!a-zA-Z0-9._-]*) die "invalid VAULT_MOUNT: '$VAULT_MOUNT'";; esac
+  [ -d "$SECRETS_DIR" ] || die "the secrets folder is not there ($SECRETS_DIR): cannot tell which entries still have a file"
+  local have all stale f e answer n=0 host left= total
+  have=$(secrets_files | while IFS= read -r f; do proj_for_file "$f"; echo; done)
+  # A folder with nothing in it would make every entry look left over.
+  [ -n "$have" ] || die "the secrets folder holds no files ($SECRETS_DIR): nothing is removed on that"
+  host=$(vault_locked_host forget) || exit 1
+  vault_admin_begin "$host"
+  all=$(vault_admin "$host" entries "$VAULT_MOUNT" </dev/null) || die "could not list the vault's entries (see above)"
+  stale=$(printf '%s\n' "$all" | sed 's/\.__raw__$//' | grep -v '^$' | sort -u | grep -vxF -f <(printf '%s\n' "$have") || true)
+  [ -n "$stale" ] || { log "every entry of the vault has its file here: nothing to remove"; return 0; }
+  printf '%s\n' "$stale" | sed 's/^/  /' >&2
+  total=$(printf '%s\n' "$all" | sed 's/\.__raw__$//' | grep -v '^$' | sort -u | wc -l | tr -d ' ')
+  printf 'These %s of the %s entries of the vault on %s have no file under %s (a file reached through a link does not count as one).\n' "$(printf '%s\n' "$stale" | wc -l | tr -d ' ')" "$total" "$host" "$SECRETS_DIR" >&2
+  vault_at_terminal || die "nothing was removed: removing them is answered at a terminal"
+  printf 'Remove them all from the vault, every version? Type yes: ' >&2
+  IFS= read -r answer || answer=
+  [ "$answer" = yes ] || die "nothing was removed"
+  while IFS= read -r e; do
+    if vault_admin "$host" forget "$VAULT_MOUNT" "$e" </dev/null >/dev/null; then n=$((n + 1)); else left="$left $e"; fi
+  done <<<"$stale"
+  log "removed from the vault on $host: $n entries"
+  [ -z "$left" ] || die "NOT removed, or not all of it (see above):$left"
+}
+vault_at_terminal() { [ -t 0 ]; }   # apart, so that the tests can answer for a terminal
+
 # Take an entry out of the box's vault, every version of it: one whose file is no
 # longer kept here (renamed, mis-named, or no longer needed). An entry that still has
 # its file is left alone, since the next refresh would only load it again.
 vault_forget() {
   local proj=${1:-} f
+  if [ "$proj" = --no-file ]; then [ $# -eq 1 ] || die "usage: $(basename "$0") vault forget --no-file"; vault_forget_nofile; return; fi
   [ -n "$proj" ] && [ $# -eq 1 ] || die "usage: $(basename "$0") vault forget <entry>   (what the vault holds: $(basename "$0") vault entries)"
   case "$proj"        in ''|-*|*[!a-zA-Z0-9._-]*) die "invalid entry name: '$proj'";; esac
   case "$proj"        in *.__raw__|*.__raw__.*) die "name the entry itself: the file kept beside it goes with it";; esac
@@ -1257,7 +1287,7 @@ cmd_vault() {
     revoke)  vault_revoke "$@" ;;
     allowed) vault_allowed ;;
     log)     vault_log "$@" ;;
-    *) die "usage: $(basename "$0") vault up | init | unseal | load <project> | refresh [project] | entries | forget <entry> | status | seal | migrate [--undo] | allow <entry> [key...] [time] | revoke [entry] | allowed | log [lines]" ;;
+    *) die "usage: $(basename "$0") vault up | init | unseal | load <project> | refresh [project] | entries | forget <entry> | forget --no-file | status | seal | migrate [--undo] | allow <entry> [key...] [time] | revoke [entry] | allowed | log [lines]" ;;
   esac
 }
 
