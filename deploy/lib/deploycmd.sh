@@ -1214,7 +1214,14 @@ cmd_deploy() {
     setup)      shift; secrets_need_open; deploy_setup "$@"; return ;;
     log)        shift; vault_log "$@"; return ;;
   esac
-  for a in "$@"; do case "$a" in -*|*[!A-Za-z0-9._/@+:=-]*) die "deploy: bad argument '$a'" ;; esac; done
+  # What the box takes for a value (its VALUE), and nothing a shell on the way would act
+  # on. A value may hold spaces ("name=Example Company"), so each argument goes over
+  # quoted as one word.
+  local sent=""
+  for a in "$@"; do
+    case "$a" in -*|*[!A-Za-z0-9._/@+:=,_\ -]*|*"  "*|" "*|*" ") die "deploy: bad argument '$a'" ;; esac
+    sent="$sent $(printf '%q' "$a")"
+  done
   host=$(vaulthelper_host) || exit 1
-  ssh_box "$host" "sudo -n /usr/local/sbin/devbox-deploy $*" </dev/null
+  ssh_box "$host" "sudo -n /usr/local/sbin/devbox-deploy$sent" </dev/null
 }

@@ -59,7 +59,11 @@ PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 ENVNAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
-VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/@+:_-]{0,127}\Z")   # one plain word: it becomes a word of the command, never a piece of shell
+# A value: plain words with one space between them, 128 characters at most. It becomes ONE
+# word of the command, and is never read by a shell here. Each of its words starts with a
+# letter or a digit, so that a script which passes it on carelessly, unquoted, still
+# cannot be handed an option (--force) by it; and it holds nothing a shell would act on.
+VALUE = re.compile(r"(?=.{1,128}\Z)[A-Za-z0-9][A-Za-z0-9._/@+:,_-]*(?: [A-Za-z0-9][A-Za-z0-9._/@+:,_-]*)*\Z")
 BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}\Z")
 URL = re.compile(r"(https://[A-Za-z0-9.-]+/[A-Za-z0-9._/-]+|git@[A-Za-z0-9.-]+:[A-Za-z0-9._/-]+|file:///[A-Za-z0-9._/-]+)\Z")
 WORD = re.compile(r"[A-Za-z0-9_.,:/=@%+{}-]+\Z")
@@ -1489,7 +1493,7 @@ def cmd_run(actor, args):
     for x in args[3:]:
         k, sep, v = x.partition("=")
         if not sep or not re.match(r"[a-z][a-z0-9_]*\Z", k) or not VALUE.match(v) or ".." in v or k in given:
-            die("bad value '%s' -- write name=value, e.g. commit=1a2b3c4" % x[:80])
+            die("bad value '%s' -- write name=value, e.g. commit=1a2b3c4 or \"name=Example Company\" (letters, digits and ._/@+:,_- , with single spaces between words)" % x[:80])
         given[k] = v
     given.update({"env": envn, "project": project})
 

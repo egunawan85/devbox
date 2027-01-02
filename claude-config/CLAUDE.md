@@ -227,6 +227,10 @@ Where it is present:
   machines.
 - Do not run the project's deploy scripts yourself, and do not
   use my own Azure, GitHub or server logins to deploy.
+- A value is plain words: letters, digits and `._/@+:,_-`,
+  with single spaces between words when it is quoted
+  (`"name=Example Company"`). No quotes inside it and nothing
+  a shell would act on.
 - The command takes only `name=value`, never flags. If a
   deploy seems to need a flag that skips a check, stop and ask
   me. Do not look for another way to pass it.

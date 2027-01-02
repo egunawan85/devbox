@@ -150,8 +150,10 @@ t("the branch can be named", not errs and P["p"]["branch"] == "release")
 t("places for values are found in order", m.places(P["p"]["actions"]["deploy"][1]) == ["env", "commit"])
 t("a commit id is an acceptable value", bool(m.VALUE.match("1a2b3c4d5e6f")))
 t("a name with an underscore, or an address, is", bool(m.VALUE.match("RM_Bahari")) and bool(m.VALUE.match("first_last+tag@example.com")))
+t("a name of several words is one value", bool(m.VALUE.match("Example Capital")) and bool(m.VALUE.match("Example, Inc.")) and bool(m.VALUE.match("a b c")))
+t("but no word of it can be taken for an option, and it has no double or outer space", not any(m.VALUE.match(x) for x in ("Example --force", "a -b", "a  b", " a", "a ", "a\tb", "a\nb", "a ;b", "a b" * 50)))
 t("a flag is not", not m.VALUE.match("--skip-backup") and not m.VALUE.match("_x") and not m.VALUE.match("a#1") and not m.VALUE.match("a$(id)"))
-t("a value with a space or quote is not", not m.VALUE.match("a b") and not m.VALUE.match("a'b") and not m.VALUE.match("a;b"))
+t("a value with a quote or a piece of shell is not", not any(m.VALUE.match("a" + chr(c) + "b") for c in (39, 34, 59, 124, 38, 36, 96, 62, 60, 40, 41, 42, 92, 35, 123, 125, 63, 33, 126)))
 t("a read run gets only the base login", [os.path.basename(d) for d in ["base"]] == ["base"] and m.cred_dirs("no-such", "prd", "read") == [])
 us = {m.run_user(*x) for x in (("p", "prd", "gated"), ("p", "prd", "open"), ("p", "dev", "open"), ("q", "prd", "gated"))}
 t("each project, env and kind of run has its own user", len(us) == 4 and all(re.match(r"opd-[0-9a-f]{12}$", u) for u in us))
@@ -1034,6 +1036,26 @@ check "allow: a command a look line names is asked for as one to look" 'has "$s"
 good; cp "$L" "$DH/deploy.list"
 s=$(render eval 'deploy_commit() { echo x; }; vault_admin() { echo "SENT $*"; }; deploy_allow example-web prd reindex')
 check "allow: with no commands line, such a name is still refused before the touch" '! has "$s" "SENT" && has "$s" "is not an action of"' "$s"
+# A value of several words crosses to the box as one word, and nothing a shell would act on crosses at all.
+# (The words to pass are a line each in a file: what is tried here must not be read by this shell.)
+across() { render eval 'vaulthelper_host() { echo 192.0.2.7; }; ssh_box() { shift; eval "set -- ${1#sudo -n /usr/local/sbin/devbox-deploy}"; printf "[%s]" "$@"; }; a=(); while IFS= read -r l; do a+=("$l"); done < "$ACROSS"; cmd_deploy "${a[@]}"'; }
+export ACROSS="$SCRATCH/across.args"
+printf '%s\n' example-web prd rename "name=Example Capital" org=first_last > "$ACROSS"
+s=$(across)
+check "a value of several words reaches the box as one argument" '[ "$s" = "[example-web][prd][rename][name=Example Capital][org=first_last]" ]' "$s"
+while IFS= read -r bad; do
+  printf '%s\n' example-web prd rename "$bad" > "$ACROSS"
+  s=$(across)
+  check "refused before anything is sent: $bad" 'has "$s" "bad argument" && ! has "$s" "[example-web]"' "$s"
+done <<'EOT'
+name=a;id
+name=$(id)
+name=a  b
+--force
+name=a`id`
+name=a'b
+name=a"b
+EOT
 # The list is read once for a command, and again when it has changed.
 s=$(render eval 'deploy_list_prime; deploy_ask users | wc -l; printf "project example-two https://github.com/example/two.git\nenv example-two dev open\naction example-two status read x.sh\n" >> "$DEVBOX_HOME/deploy.list"; deploy_ask users | wc -l; echo "action nope x apply y.sh" >> "$DEVBOX_HOME/deploy.list"; deploy_ask users || echo REFUSED')
 check "a list changed in the middle of a command is read again, and a bad one refused" '[ "$(printf "%s\n" "$s" | sed -n 1p | tr -d " ")" != "$(printf "%s\n" "$s" | sed -n 2p | tr -d " ")" ] && has "$s" "REFUSED"' "$s"

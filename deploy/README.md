@@ -861,6 +861,12 @@ queue-depth   scripts/ops/queue-depth.sh {env}
 reindex       scripts/ops/reindex.sh {env} {index}
 ```
 
+A value the caller gives (`index=users`, `"name=Example Company"`) is plain words: letters,
+digits and `._/@+:,_-`, with single spaces between words, 128 characters at most. It
+reaches the command as one word and is read by no shell on the way. Each of its words
+starts with a letter or a digit, so a script that passes it on unquoted still cannot be
+handed an option by it; a script that passes it on should quote it all the same.
+
 It says nothing of permissions and nothing of this box: it is a list of commands, as a
 Makefile is a list of targets. The words follow the rules of an `action` line (plain
 words, a program or a path inside the project first, `{name}` for a value), and a
