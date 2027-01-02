@@ -86,27 +86,36 @@ action  example-kit restore-plan      plan  deploy/kit/ops.sh restore {env} {bac
 action  example-kit restore           apply deploy/kit/ops.sh restore {env} {backup} --confirm
 action  example-kit restore-undo-plan plan  deploy/kit/ops.sh restore {env} --undo
 action  example-kit restore-undo      apply deploy/kit/ops.sh restore {env} --undo --confirm
+action  example-kit restore-forget-plan plan  deploy/kit/ops.sh restore {env} --forget
+action  example-kit restore-forget      apply deploy/kit/ops.sh restore {env} --forget --confirm
+action  example-kit restore-drill     apply deploy/kit/backups/restore-drill.sh vault:{env} {image} release/restore-check.sql
+action  example-kit harden-plan       plan  deploy/kit/provision.sh {env} harden
+action  example-kit harden            apply deploy/kit/provision.sh {env} harden --confirm
 unkept  example-kit logs
 deploys example-kit deploy
-strict  example-kit restore
+strict  example-kit restore,restore-drill
 """
 hand, e2 = dd.parse_list(by_hand)
 assert not e1 and not e2, (e1, e2)
 a, b = kit["example-kit"], hand["example-kit"]
 same = a["actions"] == b["actions"] and all(sorted(a[k]) == sorted(b[k]) for k in ("unkept", "deploys", "strict"))
 print("SAME" if same else "DIFFERENT %r" % (sorted(set(a["actions"]) ^ set(b["actions"])) or [k for k in a["actions"] if a["actions"][k] != b["actions"].get(k)] or [(k, sorted(a[k]), sorted(b[k])) for k in ("unkept", "deploys", "strict")],))
-# Nothing of a kit sets a server up, or puts a database back: those are not offered.
+# Nothing of a kit sets a server up from nothing, changes what stands in front of it, or
+# restores without a last backup: those are not offered. Of provision.sh, two steps only.
 words = " ".join(" ".join(w) for fam in dd.KITS.values() for _, _, w in [(n, l, x.split()) for n, l, x in fam])
-print("NARROW" if not any(x in words for x in ("harden", "tunnel", "provision-and-bootstrap", "uptime", "gate", "restore-drill", "--forget", "--without-backup")) else "WIDE")
+steps = sorted(set(w.split()[2] for fam in dd.KITS.values() for _, _, w in fam if w.split()[0].endswith("/provision.sh")))
+print("NARROW" if steps == ["harden", "kv-push"] and not any(x in words for x in ("tunnel", "provision-and-bootstrap", "uptime", "gate", "zone-settings", "backup-store", "files-store", "{step}", "--without-backup", "--take-over")) else "WIDE %r" % steps)
 # A restore is offered with its way back, and never what takes the way back away.
 lin = dict((n, (l, w.split())) for n, l, w in dd.KITS["linux"])
 print("RESTORE ok" if lin["restore"] == ("apply", ["{kit}/ops.sh", "restore", "{env}", "{backup}", "--confirm"])
       and lin["restore-plan"] == ("plan", ["{kit}/ops.sh", "restore", "{env}", "{backup}"])
       and lin["restore-undo"] == ("apply", ["{kit}/ops.sh", "restore", "{env}", "--undo", "--confirm"])
       and lin["restore-undo-plan"] == ("plan", ["{kit}/ops.sh", "restore", "{env}", "--undo"])
+      and lin["restore-forget"] == ("apply", ["{kit}/ops.sh", "restore", "{env}", "--forget", "--confirm"])
+      and lin["restore-drill"][0] == "apply" and "restore-drill" in kit["example-kit"]["strict"] and dd.KIT_NEEDS_LIST["linux"] == ("restore-drill",)
       and "restore" in kit["example-kit"]["strict"] and "restore-undo" not in kit["example-kit"]["strict"] else "RESTORE wrong")
 # Every command of a kit that changes something says so to its script, and is an apply here.
-bad = [n for fam in dd.KITS.values() for n, lvl, w in fam if (("--confirm" in w or "--apply" in w or "--clear-lock" in w) != (lvl == "apply")) and n != "backup"]
+bad = [n for fam in dd.KITS.values() for n, lvl, w in fam if (("--confirm" in w or "--apply" in w or "--clear-lock" in w) != (lvl == "apply")) and n not in ("backup", "restore-drill")]
 print("LEVELS ok" if not bad else "LEVELS wrong: %s" % bad)
 win, e3 = dd.parse_list("project w https://github.com/example/w.git\nenv w prd touch\nkit w windows deploy/kit\n")
 K = "deploy/kit/release/deploy.sh"
@@ -127,7 +136,7 @@ print("CLEARLOCK ok" if "{commit}" not in want["clear-lock"][1] and "--apply" no
 PYT
 )
 check "a kit line stands for exactly the lines it replaces, with the log's output not kept" 'has "$out" "SAME"' "$out"
-check "a kit offers nothing that sets a server up, and nothing that takes a restore's way back away" 'has "$out" "NARROW"' "$out"
+check "a kit offers nothing that sets a server up from nothing or changes what stands in front of it; of its set-up script, hardening and the secrets only" 'has "$out" "NARROW"' "$out"
 check "the linux kit puts a backup in place of the database by name, with its plan and its way back; the slip for it names the backup" 'has "$out" "RESTORE ok"' "$out"
 check "a kit's command that changes something is an apply here" 'has "$out" "LEVELS ok"' "$out"
 check "the windows kit brings exactly its release commands, each as the kit's own script takes it" 'has "$out" "WINDOWS ok"' "$out"
@@ -143,7 +152,7 @@ kitrefuse "a kit folder that climbs out of the project" 'kit example-kit linux .
 kitrefuse "a kit folder with a word after it that is not without=" 'kit example-kit linux deploy/kit everything' "needs: kit"
 kitrefuse "a kit named twice" 'kit example-kit linux deploy/kit
 kit example-kit linux infra/kit' "names a kit twice"
-kitrefuse "without= naming something the kit does not bring" 'kit example-kit linux deploy/kit without=harden' "without= names actions of the linux kit"
+kitrefuse "without= naming something the kit does not bring" 'kit example-kit linux deploy/kit without=tunnel' "without= names actions of the linux kit"
 kitrefuse "an action of the project's under a name the kit brings" 'kit example-kit linux deploy/kit
 action example-kit deploy apply own/deploy.sh {env}' "the project's kit brings one of that name"
 kitrefuse "a kit that brings a name the project listed first" 'action example-kit status read own/status.sh {env}
@@ -960,6 +969,30 @@ out=$(LIST="$KL" SLIP=action=restore SLIPVALS="backup=db-1" KITCMDS="$KF" own "p
 check "a strict kit action: the kit says the words, the slip still names the backup" 'has "$out" "rc=0" && has "$out" "KIT new.sh in deploy: restore prd db-1 --confirm"' "$out"
 out=$(LIST="$KL" SLIP=action=restore KITCMDS="$KF" own "p prd restore backup=db-1")
 check "and a slip that names none is still refused" 'has "$out" "rc=die 1" && has "$out" "has to name the values" && ! has "$out" "KIT "' "$out"
+KD="$KF"'restore-drill kit/new.sh drill vault:{env} {image} release/restore-check.sql
+harden-plan kit/new.sh {env} harden
+harden kit/new.sh {env} harden --confirm
+restore-forget kit/new.sh restore {env} --forget --confirm
+'
+out=$(LIST="$KL" SLIP=action=restore-drill SLIPVALS="image=postgres:16" KITCMDS="$KD" own "p prd restore-drill image=postgres:16")
+check "the restore drill runs as the kit lists it, from beside the kit, under a slip that names the image" 'has "$out" "rc=0" && has "$out" "KIT new.sh in deploy: drill vault:prd postgres:16 release/restore-check.sql"' "$out"
+out=$(LIST="$KL" SLIP=action=restore-drill KITCMDS="$KD" own "p prd restore-drill image=postgres:16")
+check "a slip for the drill that names no image is refused" 'has "$out" "rc=die 1" && has "$out" "has to name the values" && ! has "$out" "KIT "' "$out"
+out=$(LIST="$KL" SLIP=action=restore-drill SLIPVALS="image=postgres:16" own "p prd restore-drill image=postgres:16")
+check "the drill is not run from the words the box has: a kit with no list of its own does not get it" 'has "$out" "rc=1" && has "$out" "an older kit" && ! has "$out" "KIT " && ! has "$out" "running:"' "$out"
+out=$(LIST="$KL" SLIP=action=restore-drill SLIPVALS="image=postgres:16" KITCMDS="$KF" own "p prd restore-drill image=postgres:16")
+check "nor from a list that does not have it" 'has "$out" "rc=1" && has "$out" "does not have it" && ! has "$out" "KIT "' "$out"
+out=$(LIST='kit p linux deploy/orca without=deploy,status
+' SLIP=action=restore-drill SLIPVALS="image=postgres:16" KITCMDS="$KD" KITPATH=deploy/orca/commands.list own "p prd restore-drill image=postgres:16")
+check "nor in a kit whose folder has another name" 'has "$out" "rc=1" && has "$out" "folder named kit" && ! has "$out" "running:"' "$out"
+out=$(LIST="$KL" SLIP=look=1 KITCMDS="$KD" own "p prd harden-plan")
+check "what hardening would change is a look" 'has "$out" "rc=0" && has "$out" "KIT new.sh in deploy: prd harden"' "$out"
+out=$(LIST="$KL" SLIP=look=1 KITCMDS="$KD" own "p prd harden")
+check "hardening itself is not covered by a slip to look" 'has "$out" "rc=die 1" && ! has "$out" "KIT "' "$out"
+out=$(LIST="$KL" SLIP=action=harden KITCMDS="$KD" own "p prd harden")
+check "and runs under a slip that names it" 'has "$out" "rc=0" && has "$out" "KIT new.sh in deploy: prd harden --confirm"' "$out"
+out=$(LIST="$KL" SLIP=action=restore-undo KITCMDS="$KD" own "p prd restore-forget")
+check "forgetting the database a restore set aside needs a slip of its own" 'has "$out" "rc=die 1" && ! has "$out" "KIT "' "$out"
 out=$(LIST="$KL" SLIP=action=extra-thing KITCMDS="$KF" own "p prd extra-thing")
 check "a name the kit lists and the box does not offer is not an action" 'has "$out" "rc=die 1" && has "$out" "not in the deploy list" && ! has "$out" "KIT "' "$out"
 out=$(LIST="$KL" SLIP=look=1 KITCMDS="$KF" own "p prd status")

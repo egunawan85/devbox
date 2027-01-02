@@ -103,8 +103,9 @@ def plain_path(x):
 #   apply  needs a slip that names it, or the commit it takes.
 # {kit} is the folder the line names. What a project has of its own (a command of its own
 # scripts, a kit command with its own words) it lists as an `action`, under another name.
-# Not here yet: the restore drill, and everything that sets a server up (provision,
-# harden, tunnel, uptime). Never here: what takes a restore's way back away.
+# Not here yet: what sets a server up from nothing or changes what stands in front of it
+# (the server itself, its stores, the sign-in in front of the site, the tunnel, the zone,
+# uptime, and the whole of it in one go).
 #
 # How a command is called is the kit's to say, and a kit says it in its own list of
 # commands (<kit>/commands.list: a name and its words, run from the folder that holds the
@@ -135,12 +136,23 @@ KITS = {
         ("backups",          "plan",  "{kit}/ops.sh restore {env}"),
         # A backup put in place of the database in use. The kit loads it beside the one in
         # use, takes a last backup of that one, lets the two change places, and keeps the
-        # old one on the server, set aside: --undo goes back to it. What takes that way
-        # back away (--forget, --without-backup) is not offered here.
+        # old one on the server, set aside: --undo goes back to it, and --forget removes
+        # it for good (the kit refuses the next restore until one or the other is done).
+        # A restore that skips the last backup (--without-backup) is not offered here.
         ("restore-plan",      "plan",  "{kit}/ops.sh restore {env} {backup}"),
         ("restore",           "apply", "{kit}/ops.sh restore {env} {backup} --confirm"),
         ("restore-undo-plan", "plan",  "{kit}/ops.sh restore {env} --undo"),
         ("restore-undo",      "apply", "{kit}/ops.sh restore {env} --undo --confirm"),
+        ("restore-forget-plan", "plan",  "{kit}/ops.sh restore {env} --forget"),
+        ("restore-forget",      "apply", "{kit}/ops.sh restore {env} --forget --confirm"),
+        # The newest backup opened and loaded into a database of the run's own, on this
+        # box, and checked: nothing on the server is touched. An apply all the same, and
+        # strict: the whole of the data is on this box while it runs, in the image named.
+        ("restore-drill",     "apply", "{kit}/backups/restore-drill.sh vault:{env} {image} release/restore-check.sql"),
+        # The server's own settings: who may sign in to it and from where, and when it
+        # updates itself. The kit reads the keys from a file of the operator's.
+        ("harden-plan",       "plan",  "{kit}/provision.sh {env} harden"),
+        ("harden",            "apply", "{kit}/provision.sh {env} harden --confirm"),
     ),
     # orca's Windows kit: a machine reached through Azure, its builds in a storage container.
     # Its `plan` is not a look: without --apply, deploy.sh still builds the commit, puts the
@@ -167,7 +179,10 @@ KIT_UNKEPT = {"linux": ("logs",)}
 KIT_DEPLOYS = {"linux": ("deploy",), "windows": ("deploy",)}
 # A kit's actions whose slip has to name the values it is for (as a `strict` line would
 # say): which backup replaces the database is the operator's to say, not the login user's.
-KIT_STRICT = {"linux": ("restore",)}
+KIT_STRICT = {"linux": ("restore", "restore-drill")}
+# A kit's actions that are run only as the kit's own list of commands has them: their
+# words name a file beside the kit, which is found from the folder that list is run from.
+KIT_NEEDS_LIST = {"linux": ("restore-drill",)}
 
 
 COMMANDS_FILE = "ops/commands.list"
@@ -1884,6 +1899,8 @@ def cmd_run(actor, args):
         elif head != tip:
             out.say("commit asked for: %s (an earlier one on %s)" % (head[:12], p["branch"]))
         if not own_cmd and kit_action(p, action) and os.path.basename(p["kit"][1]) != "kit":
+            if action in KIT_NEEDS_LIST.get(p["kit"][0], ()):
+                raise RuntimeError("%s is run only as the kit's own list of commands has it, and that list is looked for in a folder named kit (this one is %s)" % (action, p["kit"][1]))
             out.say("the command as this box has it: the kit's folder (%s) is not named kit, and its own list of commands is not looked for" % p["kit"][1])
         elif not own_cmd and kit_action(p, action):
             # How the kit's command is called: as the kit in this copy says it, where it
@@ -1903,6 +1920,9 @@ def cmd_run(actor, args):
                 words = kw
                 where = os.path.join(src, os.path.dirname(p["kit"][1]))
                 out.say("the command as the kit's own list has it (%s)" % kitlist)
+            elif action in KIT_NEEDS_LIST.get(p["kit"][0], ()):
+                raise RuntimeError("%s is run only as the kit's own list of commands has it, and %s -- the project takes a newer kit first" % (
+                    action, "that list (%s) does not have it" % kitlist if st == 0 else "the kit in this copy has no such list (an older kit)"))
             else:
                 out.say("the command as this box has it: %s" % (
                     "the kit's list (%s) does not have '%s'" % (kitlist, action) if st == 0 else "the kit in this copy has no list of its commands as a file of its own (an older kit)"))

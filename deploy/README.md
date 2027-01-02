@@ -817,9 +817,10 @@ gives it, as if they were listed (`devbox-deploy list` shows them all):
 | Family | Actions | |
 |---|---|---|
 | `linux` | `releases`, `verify` | read: no slip |
-| | `plan`, `rollback-plan`, `rollback-db-plan`, `secrets-plan`, `status`, `logs`, `restart-plan`, `backups`, `restore-plan`, `restore-undo-plan` | plan: a slip, and one to look covers them (but `secrets-plan` where it is given files) |
-| | `deploy`, `rollback`, `rollback-db`, `secrets-push`, `restart`, `backup`, `restore-undo` | apply: a slip that names it |
+| | `plan`, `rollback-plan`, `rollback-db-plan`, `secrets-plan`, `status`, `logs`, `restart-plan`, `backups`, `restore-plan`, `restore-undo-plan`, `restore-forget-plan`, `harden-plan` | plan: a slip, and one to look covers them (but `secrets-plan` where it is given files) |
+| | `deploy`, `rollback`, `rollback-db`, `secrets-push`, `restart`, `backup`, `restore-undo`, `restore-forget`, `harden` | apply: a slip that names it |
 | | `restore` | apply, and strict: a slip that names it AND the backup (`backup=<name>`) |
+| | `restore-drill` | apply, and strict: a slip that names it AND the database image (`image=<name>`). Run only as the kit's own list of commands has it |
 | `windows` | `releases` | read |
 | | `verify`, `plan`, `rollback-plan` | plan (`plan` takes a commit: the commit's slip. It is not a look: it builds the commit and puts the build in the store) |
 | | `deploy`, `rollback`, `clear-lock` | apply (`clear-lock` takes over a release lock a session that died left behind; its slip names it) |
@@ -832,17 +833,28 @@ gives it, as if they were listed (`devbox-deploy list` shows them all):
 - `restore` puts a named backup in place of the database in use. The kit loads it beside
   the one in use, takes a last backup of that one, lets the two change places and keeps
   the old one on the server, set aside: `restore-undo` goes back to it. Which backup is
-  the operator's to say, so `restore` is strict (below). What takes the way back away is
-  not offered: forgetting the database that was set aside, and restoring without a last
-  backup. Those are done by hand, as the box's admin. Opening a backup takes the role
+  the operator's to say, so `restore` is strict (below). `restore-forget` removes the
+  database that was set aside, for good: the kit refuses the next restore until that one
+  is gone back to or forgotten, and it needs a slip of its own each time. Restoring
+  without a last backup is not offered. Opening a backup takes the role
   Key Vault Crypto User on the backups' key: an `azure` line for the change login.
   Every run under a slip gets the change login, a plan under a slip to look too: with
   that line, the project's code as main has it can open a backup whenever a slip of any
   kind is live. That is the trust the deploy logins already put in main.
   A restore that is killed leaves no opened backup behind: every run's copy of the
   project is removed whole when the run ends, whatever was kept in it.
-- Not offered by any kit line yet: the restore drill, and what sets a server up
-  (provision, harden, tunnel, uptime).
+- `restore-drill` opens the newest backup and loads it into a database of the run's own,
+  on this box, and checks it: nothing on the server is touched, and it is the proof that
+  a backup can be opened at all. The whole of the data is on the box while it runs, in
+  the image the slip names: give it the image the project's own database runs.
+- `harden` sets the server's own settings: who may sign in to it, from where, and when it
+  updates itself. The kit reads the keys from the project's file of them
+  (`config/authorized_keys` beside the kit), which the list hands over with a `vaultfile`
+  or `settings` line. Read `harden-plan` before it: a key the file leaves out is a key
+  that no longer opens the server, the operator's own included.
+- Not offered by any kit line yet: what sets a server up from nothing or changes what
+  stands in front of it (the server, its stores, the sign-in in front of the site, the
+  tunnel, the zone, uptime, and all of it in one go).
 - A **`strict`** line names actions whose slip has to name the values it is for:
   `strict example-web restart` makes `devbox deploy allow example-web prd restart` refuse
   until it is written `... restart service=web`, and a run with any other value is
