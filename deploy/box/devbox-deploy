@@ -59,7 +59,7 @@ PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 ENVNAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
-VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/@+:-]{0,127}\Z")
+VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/@+:_-]{0,127}\Z")   # one plain word: it becomes a word of the command, never a piece of shell
 BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}\Z")
 URL = re.compile(r"(https://[A-Za-z0-9.-]+/[A-Za-z0-9._/-]+|git@[A-Za-z0-9.-]+:[A-Za-z0-9._/-]+|file:///[A-Za-z0-9._/-]+)\Z")
 WORD = re.compile(r"[A-Za-z0-9_.,:/=@%+{}-]+\Z")

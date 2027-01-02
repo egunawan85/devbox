@@ -149,7 +149,8 @@ P, errs = m.parse_list("project p https://github.com/e/p.git release\nenv p prd 
 t("the branch can be named", not errs and P["p"]["branch"] == "release")
 t("places for values are found in order", m.places(P["p"]["actions"]["deploy"][1]) == ["env", "commit"])
 t("a commit id is an acceptable value", bool(m.VALUE.match("1a2b3c4d5e6f")))
-t("a flag is not", not m.VALUE.match("--skip-backup"))
+t("a name with an underscore, or an address, is", bool(m.VALUE.match("RM_Bahari")) and bool(m.VALUE.match("first_last+tag@example.com")))
+t("a flag is not", not m.VALUE.match("--skip-backup") and not m.VALUE.match("_x") and not m.VALUE.match("a#1") and not m.VALUE.match("a$(id)"))
 t("a value with a space or quote is not", not m.VALUE.match("a b") and not m.VALUE.match("a'b") and not m.VALUE.match("a;b"))
 t("a read run gets only the base login", [os.path.basename(d) for d in ["base"]] == ["base"] and m.cred_dirs("no-such", "prd", "read") == [])
 us = {m.run_user(*x) for x in (("p", "prd", "gated"), ("p", "prd", "open"), ("p", "dev", "open"), ("q", "prd", "gated"))}
