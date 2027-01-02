@@ -762,8 +762,10 @@ if WAS:
 if os.environ.get("SLIP"):
     k, v = os.environ["SLIP"].split("=")
     a = {"project": "p", "env": "prd", "expires": time.time() + 600, "boot": "b", "made": 1, "starts": 0, "uses": 0, "tip": os.environ.get("SLIPTIP", TIP), k: (v if len(v) == 40 else TIP) if k == "commit" else v}
-    if k == "own":
-        del a["own"]; a.update(action=v, own=True)
+    if k in ("own", "ask"):
+        del a[k]; a.update(action=v, own=True)
+        if k == "ask":
+            a["ask"] = True
     json.dump(a, open(T + "/allow/s", "w"))
 dd.os = types.SimpleNamespace(**{k: getattr(os, k) for k in dir(os)})
 dd.os.lstat = lambda p: types.SimpleNamespace(st_uid=me.pw_uid if p.endswith("/work") else 0) if p.startswith(dd.USERS_DIR) else os.lstat(p)
@@ -815,6 +817,8 @@ print("rc=%s" % rc)
 print("asked: commit=%s at=%s file=%s" % (asked.get("commit", "-") [:4] or "tip", asked.get("at"), asked.get("file")))
 print("record=%s" % (dd.deployed_commit("p", "prd", P["p"]) or "none")[:4])
 print("slip=%s" % ("left" if os.path.exists(T + "/allow/s") else "gone"))
+kept = "".join(open(T + "/o/" + f).read() for f in os.listdir(T + "/o"))
+print("file=%s" % ("has what it printed" if "RAN " in kept else "is without what it printed"))
 print(shown.decode())
 PYT
 }
@@ -854,6 +858,32 @@ out=$(CMDS="$F" WAS=$B LIST='commands p
 look p depth
 vaultfile p prd depth a/.env p.x' SLIP=own=depth VAULT=1 own "p prd depth")
 check "a slip for a command that is given files of secrets is used up by its one run, look line or not" 'has "$out" "rc=0" && has "$out" "RAN depth prd" && has "$out" "slip=gone"' "$out"
+# A command on an ask line: it only looks, and is asked for by name each time; what it prints is kept nowhere.
+A='commands p
+look p depth
+ask p reindex'
+out=$(CMDS="$F" WAS=$B LIST="$A" SLIP=look=depth own "p prd reindex index=users")
+check "a command on an ask line is not covered by a slip to look" 'has "$out" "rc=die 1" && ! has "$out" "RAN"' "$out"
+out=$(CMDS="$F" WAS=$B LIST="$A" SLIP=commit=x own "p prd reindex index=users")
+check "nor by a slip for a commit" 'has "$out" "rc=die 1" && ! has "$out" "RAN"' "$out"
+out=$(CMDS="$F" WAS=$B LIST="$A" SLIP=own=depth own "p prd reindex index=users")
+check "nor by a slip for another command" 'has "$out" "rc=die 1" && ! has "$out" "RAN"' "$out"
+out=$(CMDS="$F" WAS=$B LIST="$A" SLIP=action=ship own "p prd reindex index=users")
+check "nor by a slip for a listed action" 'has "$out" "rc=die 1" && ! has "$out" "RAN"' "$out"
+out=$(CMDS="$F" WAS=$B LIST="$A" SLIP=action=reindex own "p prd reindex index=users")
+check "nor by one for a listed action of its own name" 'has "$out" "rc=die 1" && ! has "$out" "RAN"' "$out"
+out=$(CMDS="$F" WAS=$B LIST="$A" SLIP=own=reindex own "p prd reindex index=users")
+check "nor by one made for it when the list did not have it on an ask line" 'has "$out" "rc=die 1" && ! has "$out" "RAN"' "$out"
+out=$(CMDS="$F" WAS=$B LIST="$A" SLIP=ask=reindex own "p prd reindex index=users")
+check "a slip that names it covers one run, whose output is shown and kept in no file" 'has "$out" "rc=0" && has "$out" "RAN reindex prd users" && has "$out" "slip=gone" && has "$out" "file=is without what it printed" && has "$out" "output is not kept"' "$out"
+out=$(RC=1 CMDS="$F" WAS=$B LIST="$A" SLIP=ask=reindex own "p prd reindex index=users")
+check "and is used up by a run that fails at once too: what it printed was shown" 'has "$out" "rc=1" && has "$out" "RAN reindex prd users" && has "$out" "slip=gone"' "$out"
+out=$(RC=1 CMDS="$F" WAS=$B SLIP=own=reindex own "p prd reindex index=users")
+check "(a command that changes things keeps its slip after a failure at once, as an apply does)" 'has "$out" "rc=1" && has "$out" "slip=left"' "$out"
+out=$(CMDS="$F" WAS=$B LIST="$A" SLIP=ask=reindex own "p prd nope")
+check "a name the project does not have spends no such slip" 'has "$out" "rc=die 1" || { has "$out" "rc=1" && has "$out" "slip=left"; }' "$out"
+out=$(CMDS="$F" WAS=$B LIST="$A" SLIP=look=depth own "p prd depth")
+check "a command on the look line beside it still goes by the slip to look, and is kept" 'has "$out" "rc=0" && has "$out" "file=has what it printed"' "$out"
 V='commands p
 look p depth
 vaultfile p prd depth a/.env p.x'
@@ -968,6 +998,15 @@ f = lambda act, lvl, own: bool(m.slips_for("p", "prd", act, lvl, False, own=own)
 t("which covers that command, and neither a listed plan nor another command", f("reindex", "apply", True) and not f("status", "plan", False) and not f("other", "apply", True))
 st = m.slip_take(got[0]); got[0]["starts"] += 1
 t("taken for a run and put back, it is still that", m.slip_back(got[0], st, time.time() + 5) and m.slips()[0].get("own") is True and not f("status", "plan", False))
+for n in os.listdir(m.ALLOW_DIR): os.unlink(os.path.join(m.ALLOW_DIR, n))
+RA, e = m.parse_list("project p https://github.com/example/p.git\nenv p prd touch\naction p status plan sh st.sh\ncommands p\nlook p depth\nask p full\n"); assert not e, e
+m.load_list = lambda: RA
+with contextlib.redirect_stdout(io.StringIO()):
+    m.op_allow("op", ["p", "prd", "600", "ask=full", "tip=" + C1])
+got = m.slips()
+t("the box makes a slip for a command on an ask line as one, marked so", len(got) == 1 and got[0].get("action") == "full" and got[0].get("own") is True and got[0].get("ask") is True)
+g2 = lambda act, lvl, own, ask: bool(m.slips_for("p", "prd", act, lvl, False, own=own, ask=ask))
+t("which covers that command while the list has it on an ask line, and nothing else", g2("full", "plan", True, True) and not g2("full", "apply", True, False) and not g2("depth", "plan", True, False) and not g2("status", "plan", False, False))
 # what the box grants, by the word it is asked with
 R, e = m.parse_list("project p https://github.com/example/p.git\nenv p prd touch\naction p deploy apply sh dep.sh {commit}\naction p status plan sh st.sh\naction p restart apply sh r.sh\ncommands p\nlook p depth,files\nvaultfile p prd files a/.env p.x\n"); assert not e, e
 r = lambda kind, val: m.slip_refusal("p", "prd", R["p"], kind, val)
@@ -975,6 +1014,11 @@ t("own= is granted for a command of the project's own that changes things, or is
 t("and not for one that only looks, a listed action, or a word of the command's own", all(r("own", x) for x in ("depth", "status", "restart", "list")))
 t("look= is granted for a command a look line names, and no other of the project's own", r("look", "depth") is None and r("look", "reindex") and r("look", "files"))
 t("action= is not granted for a name this box's list does not have", r("action", "reindex") and r("action", "depth") and r("action", "restart") is None)
+R2, e = m.parse_list("project p https://github.com/example/p.git\nenv p prd touch\naction p status plan sh st.sh\ncommands p\nlook p depth\nask p full\n"); assert not e, e
+r2 = lambda kind, val: m.slip_refusal("p", "prd", R2["p"], kind, val)
+t("ask= is granted for a command on an ask line, and for nothing else", r2("ask", "full") is None and all(r2("ask", x) for x in ("depth", "reindex", "status", "list")))
+t("and such a command is asked for no other way", all(r2(k, "full") for k in ("own", "look", "action")) and "full" not in m.slip_looks(R2["p"], "prd"))
+
 U, e = m.parse_list("project only https://github.com/example/o.git\nenv only prd touch\ncommands only\n")
 t("a project may have commands of its own and no listed action", not e)
 t("and its runs under a slip have their user", [x[3] for x in m.list_users(U)] == ["gated"])
@@ -1016,6 +1060,23 @@ clrefuse "a file of commands that climbs out of the project" 'commands p ../ops.
 clrefuse "a file of commands inside .git" 'commands p .git/cmds' "needs: commands"
 clrefuse "a look line that names a command twice" 'commands p
 look p depth,depth' "needs: look"
+clrefuse "a command on both a look line and an ask line" 'commands p
+look p depth
+ask p depth' "and not both"
+clrefuse "and the other way round" 'commands p
+ask p depth
+look p depth' "and not both"
+clrefuse "an ask line for a project with no commands line" 'ask p depth' "has none"
+clrefuse "an ask line that names a listed action" 'commands p
+ask p status' "is an action of this list"
+clrefuse "a command on an ask line that is given files of secrets" 'commands p
+ask p depth
+vaultfile p prd depth a/.env p.x' "is given no files of secrets"
+cl 'commands p
+look p depth
+ask p full,calls'
+s=$(python3 -I "$PY" slips "$L" | tr '\n' ';')
+check "what a slip can name: a command on an ask line is asked for as one" '[ $rc -eq 0 ] && has "$s" "p prd ask full;" && has "$s" "p prd ask calls;" && ! has "$s" "own full" && ! has "$s" "look full" && has "$s" "p prd look depth;"' "$rc $out $s"
 clrefuse "unkept for a command no look line names" 'commands p
 unkept p reindex' "unkept names"
 clrefuse "a vaultfile for a name of nothing, where the project has no commands line" 'vaultfile p prd reindex a/.env p.x' "a vaultfile names"
@@ -1033,6 +1094,11 @@ s=$(render eval 'deploy_commit() { echo "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 check "allow: a slip for a commit says it covers the commands a look line names too" 'has "$s" "SENT" && has "$s" "the project'"'"'s own commands that the list'"'"'s look line names"' "$s"
 s=$(render eval 'deploy_commit() { echo "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa first line"; }; vaulthelper_host() { echo 192.0.2.7; }; vault_admin() { echo "SENT $*"; }; deploy_allow example-web prd depth')
 check "allow: a command a look line names is asked for as one to look" 'has "$s" "look=depth" && has "$s" "LOOK"' "$s"
+good; cp "$L" "$DH/deploy.list"; printf 'commands example-web\nask example-web call-log\n' >> "$DH/deploy.list"
+s=$(render eval 'deploy_commit() { echo "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa first line"; }; vaulthelper_host() { echo 192.0.2.7; }; vault_admin() { echo "SENT $*"; }; deploy_allow example-web prd call-log 10m')
+check "allow: a command on an ask line is asked for as one, and the operator is told it only looks, is one run and is kept nowhere" 'has "$s" "SENT" && has "$s" "ask=call-log" && has "$s" "says only looks" && has "$s" "kept in no file" && has "$s" "however it ends" && has "$s" "that command and nothing else" && ! has "$s" "may change anything" && ! has "$s" "first minute"' "$s"
+s=$(render eval 'deploy_commit() { echo "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa first line"; }; vaulthelper_host() { echo 192.0.2.7; }; vault_admin() { echo "SENT $*"; }; deploy_allow example-web prd call 10m')
+check "allow: a name that only begins like one on an ask line is not taken for it" 'has "$s" "own=call " && has "$s" "may change anything" && ! has "$s" "says only looks"' "$s"
 good; cp "$L" "$DH/deploy.list"
 s=$(render eval 'deploy_commit() { echo x; }; vault_admin() { echo "SENT $*"; }; deploy_allow example-web prd reindex')
 check "allow: with no commands line, such a name is still refused before the touch" '! has "$s" "SENT" && has "$s" "is not an action of"' "$s"

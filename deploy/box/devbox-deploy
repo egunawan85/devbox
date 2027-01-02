@@ -169,7 +169,7 @@ def command_level(p, name):
     for a listed action, and where the project has no commands line."""
     if not p["commands"] or name in p["actions"] or name in RESERVED or not NAME.match(name):
         return None
-    return "plan" if name in p["looks"] else "apply"
+    return "plan" if name in p["looks"] or name in p["asks"] else "apply"
 
 
 def action_level(p, name):
@@ -230,10 +230,10 @@ def parse_list(text):
                 err(n, "bad repository url"); continue
             if not BRANCH.match(br) or ".." in br:
                 err(n, "bad branch name"); continue
-            P[a[0]] = {"url": a[1], "branch": br, "envs": {}, "actions": {}, "azure": [], "github": [], "settings": [], "vaultfiles": [], "unkept": {}, "kit": None, "commands": None, "looks": {}, "deploys": {}}
+            P[a[0]] = {"url": a[1], "branch": br, "envs": {}, "actions": {}, "azure": [], "github": [], "settings": [], "vaultfiles": [], "unkept": {}, "kit": None, "commands": None, "looks": {}, "asks": {}, "deploys": {}}
             continue
-        if kind not in ("env", "action", "azure", "github", "settings", "vaultfile", "unkept", "kit", "commands", "look", "deploys"):
-            err(n, "unknown line (project | env | kit | action | deploys | commands | look | azure | github | settings | vaultfile | unkept)"); continue
+        if kind not in ("env", "action", "azure", "github", "settings", "vaultfile", "unkept", "kit", "commands", "look", "ask", "deploys"):
+            err(n, "unknown line (project | env | kit | action | deploys | commands | look | ask | azure | github | settings | vaultfile | unkept)"); continue
         if not a or a[0] not in P:
             err(n, "names a project that has no 'project' line above it"); continue
         p = P[a[0]]
@@ -283,13 +283,18 @@ def parse_list(text):
             if p["commands"]:
                 err(n, "project %s has two commands lines" % a[0]); continue
             p["commands"] = a[1] if len(a) == 2 else COMMANDS_FILE
-        elif kind == "look":
-            # Commands of the project's own that only look: a slip to look covers them.
+        elif kind in ("look", "ask"):
+            # Commands of the project's own that only look. `look`: a slip to look covers
+            # them. `ask`: they show what is not for every look (what people said, who
+            # they are), so each run is asked for by name, and what it prints is shown
+            # to whoever ran it and kept in no file.
             acts = a[1].split(",") if len(a) == 2 else []
-            if not acts or len(set(acts)) != len(acts) or not all(NAME.match(x) for x in acts) or any(x in p["looks"] for x in acts):
-                err(n, "needs: look <project> <command>[,<command>...]   (each once)"); continue
+            if not acts or len(set(acts)) != len(acts) or not all(NAME.match(x) for x in acts) or any(x in p["looks"] or x in p["asks"] for x in acts):
+                err(n, "needs: %s <project> <command>[,<command>...]   (each once, on a look line or an ask line and not both)" % kind); continue
             for x in acts:
-                p["looks"][x] = n
+                p["looks" if kind == "look" else "asks"][x] = n
+                if kind == "ask":
+                    p["unkept"][x] = n
         elif kind == "unkept":
             # Actions whose own output is shown to the caller and written nowhere: a log
             # may say something of a customer, and a run's file is kept.
@@ -378,13 +383,15 @@ def parse_list(text):
         for act, n in sorted(p["deploys"].items()):
             if act not in p["actions"] or p["actions"][act][0] != "apply":
                 err(n, "deploys names an apply action of its project (%s is not one)" % act)
-        for act, n in sorted(p["looks"].items()):
+        for act, n in sorted(list(p["looks"].items()) + list(p["asks"].items())):
             if not p["commands"]:
-                err(n, "a look line is for a project with a commands line (%s has none)" % name)
+                err(n, "a look or ask line is for a project with a commands line (%s has none)" % name)
             elif act in RESERVED:
-                err(n, "look names a command of the project's own: %s is a word of this command's own, and can be no command's name" % act)
+                err(n, "a look or ask line names a command of the project's own: %s is a word of this command's own, and can be no command's name" % act)
             elif act in p["actions"]:
-                err(n, "look names a command of the project's own: %s is an action of this list, which says itself what it is" % act)
+                err(n, "a look or ask line names a command of the project's own: %s is an action of this list, which says itself what it is" % act)
+            elif act in p["asks"] and any(x[1] == act for x in p["vaultfiles"]):
+                err(n, "a command on an ask line is given no files of secrets: what it printed would be kept nowhere (%s is given some)" % act)
         for e, act, path, entry, n, _ in p["vaultfiles"]:
             # Never for a read action: in a touch env those run without a slip.
             if act not in p["actions"] and command_level(p, act):
@@ -396,6 +403,8 @@ def parse_list(text):
                 # and one for an action names no commit.
                 err(n, "an action that is given files of secrets takes no {commit} (%s does)" % act)
         for act, n in sorted(p["unkept"].items()):
+            if act in p["asks"] and p["asks"][act] == n:
+                continue                   # the ask line's own: what is wrong with it is said above
             # Never an apply: what a change printed is the record of it. Nor an action
             # that is given files of secrets: what it printed is how a value that got
             # past the masking would be found.
@@ -637,6 +646,15 @@ def slip_refusal(project, env, p, kind, val):
         # A command of the project's own: one a look line names, and that is given no
         # files of secrets, goes by a slip to look; any other by a slip that names it.
         looky = val in slip_looks(p, env)
+        # A command on an ask line is asked for as one (ask=), and no other way: what the
+        # operator was told of it before the touch (it only looks, nothing is kept) is
+        # true only where this box's list has it on that line.
+        if (kind == "ask") != (val in p["asks"]):
+            return ("'%s' is not on an ask line of this box's list. " % val if kind == "ask" else
+                    "'%s' is on an ask line of this box's list: it is asked for as that. " % val) + \
+                "(Is this box's list the one on your machine? devbox configure --admin)"
+        if kind == "ask":
+            return None
         if kind == "look":
             return None if looky else \
                 "'%s' is not a command to look with, by this box's list: no look line names it, or it is given files of secrets. " \
@@ -648,7 +666,7 @@ def slip_refusal(project, env, p, kind, val):
                 "(Is this box's list the one on your machine? devbox configure --admin)" % val
         return None if not looky else \
             "'%s' only looks, by this box's list: the slip for it is one to look. (Is this box's list the one on your machine? devbox configure --admin) %s" % (val, to_type)
-    if kind == "own":
+    if kind in ("own", "ask"):
         return "'%s' is an action of this box's list, not a command of the project's own. (Is this box's list the one on your machine? devbox configure --admin)" % val
     level, words = acts[val]
     if level == "read":
@@ -672,7 +690,7 @@ def vault_actions(p, env):
     return out
 
 
-def slips_for(project, env, action, level, takes_commit, commit=None, vf=None, own=False):
+def slips_for(project, env, action, level, takes_commit, commit=None, vf=None, own=False, ask=False):
     """The slips that cover this run, soonest to run out first. Every slip names the
     commit the branch was at when it was made: what runs is the branch's own code, so a
     slip covers a run only while the branch is still there (the caller checks that, once
@@ -692,7 +710,9 @@ def slips_for(project, env, action, level, takes_commit, commit=None, vf=None, o
             continue
         kind = slip_kind(a)
         if a.get("own"):
-            ok = own and a.get("action") == action
+            ok = own and a.get("action") == action and bool(a.get("ask")) == ask
+        elif ask:
+            ok = False                         # asked for by name each time: no other slip covers it
         elif kind == "look":
             # To look: a plan that takes no commit and is given no files. By the slip's own
             # kind, not by what the list says now of the name it was asked by.
@@ -902,9 +922,9 @@ def show_slips():
 
 
 def op_allow(actor, args):
-    if len(args) != 5 or not args[2].isdigit() or args[3].partition("=")[0] not in ("commit", "action", "look", "own") \
+    if len(args) != 5 or not args[2].isdigit() or args[3].partition("=")[0] not in ("commit", "action", "look", "own", "ask") \
             or not args[4].startswith("tip=") or not COMMIT.match(args[4][4:]):
-        die("usage: deploy-allow <project> <env> <seconds> commit=<40 hex>|action=<name>|look=<name>|own=<name> tip=<40 hex>")
+        die("usage: deploy-allow <project> <env> <seconds> commit=<40 hex>|action=<name>|look=<name>|own=<name>|ask=<name> tip=<40 hex>")
     project, env, secs = args[0], args[1], int(args[2])
     kind, _, val = args[3].partition("=")
     tip = args[4][4:]
@@ -927,11 +947,14 @@ def op_allow(actor, args):
     # not put it back.)
     now = int(time.time())
     a = {"project": project, "env": env, "expires": now + secs, "boot": boot_id(), "made": now, "starts": 0, "uses": 0, "tip": tip, kind: val}
-    if kind == "own":
+    if kind in ("own", "ask"):
         # Kept as a slip for an action of that name, marked as the project's own: it
-        # covers that command and nothing else (slips_for).
-        del a["own"]
+        # covers that command and nothing else (slips_for). One for a command on an ask
+        # line says so, and covers it only while the list still has it there.
+        del a[kind]
         a.update(action=val, own=True)
+        if kind == "ask":
+            a["ask"] = True
         was = deployed_commit(project, env, P[project])
     for old in slips():
         if slip_same(a, old):
@@ -944,10 +967,10 @@ def op_allow(actor, args):
     with open(tmp, "w") as f:
         json.dump(a, f)
     os.rename(tmp, os.path.join(ALLOW_DIR, name))
-    log(actor, "deploy-allow", "%s/%s" % (project, env), val[:12] if kind == "commit" else "look " + val if kind == "look" else "own " + val if kind == "own" else val, "%ds, branch at %s" % (secs, tip[:12]))
+    log(actor, "deploy-allow", "%s/%s" % (project, env), val[:12] if kind == "commit" else "%s %s" % (kind, val) if kind in ("look", "own", "ask") else val, "%ds, branch at %s" % (secs, tip[:12]))
     print("allowed: %s %s, %s: %s, within %ds" % (
         project, env, slip_what(a), "its plan actions, and an apply (tried again once if it fails)" if kind == "commit"
-        else "one run of it, as %s has it, and nothing else" % ("the commit last deployed here (%s)" % was[:12] if was else "the branch now (this box has no deploy there on record)") if kind == "own"
+        else "one run of it, as %s has it, and nothing else" % ("the commit last deployed here (%s)" % was[:12] if was else "the branch now (this box has no deploy there on record)") if kind in ("own", "ask")
         else "the plan actions that take no commit and are given no files of secrets (%s), any number of times; nothing that changes things" % ", ".join(slip_looks(P[project], env)) if kind == "look"
         else "one apply" if action_level(P[project], val) == "apply"
         else "its runs (a plan: any number, each given its files of secrets)", secs))
@@ -1549,7 +1572,7 @@ def cmd_run(actor, args):
     t0 = time.time()       # a revoke from here on stops this run, and its slip is not put back
     takes_commit = "commit" in need
     if gated:
-        cands = slips_for(project, envn, action, level, takes_commit, vf=vault_actions(p, envn), own=own_cmd)
+        cands = slips_for(project, envn, action, level, takes_commit, vf=vault_actions(p, envn), own=own_cmd, ask=own_cmd and action in p["asks"])
         if not cands:
             log(actor, "deploy:" + action, what, given.get("commit", ""), "refused: no permission slip")
             die("%s %s is a touch env: '%s' needs the operator's go-ahead first.\n"
@@ -1805,7 +1828,9 @@ def cmd_run(actor, args):
     # stopped) is a failed start; any other failure is a use: it may have changed things
     # already. A slip for a commit has MAX_USES uses, so that apply can be tried again.
     if held is not None:
-        if rc == 0 or own == 0:
+        if rc == 0 or own == 0 or (own_cmd and action in p["asks"]):
+            # (A command on an ask line: what it printed was shown, and that is what the
+            # slip was for. A quick failure there is no failed start to try again.)
             slip["uses"] = slip_uses(slip)      # the action itself ended well, whatever was asked of the run after: nothing is left to try again
         elif not stopped and 0 < rc < 126 and time.time() - began < SLIP_GRACE:
             slip["starts"] += 1         # the action itself said no, at once; not one that was killed
@@ -1816,7 +1841,7 @@ def cmd_run(actor, args):
         except OSError:
             back = False
         if back:
-            out.say("the permission slip (%s) has %d more try(s) at this apply" % (slip_what(slip), slip_uses(slip) - slip["uses"]))
+            out.say("the permission slip (%s) has %d more try(s) at this %s" % (slip_what(slip), slip_uses(slip) - slip["uses"], "command" if own_cmd else "apply"))
         elif rc != 0:
             out.say("the permission slip is used up, has run out or was revoked")
     # A deploy that ended well, and was not stopped on the way: its commit is what is
@@ -1847,12 +1872,13 @@ def cmd_list(actor, args):
             for e, g in sorted(p["envs"].items()):
                 was = deployed_commit(name, e, p)
                 print("           %s: as %s has it%s" % (e, "the commit last deployed here (%s)" % was[:12] if was else "the branch now (this box has no deploy there on record)",
-                                                        "; each needs a permission slip that names it" if g == "touch" else ""))
-            known = sorted(set(p["looks"]) | {x[1] for x in p["vaultfiles"] if x[1] not in p["actions"]} | {x for x in p["unkept"] if x not in p["actions"]})
+                                                        "; each needs a permission slip that names it" if g == "touch" else "; an open env, where none needs a slip"))
+            known = sorted(set(p["looks"]) | set(p["asks"]) | {x[1] for x in p["vaultfiles"] if x[1] not in p["actions"]} | {x for x in p["unkept"] if x not in p["actions"]})
             for a in known:
                 vf = len({(x[0], x[2]) for x in p["vaultfiles"] if x[1] == a})
-                print("  own:     %-10s %-5s%s%s%s" % (a, "look" if a in p["looks"] else "",
-                      "   (only looks: goes by a slip to look)" if a in p["looks"] and not vf else "",
+                print("  own:     %-10s %-5s%s%s%s" % (a, "look" if a in p["looks"] else "ask" if a in p["asks"] else "",
+                      "   (only looks: goes by a slip to look)" if a in p["looks"] and not vf else
+                      "   (only looks: in a touch env each run is asked for by name; its output is not kept)" if a in p["asks"] else "",
                       "   (given %d file(s) from the vault: only a slip that names it covers it)" % vf if vf else "",
                       "   (its output is not kept)" if a in p["unkept"] else ""))
         for a in sorted(p["actions"]):
@@ -1956,6 +1982,8 @@ def main():
                                 out["slips"].append("%s %s ownlook %s" % (name, env, a))
                             else:
                                 out["slips"].append("%s %s own %s" % (name, env, a))
+                        for a in sorted(P[name]["asks"]):
+                            out["slips"].append("%s %s ask %s" % (name, env, a))
                         out["slips"].append("%s %s commands %s" % (name, env, P[name]["commands"]))
                         for a in RESERVED:
                             out["slips"].append("%s %s reserved %s" % (name, env, a))
@@ -1976,7 +2004,7 @@ def main():
         table = {"op-allow": op_allow, "op-revoke": do_revoke, "op-status": lambda a, b: show_slips()}
         if cmd in table:
             return table[cmd](actor, args[1:])
-        sys.stderr.write("deploy-allow <project> <env> <seconds> commit=<id>|action=<name>|look=<name>|own=<name> tip=<id> | deploy-revoke [project [env]] | deploy-allowed\n")
+        sys.stderr.write("deploy-allow <project> <env> <seconds> commit=<id>|action=<name>|look=<name>|own=<name>|ask=<name> tip=<id> | deploy-revoke [project [env]] | deploy-allowed\n")
         return 2
     if cmd in ("", "-h", "--help", "help"):
         sys.stderr.write(__doc__.split("\n\n")[0] + "\n")

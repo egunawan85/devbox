@@ -851,6 +851,7 @@ change here for every new one. A `commands` line lets the project keep them itse
 ```
 commands example-web                 # its own commands: ops/commands.list in its repository
 look     example-web queue-depth,cache-stats   # the ones that only look
+ask      example-web call-log                  # only looks too, but asked for each time, and kept nowhere
 ```
 
 The project's file is a line for each command, a name and what to run, and nothing else:
@@ -882,6 +883,16 @@ command takes no `{commit}`. `commands example-web deploy/ops.list` names anothe
   `look` line names goes with the listed plans: by the slip to look, and by any other
   slip of that env, as a plan does. Moving a command to a `look` line is the
   operator's act: an edit here and `devbox configure --admin`.
+- **An `ask` line is for a command that only looks, and shows what is not for every
+  look**: what people said, who a customer's staff are. In a touch env each run is
+  asked for by name (`devbox deploy allow example-web prd call-log`), by a slip that
+  covers that one run and nothing else; no slip to look, for a commit or for another
+  command covers it. The run uses the slip up however it ends, a quick failure too:
+  what it printed was shown. What it prints is shown to whoever ran it and kept in no
+  file of this command's, as for an `unkept` action; the values typed after its name
+  are kept with the rest of what this command says of a run, so a person's name does
+  not belong there. It is given no files of secrets. (In an open env it needs no slip,
+  like everything else there; its output is still not kept.)
 - **It runs as the commit last deployed has it.** This command notes the commit of each
   deploy that ends well, and a project's own command runs from a copy at that commit:
   its file of commands and its scripts both. A command added to the repository is there
