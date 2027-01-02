@@ -852,6 +852,17 @@ gives it, as if they were listed (`devbox-deploy list` shows them all):
   project lists itself, with the kit's left out (`without=restore`), needs its own. A
   command of the project's own that takes no values cannot be strict: there would be
   nothing to name, and no slip for it could be made.
+- How a kit's command is called is the kit's to say. A kit that has its own list of
+  commands (`<kit>/commands.list`: a name and its words, run from the folder that holds
+  the kit) is read for the words, as the copy a run takes has them; the run says so.
+  That is for a kit in a folder named `kit`, and for the names the `kit` line brought:
+  an action the project lists itself is run as the list here has it.
+  What stays here is what the box decides: which names are offered, at which level, and
+  which values each takes. A line of the kit's that takes other values than the box
+  knows for that name, or that starts anything but a program of the kit's own, is not
+  run. A kit with no such list (an older one), and a name its list does not have, run
+  the words this box has; a list that is there and could not be read stops the run. A name the kit lists and the box does not offer is not an
+  action: it is offered once the box says at which level.
 - `without=a,b` leaves some of the kit's actions out. A project's own action may not take
   a kit action's name: leave the kit's out first, or use another name.
 - The lines that are a project's own facts stay: its envs, its `azure` and `github`

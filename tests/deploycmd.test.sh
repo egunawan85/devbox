@@ -792,7 +792,7 @@ dd.os.lstat = lambda p: types.SimpleNamespace(st_uid=me.pw_uid if p.endswith("/w
 dd.os.lchown = lambda *a: None
 real = subprocess.Popen
 where = {}
-dd.subprocess = types.SimpleNamespace(call=lambda *a, **k: 1, Popen=lambda cmd, **k: real(cmd[cmd.index("--") + 1:], cwd=where["src"], **k),
+dd.subprocess = types.SimpleNamespace(call=lambda *a, **k: 1, Popen=lambda cmd, **k: real(cmd[cmd.index("--") + 1:], cwd=[x[17:] for x in cmd if x.startswith("WorkingDirectory=")][0], **k),
                                       PIPE=subprocess.PIPE, STDOUT=subprocess.STDOUT, DEVNULL=subprocess.DEVNULL)
 logs = []; dd.log = lambda *a: logs.append(a)
 dd.docker_down = lambda u: None; dd.docker_up = lambda u: None; dd.cred_dirs = lambda *a: []; dd.copy_home = lambda *a: None
@@ -810,7 +810,17 @@ def run_unit(unit, user, cwd, ef, argv, out, stdin=None, may_stop=True):
         os.makedirs(src + "/ops", exist_ok=True)
         open(src + "/ops/run.sh", "w").write('echo "RAN $*"\nexit ${RC:-0}\n')
         open(src + "/dep.sh", "w").write('echo "DEPLOYED $1"\nexit ${DEPRC:-0}\n')
+        for d in ("/deploy/kit", "/kit"):
+            os.makedirs(src + d, exist_ok=True)
+            for f in ("ops.sh", "new.sh"):
+                open(src + d + "/" + f, "w").write('#!/bin/sh\necho "KIT %s in $(basename "$PWD"): $*"\n' % f)
+                os.chmod(src + d + "/" + f, 0o755)
         return 0, ("%s\n%s\n" % (os.environ.get("BRANCHTIP", TIP), asked["commit"] or os.environ.get("BRANCHTIP", TIP))).encode()
+    if unit.endswith("-kit"):
+        if "KITST" in os.environ:
+            return int(os.environ["KITST"]), b""
+        # the kit's list is asked for by its path in the project, and only there is it
+        return (0, os.environ["KITCMDS"].encode()) if "KITCMDS" in os.environ and argv[-1] == os.environ.get("KITPATH", "deploy/kit/commands.list") else (4, b"")
     if unit.endswith("-cmds"):
         asked["file"] = argv[-1]
         if "CMDS" not in os.environ:
@@ -918,6 +928,76 @@ out=$(WAS=$B SLIP=action=roll SLIPVALS="backup=db-20270101-000000Z.dump.enc" own
 check "and not under one that names another backup" 'has "$out" "rc=die 1" && has "$out" "is for exactly these values" && ! has "$out" "DEPLOYED"' "$out"
 out=$(WAS=$B own "p prd roll backup=db-20270101-000000Z.dump.enc")
 check "with no slip at all, what it is told to type names the values too" 'has "$out" "rc=die 1" && has "$out" "devbox deploy allow p prd roll backup=db-20270101-000000Z.dump.enc"' "$out"
+# A kit's command: how it is called is read from the kit's own list, as the copy has it;
+# what it may be, and the values it takes, stay the box's.
+echo "a kit's own list of commands"
+KL='kit p linux deploy/kit without=deploy,status
+'
+KF='# the kit
+status kit/ops.sh status {env}
+backup kit/new.sh backup {env} --now
+backups kit/ops.sh restore {env}
+restore-plan kit/new.sh restore {env} {backup}
+restore kit/new.sh restore {env} {backup} --confirm
+restart kit/ops.sh restart {env} {service} {extra}
+logs ../ops.sh logs {env} {service}
+restore-undo sh kit/ops.sh restore {env} --undo --confirm
+extra-thing kit/new.sh anything {env}
+'
+out=$(LIST="$KL" SLIP=action=backup KITCMDS="$KF" own "p prd backup")
+check "a kit action runs the words the kit lists for it, from the folder that holds the kit" 'has "$out" "rc=0" && has "$out" "KIT new.sh in deploy: backup prd --now" && has "$out" "as the kit" && has "$out" "deploy/kit/commands.list"' "$out"
+out=$(LIST="$KL" SLIP=action=backup own "p prd backup")
+check "a kit with no list of its own: the box runs the words it has, from the top of the project" 'has "$out" "rc=0" && has "$out" "KIT ops.sh in src: backup prd" && has "$out" "an older kit"' "$out"
+out=$(LIST="$KL" SLIP=action=rollback KITCMDS="$KF" own "p prd rollback release=r1")
+check "a name the kit lists nothing for: the words the box has" 'has "$out" "does not have" && has "$out" "running: " && has "$out" "deploy/kit/release/release.sh rollback prd r1 --confirm"' "$out"
+out=$(LIST="$KL" SLIP=action=restart KITCMDS="$KF" own "p prd restart service=web")
+check "a kit line that takes other values than the box knows for the name is not run" 'has "$out" "rc=1" && has "$out" "takes other values" && ! has "$out" "KIT "' "$out"
+out=$(LIST="$KL" SLIP=look=1 KITCMDS="$KF" own "p prd logs service=web")
+check "a kit line that runs what is not in the kit is not run" 'has "$out" "rc=1" && ! has "$out" "KIT " && ! has "$out" "running:"' "$out"
+out=$(LIST="$KL" SLIP=action=restore-undo KITCMDS="$KF" own "p prd restore-undo")
+check "nor one that starts with another program" 'has "$out" "rc=1" && has "$out" "does not run a program of the kit" && ! has "$out" "KIT "' "$out"
+out=$(LIST="$KL" SLIP=action=restore SLIPVALS="backup=db-1" KITCMDS="$KF" own "p prd restore backup=db-1")
+check "a strict kit action: the kit says the words, the slip still names the backup" 'has "$out" "rc=0" && has "$out" "KIT new.sh in deploy: restore prd db-1 --confirm"' "$out"
+out=$(LIST="$KL" SLIP=action=restore KITCMDS="$KF" own "p prd restore backup=db-1")
+check "and a slip that names none is still refused" 'has "$out" "rc=die 1" && has "$out" "has to name the values" && ! has "$out" "KIT "' "$out"
+out=$(LIST="$KL" SLIP=action=extra-thing KITCMDS="$KF" own "p prd extra-thing")
+check "a name the kit lists and the box does not offer is not an action" 'has "$out" "rc=die 1" && has "$out" "not in the deploy list" && ! has "$out" "KIT "' "$out"
+out=$(LIST="$KL" SLIP=look=1 KITCMDS="$KF" own "p prd status")
+check "an action the project lists itself, with the kit's left out, is not looked for in the kit's list" 'has "$out" "running: sh st.sh" && ! has "$out" "KIT " && ! has "$out" "as the kit"' "$out"
+out=$(LIST='kit p linux deploy/kit without=deploy,status,backup
+action p backup apply deploy/kit/ops.sh backup {env}
+' SLIP=action=backup KITCMDS="$KF" own "p prd backup")
+check "nor is one the project lists with the very words the kit has" 'has "$out" "rc=0" && has "$out" "KIT ops.sh in src: backup prd" && ! has "$out" "as the kit"' "$out"
+out=$(LIST="$KL" SLIP=action=backup KITCMDS="$KF" KITST=5 own "p prd backup")
+check "a list that could not be read stops the run: the box's words are for a kit without one" 'has "$out" "rc=1" && has "$out" "could not be read" && ! has "$out" "KIT "' "$out"
+out=$(LIST="$KL" SLIP=action=backup KITCMDS="$KF" KITST=6 own "p prd backup")
+check "a list that is too long stops the run" 'has "$out" "rc=1" && has "$out" "too long" && ! has "$out" "KIT "' "$out"
+out=$(LIST="$KL" SLIP=action=backup KITCMDS="" own "p prd backup")
+check "an empty list has no name: the box's words" 'has "$out" "rc=0" && has "$out" "KIT ops.sh in src: backup prd" && has "$out" "does not have"' "$out"
+for w in 'kit/' 'kit/.' 'kit/{env}' 'kit//new.sh' 'kit'; do
+  out=$(LIST="$KL" SLIP=action=backup KITCMDS="backup $w backup {env}
+" own "p prd backup")
+  check "a first word that is not a program of the kit: $w" 'has "$out" "rc=1" && ! has "$out" "KIT " && ! has "$out" "running:"' "$out"
+done
+out=$(LIST='kit p linux kit without=deploy,status
+' SLIP=action=backup KITCMDS="$KF" KITPATH=kit/commands.list own "p prd backup")
+check "a kit at the top of the project: its list is read there, and the run is from the top" 'has "$out" "rc=0" && has "$out" "KIT new.sh in src: backup prd --now"' "$out"
+out=$(LIST='kit p linux deploy/orca without=deploy,status
+' SLIP=action=backup KITCMDS="$KF" KITPATH=deploy/orca/commands.list own "p prd backup")
+check "a kit in a folder of another name: the box's words, and the run says why" 'has "$out" "is not named kit" && has "$out" "deploy/orca/ops.sh backup prd" && ! has "$out" "KIT new.sh"' "$out"
+B40=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+out=$(LIST='kit p windows deploy/kit without=deploy
+' KITCMDS='plan kit/new.sh deploy {env} {commit}
+' own "p dev plan commit=$B40")
+check "a kit line that takes a commit is given the one asked for" 'has "$out" "rc=0" && has "$out" "KIT new.sh in deploy: deploy dev $B40"' "$out"
+out=$(LIST='kit p windows deploy/kit without=deploy
+' KITCMDS='plan kit/new.sh deploy {env}
+' own "p dev plan commit=$B40")
+check "and one that leaves the commit out, where the box knows the name to take one, is not run" 'has "$out" "rc=1" && has "$out" "takes other values" && ! has "$out" "KIT "' "$out"
+out=$(LIST="$KL" SLIP=action=backup KITCMDS="backup kit/new.sh one {env}
+backup kit/new.sh two {env}
+" own "p prd backup")
+check "a name the kit lists twice is not run" 'has "$out" "rc=1" && has "$out" "twice" && ! has "$out" "KIT "' "$out"
 # A command on an ask line: it only looks, and is asked for by name each time; what it prints is kept nowhere.
 A='commands p
 look p depth

@@ -105,6 +105,15 @@ def plain_path(x):
 # scripts, a kit command with its own words) it lists as an `action`, under another name.
 # Not here yet: the restore drill, and everything that sets a server up (provision,
 # harden, tunnel, uptime). Never here: what takes a restore's way back away.
+#
+# How a command is called is the kit's to say, and a kit says it in its own list of
+# commands (<kit>/commands.list: a name and its words, run from the folder that holds the
+# kit). A run reads the words from there, as the copy it runs from has them (the branch
+# as it is, which is where the kit's programs are run from too). What is this
+# box's to say stays here: which names are offered at all, at which level, and which
+# values each takes -- a line of the kit's that takes other values than the ones below is
+# not run. The words below are what runs for a kit that has no such list yet (an older
+# one), and for a name its list does not have.
 KITS = {
     # orca's Linux kit: a server reached over ssh, its records in a key vault.
     "linux": (
@@ -189,7 +198,33 @@ def action_level(p, name):
     return p["actions"][name][0] if name in p["actions"] else command_level(p, name)
 
 
-def find_command(text, name):
+def kit_action(p, name):
+    """The words this box has for <name>, where it is an action the project's kit brings
+    (and not one the project left out of the kit and listed itself). Else None."""
+    if not p["kit"] or name not in p["kit"][2]:
+        return None
+    return p["actions"][name][1]
+
+
+def kit_words(p, name, text):
+    """The words of kit action <name> as the kit's own list of commands has them (text)
+    -> (words, None); (None, None) where that list does not have the name; (None, why)
+    where it has it and this box will not run it."""
+    found, why = find_command(text, name, whose="the kit's commands", commit_ok=True)
+    if found is None:
+        return (None, None) if why and why.endswith("have no '%s'" % name) else (None, why)
+    mine = kit_action(p, name)
+    if sorted(places(found)) != sorted(places(mine)):
+        return None, ("the kit's '%s' takes other values (%s) than this box's list knows for it (%s): the box is to be brought up to date first" % (
+            name, " ".join(sorted(places(found))) or "none", " ".join(sorted(places(mine))) or "none"))
+    # A program of the kit's, named outright: not one a value picks, and not the folder.
+    parts = found[0].split("/")
+    if parts[0] != "kit" or len(parts) < 2 or "{" in found[0] or any(x in ("", ".", "..") for x in parts):
+        return None, "the kit's '%s' does not run a program of the kit's own" % name
+    return found, None
+
+
+def find_command(text, name, whose="the project's commands", commit_ok=False):
     """The words of <name> in a project's file of commands -> (words, None) or (None, why).
     A line is `<name> <command ...>`; # starts a comment. What is wrong is said by line
     number and never by the line: the file is the project's, and may be anything."""
@@ -199,7 +234,7 @@ def find_command(text, name):
     for n, raw in enumerate(text.split("\n"), 1):
         raw = raw[:-1] if raw.endswith("\r") else raw
         if any(c != "\t" and not " " <= c <= "~" for c in raw):
-            return None, "line %d of the project's commands holds a character that is not plain text" % n
+            return None, "line %d of %s holds a character that is not plain text" % (n, whose)
         line = raw.split(" #")[0].strip()
         if not line or line.startswith("#"):
             continue
@@ -207,14 +242,14 @@ def find_command(text, name):
         if w[0] != name:
             continue
         if found is not None:
-            return None, "the project's commands name '%s' twice (lines %d and %d)" % (name, at, n)
+            return None, "%s name '%s' twice (lines %d and %d)" % (whose, name, at, n)
         found, at = w[1:], n
     if found is None:
-        return None, "the project's commands have no '%s'" % name
+        return None, "%s have no '%s'" % (whose, name)
     bad = words_fault(found)
     if bad:
-        return None, "line %d of the project's commands: %s" % (at, bad)
-    if "commit" in places(found):
+        return None, "line %d of %s: %s" % (at, whose, bad)
+    if "commit" in places(found) and not commit_ok:
         return None, "line %d of the project's commands: a command of the project's own takes no {commit} (it runs from the commit last deployed)" % at
     return found, None
 
@@ -267,7 +302,9 @@ def parse_list(text):
             taken = [x for x in names if x not in without and x in p["actions"]]
             if taken:
                 err(n, "the kit brings an action the project lists already: %s (list the project's own under another name, or leave the kit's out with without=)" % " ".join(taken)); continue
-            p["kit"] = (a[1], a[2])
+            # (the third: the names this line brought, which are the ones a kit's own
+            # list of commands may say the words of. One the project lists itself is not.)
+            p["kit"] = (a[1], a[2], frozenset(x for x in names if x not in without))
             for name, level, words in KITS[a[1]]:
                 if name in without:
                     continue
@@ -1268,9 +1305,12 @@ echo "$c"
 # as the copy on disk shows it (a setting of the project's can make git write a file out
 # in another form than a reviewer saw). A plain file of that commit and nothing else: a
 # link there is not followed. No more of it than a list of commands needs.
-READ_COMMANDS = ('set -eu; m=$(git ls-tree HEAD -- "$1" | cut -d" " -f1,2); '
+# Ends 4 where the commit has no such plain file, 6 where it is too long, and otherwise
+# not 0 where it could not be read: not being there is one thing, and not known another.
+READ_COMMANDS = ('set -eu; t=$(git ls-tree HEAD -- "$1") || exit 5; m=$(printf "%%s" "$t" | cut -d" " -f1,2); '
                  'case "$m" in "100644 blob"|"100755 blob") ;; *) echo "no such file in the project: $1" >&2; exit 4 ;; esac; '
-                 'git cat-file blob "HEAD:$1" | head -c %d' % (COMMANDS_MAX + 1))
+                 's=$(git cat-file -s "HEAD:$1") || exit 5; [ "$s" -le %d ] || exit 6; '
+                 'git cat-file blob "HEAD:$1" || exit 5' % COMMANDS_MAX)
 
 
 def deployed_path(project, env):
@@ -1750,6 +1790,7 @@ def cmd_run(actor, args):
     log(actor, "deploy:" + action, what, given.get("commit", ""), "started %s as %s%s" % (rid, user, ", its output not kept" if action in p["unkept"] else ""))
     out.say("run %s: %s %s %s (as %s%s)" % (rid, project, envn, action, user, ", under a permission slip" if gated else ""))
     rc, head, tip, began, sock, held, stopped, own, gave, hidden = 1, "", "", None, None, None, False, None, False, []
+    where = src      # the folder the action is run in
     try:
         # The run's home: made and filled by root while it is root's alone, then handed
         # over. Its parent is root's, so nothing can be put in its place.
@@ -1833,7 +1874,7 @@ def cmd_run(actor, args):
             st, got = run_unit(unit + "-cmds", user, src, envfile, ["/bin/bash", "-c", READ_COMMANDS, "read", p["commands"]], None)
             if st != 0 or len(got) > COMMANDS_MAX:
                 raise RuntimeError("%s has no usable file of commands at %s in that commit (%s)" % (
-                    project, p["commands"], "it is too long" if st == 0 else "not there, or reached through a link"))
+                    project, p["commands"], "it is too long" if st in (0, 6) else "not there, or reached through a link" if st == 4 else "it could not be read"))
             words, why = find_command(got.decode("utf-8", "replace"), action)
             if why is None:
                 why = fits(words, named)
@@ -1842,6 +1883,29 @@ def cmd_run(actor, args):
                 raise RuntimeError("%s   (its commands: %s, at %s)" % (why, p["commands"], head[:12]))
         elif head != tip:
             out.say("commit asked for: %s (an earlier one on %s)" % (head[:12], p["branch"]))
+        if not own_cmd and kit_action(p, action) and os.path.basename(p["kit"][1]) != "kit":
+            out.say("the command as this box has it: the kit's folder (%s) is not named kit, and its own list of commands is not looked for" % p["kit"][1])
+        elif not own_cmd and kit_action(p, action):
+            # How the kit's command is called: as the kit in this copy says it, where it
+            # says it. The level, and the values it takes, stay this box's.
+            kitlist = p["kit"][1] + "/commands.list"
+            st, got = run_unit(unit + "-kit", user, src, envfile, ["/bin/bash", "-c", READ_COMMANDS, "read", kitlist], None)
+            if st == 6 or len(got) > COMMANDS_MAX:
+                raise RuntimeError("the kit's list of commands (%s) is too long" % kitlist)
+            if st not in (0, 4):
+                # Not known to be missing: the words this box has are for a kit without a list.
+                raise RuntimeError("the kit's list of commands (%s) could not be read -- try again" % kitlist)
+            kw, why = kit_words(p, action, got.decode("utf-8", "replace")) if st == 0 else (None, None)
+            if why:
+                log(actor, "deploy:" + action, what, tip[:12], "refused: the kit's line for it is not one this box runs")
+                raise RuntimeError("%s   (%s, at %s)" % (why, kitlist, tip[:12]))
+            if kw:
+                words = kw
+                where = os.path.join(src, os.path.dirname(p["kit"][1]))
+                out.say("the command as the kit's own list has it (%s)" % kitlist)
+            else:
+                out.say("the command as this box has it: %s" % (
+                    "the kit's list (%s) does not have '%s'" % (kitlist, action) if st == 0 else "the kit in this copy has no list of its commands as a file of its own (an older kit)"))
 
         # 2. the settings files this run's logins bring (their repo/ tree), written into
         #    the copy by the run's user -- so a link planted in the project leads nowhere
@@ -1896,7 +1960,7 @@ def cmd_run(actor, args):
         # 4. the action
         argv = [PLACE.sub(lambda m: given[m.group(1)], x) for x in words]
         if "/" in argv[0]:
-            argv[0] = os.path.join(src, argv[0])
+            argv[0] = os.path.join(where, argv[0])
         # Said before the slip is looked at for the last time: writing to the caller can
         # be made to wait, and nothing may wait between that look and the action.
         out.say("running: %s" % " ".join(argv))
@@ -1923,7 +1987,7 @@ def cmd_run(actor, args):
             out.flush()
             out.keep = False
         try:
-            rc = run_unit(unit, user, src, envfile, argv, out)
+            rc = run_unit(unit, user, where, envfile, argv, out)
         finally:
             # What the masker still holds is the action's too: out before the file is
             # written to again.
@@ -2000,7 +2064,7 @@ def cmd_list(actor, args):
         print("%s   (%s, branch %s)" % (name, p["url"], p["branch"]))
         print("  envs:    %s" % "  ".join("%s (%s)" % (e, "needs a permission slip" if g == "touch" else "open") for e, g in sorted(p["envs"].items())))
         if p["kit"]:
-            print("  kit:     %s, in %s" % p["kit"])
+            print("  kit:     %s, in %s" % p["kit"][:2])
         if p["commands"]:
             print("  its own: any command in the project's %s:  devbox-ops %s <env> <name> [name=value ...]" % (p["commands"], name))
             for e, g in sorted(p["envs"].items()):
