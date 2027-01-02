@@ -318,6 +318,30 @@ its folder. Check with `sudo -n true`: where that fails and
   limit is in the way and what would be needed. Do not
   retry another route.
 
+## One command at a time
+
+Run one simple command per call. A compound command is checked
+as a whole against the permission rules, matches none of them,
+and so stops to ask me or is refused, even when each part of it
+would have run by itself.
+
+- No `&&`, `||` or `;` to chain commands, no pipes (`|`), no
+  `$(...)` or backticks, no subshells, no `cd <dir> && ...`.
+- Use the command's own option in place of a chain: `git -C
+  <dir>` in place of `cd`, a tool's own filter or output flag in
+  place of a pipe to `grep`, `head` or `tail`.
+- Use the file tools to read, search and edit files, not `cat`,
+  `grep`, `sed` or `echo >` in a shell.
+- Independent commands go in separate calls, side by side in one
+  turn. Dependent ones go one after another.
+- When a step really needs several commands together (a loop, a
+  pipe, a value passed from one to the next), write them to a
+  script in `./tmp/` with the file tool and run that script as
+  one command.
+- If a command is refused or asks for permission, do not wrap it
+  or split it differently to get it through. Say what was
+  refused and carry on with what does not need it.
+
 ## Scratch work
 
 All scratch, verification, and throwaway files go in `./tmp/`
