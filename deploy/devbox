@@ -23,6 +23,8 @@
 #   devbox [-p PROFILE] vault init        init + unseal a fresh box (saves keys to laptop)
 #   devbox [-p PROFILE] vault unseal      re-unseal an existing box from your saved key
 #   devbox [-p PROFILE] vault load <proj> push the project's local .env (under ~/.config/devbox/<profile>/secrets/) into the vault; a group prefix (e.g. qrypto-omni) pushes every qrypto-omni.* project
+#   devbox [-p PROFILE] vault entries         the names of what the box's vault holds (names only)
+#   devbox [-p PROFILE] vault forget <entry>  take an entry whose file is no longer kept here out of the box's vault
 #   devbox [-p PROFILE] vault refresh [proj]  load <proj> (exact or group prefix; all if omitted) + re-materialize live
 #   devbox [-p PROFILE] vault status      initialized / sealed?
 #   devbox [-p PROFILE] vault seal        close a locked vault now (it also seals itself AUTOSEAL_TTL after each unseal)

@@ -1182,6 +1182,48 @@ fi
 EOF
 }
 
+# The box's locked vault, reached as its admin, unsealed: or the reason it cannot be.
+vault_locked_host() {
+  local host; host=$(vault_host)
+  ssh_box "$host" 'exit 0' >&2
+  vault_box_locked "$host" || die "vault $1 is for a box whose vault is locked (devbox vault migrate)"
+  vault_unsealed_locked "$host" || die "vault is sealed — run: $(basename "$0") vault unseal"
+  printf '%s' "$host"
+}
+
+# The names of what the box's vault holds. Names only.
+vault_entries() {
+  case "$VAULT_MOUNT" in ''|-*|*[!a-zA-Z0-9._-]*) die "invalid VAULT_MOUNT: '$VAULT_MOUNT'";; esac
+  [ $# -eq 0 ] || die "usage: $(basename "$0") vault entries"
+  local host out; host=$(vault_locked_host entries) || exit 1
+  vault_admin_begin "$host"
+  out=$(vault_admin "$host" entries "$VAULT_MOUNT" </dev/null) || die "could not list the vault's entries (see above)"
+  # (the file kept beside a .env's values is part of its entry, not one of its own)
+  printf '%s\n' "$out" | grep -v -e '\.__raw__$' -e '^$' || true
+}
+
+# Take an entry out of the box's vault, every version of it: one whose file is no
+# longer kept here (renamed, mis-named, or no longer needed). An entry that still has
+# its file is left alone, since the next refresh would only load it again.
+vault_forget() {
+  local proj=${1:-} f
+  [ -n "$proj" ] && [ $# -eq 1 ] || die "usage: $(basename "$0") vault forget <entry>   (what the vault holds: $(basename "$0") vault entries)"
+  case "$proj"        in ''|-*|*[!a-zA-Z0-9._-]*) die "invalid entry name: '$proj'";; esac
+  case "$proj"        in *.__raw__|*.__raw__.*) die "name the entry itself: the file kept beside it goes with it";; esac
+  case "$VAULT_MOUNT" in ''|-*|*[!a-zA-Z0-9._-]*) die "invalid VAULT_MOUNT: '$VAULT_MOUNT'";; esac
+  # Without the folder to look in, every entry would seem to have no file.
+  [ -d "$SECRETS_DIR" ] || die "the secrets folder is not there ($SECRETS_DIR): cannot tell whether '$proj' still has its file"
+  while IFS= read -r f; do
+    [ "$(proj_for_file "$f")" != "$proj" ] \
+      || die "'$proj' still has its file here ($f): the next refresh would load it again. Remove or rename the file first, then forget the entry."
+  done < <(secrets_files)
+  local host; host=$(vault_locked_host forget) || exit 1
+  vault_admin_begin "$host"
+  # The box removes the entry and, where there is one, the file kept beside its values.
+  vault_admin "$host" forget "$VAULT_MOUNT" "$proj" </dev/null || die "'$proj' was not removed, or not all of it (see above)"
+  log "removed from the vault on $host: $proj. A line of the deploy list that hands it to a command (vaultfile) is yours to take out."
+}
+
 vault_status() {
   [ "$OS" = windows ] && { win_vault_status; return; }   # PowerShell-native path (os/windows.sh)
   local host; host=$(vault_host)
@@ -1197,7 +1239,7 @@ cmd_vault() {
   [ "$CREDENTIAL_FREE" = 1 ] && die "profile '$DEVBOX_PROFILE' is credential-free — it has no vault, by design"
   local action=${1:-}; shift || true
   case "$action" in
-    status|allow|revoke|allowed|log|seal) ;;
+    status|allow|revoke|allowed|log|seal|entries) ;;
     *) secrets_need_open ;;   # everything else reads the keys file or the secret files
   esac
   case "$action" in
@@ -1206,6 +1248,8 @@ cmd_vault() {
     unseal)  vault_unseal ;;
     load)    vault_load "$@" ;;
     refresh) vault_refresh "$@" ;;
+    entries) vault_entries ;;
+    forget)  vault_forget "$@" ;;
     status)  vault_status ;;
     migrate) vault_migrate "$@" ;;
     seal)    local sh; sh=$(vaulthelper_host) || exit 1; vault_seal_locked "$sh" ;;
@@ -1213,7 +1257,7 @@ cmd_vault() {
     revoke)  vault_revoke "$@" ;;
     allowed) vault_allowed ;;
     log)     vault_log "$@" ;;
-    *) die "usage: $(basename "$0") vault up | init | unseal | load <project> | refresh [project] | status | seal | migrate [--undo] | allow <entry> [key...] [time] | revoke [entry] | allowed | log [lines]" ;;
+    *) die "usage: $(basename "$0") vault up | init | unseal | load <project> | refresh [project] | entries | forget <entry> | status | seal | migrate [--undo] | allow <entry> [key...] [time] | revoke [entry] | allowed | log [lines]" ;;
   esac
 }
 

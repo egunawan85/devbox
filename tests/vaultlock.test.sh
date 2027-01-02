@@ -78,6 +78,76 @@ for ph in move verify undo; do
 done
 check "no step of the move deletes the old data"   '! render vault_migrate_script move | grep -q "rm -rf \"\$OLD\|rm -rf /home"'
 
+echo "an entry taken out of the vault"
+# The forced command itself, with a stand-in for bao that says what it was asked.
+printf '%s\n' "$s" | sed -n "/<<.HELPER. /,/^HELPER\$/p" | sed '1d;$d' > "$SCRATCH/admin"
+mkdir -p "$SCRATCH/bin"; echo faketoken > "$SCRATCH/tok"
+cat > "$SCRATCH/bin/bao" <<'EOF'
+#!/bin/bash
+echo "bao $*" >> "$BAOLOG"
+case "$*" in
+  "kv list -mount=empty "*) echo "No value found at empty/metadata" >&2; exit 2 ;;
+  "kv list -mount=broken "*) echo "connection refused" >&2; exit 2 ;;
+  "kv list "*) echo '["example-api.prd","example-api.prd.__raw__","example-gone","example-half.__raw__"]' ;;
+  "kv metadata delete -mount=secret example-api.prd.__raw__") exit 1 ;;
+esac
+EOF
+chmod +x "$SCRATCH/bin/bao"
+admin() { : > "$SCRATCH/baolog"; sed "s|^TOK=.*|TOK=$SCRATCH/tok|" "$SCRATCH/admin" > "$SCRATCH/admin.run"; SSH_ORIGINAL_COMMAND="$1" BAOLOG="$SCRATCH/baolog" PATH="$SCRATCH/bin:$PATH" bash "$SCRATCH/admin.run" 2>&1; }
+out=$(admin "forget secret example-gone"); rc=$?
+check "forget removes the entry and every version of it" '[ $rc -eq 0 ] && [ "$out" = "forgot secret/example-gone" ] && grep -qx "bao kv metadata delete -mount=secret example-gone" "$SCRATCH/baolog" && [ "$(grep -c " delete " "$SCRATCH/baolog")" = 1 ]' "$rc $out"
+out=$(admin "forget secret example-api.prd"); rc=$?
+check "the file kept beside the values goes too, and its staying is a failure that is said" '[ $rc -eq 1 ] && grep -qx "bao kv metadata delete -mount=secret example-api.prd" "$SCRATCH/baolog" && case "$out" in *"example-api.prd.__raw__ was NOT removed"*) true ;; *) false ;; esac' "$rc $out"
+out=$(admin "forget secret example-half"); rc=$?
+check "what a removal that stopped half-way left is removed by asking again" '[ $rc -eq 0 ] && grep -qx "bao kv metadata delete -mount=secret example-half.__raw__" "$SCRATCH/baolog"' "$rc $out"
+out=$(admin "forget broken example-gone"); rc=$?
+check "a vault that cannot be listed is not said to lack the entry" '[ $rc -eq 1 ] && ! grep -q " delete " "$SCRATCH/baolog" && case "$out" in *"no entry"*) false ;; *) true ;; esac' "$rc $out"
+out=$(admin "entries empty"); rc=$?
+check "a mount with nothing in it lists as nothing, without failing" '[ $rc -eq 0 ] && [ -z "$out" ]' "$rc $out"
+out=$(admin "entries broken"); rc=$?
+check "a vault that cannot be listed fails" '[ $rc -eq 1 ]' "$rc $out"
+out=$(admin "forget secret example-never"); rc=$?
+check "an entry the vault does not have is said so, and nothing is removed" '[ $rc -eq 3 ] && ! grep -q " delete " "$SCRATCH/baolog"' "$rc $out"
+for w in "forget secret" "forget secret -x" "forget secret a/b" "forget secret ../x" "forget -m example-gone" "forget secret .." "forget secret example-gone.__raw__" "forget secret example-gone example-api.prd" "entries" "entries secret more"; do
+  out=$(admin "$w"); rc=$?
+  check "refused, and bao is not asked: $w" '[ $rc -eq 2 ] && [ ! -s "$SCRATCH/baolog" ]' "$rc $out"
+done
+out=$(admin "forget secret *"); rc=$?
+check "a star is a name like no other, not every entry" '[ $rc -eq 2 ] && [ ! -s "$SCRATCH/baolog" ]' "$rc $out"
+out=$(admin "entries secret"); rc=$?
+check "entries prints names" '[ $rc -eq 0 ] && [ "$(printf "%s" "$out" | head -1)" = "example-api.prd" ]' "$rc $out"
+: > "$SCRATCH/tok"; out=$(admin "forget secret example-gone"); rc=$?
+check "with no app token, nothing is tried" '[ $rc -eq 1 ] && [ ! -s "$SCRATCH/baolog" ]' "$rc $out"
+# The laptop's side: an entry that still has its file here is left alone.
+mkdir -p "$H/.config/devbox/example/secrets"; echo "EXAMPLE_KEY=fake-value" > "$H/.config/devbox/example/secrets/example-api.prd.env"
+out=$(render vault_forget example-api.prd); rc=$?
+check "forget refuses an entry whose file is still kept here" '[ $rc -ne 0 ] && case "$out" in *"still has its file here"*) true ;; *) false ;; esac' "$rc $out"
+out=$(render vault_forget example-api.prd.__raw__); rc=$?
+check "the file kept beside an entry is not named on its own" '[ $rc -ne 0 ] && case "$out" in *"name the entry itself"*) true ;; *) false ;; esac' "$rc $out"
+out=$(render vault_forget "a b"); rc=$?
+check "a name that is not a name is refused" '[ $rc -ne 0 ] && case "$out" in *"invalid entry name"*) true ;; *) false ;; esac' "$rc $out"
+out=$(render vault_forget); rc=$?
+mkdir -p "$H/.config/devbox/example/secrets/example-api"; echo "EXAMPLE_KEY=fake-value" > "$H/.config/devbox/example/secrets/example-api/prd.env"
+out=$(render vault_forget example-api.prd); rc=$?
+check "two files for the one entry: still refused" '[ $rc -ne 0 ] && case "$out" in *"still has its file here"*) true ;; *) false ;; esac' "$rc $out"
+rm -rf "$H/.config/devbox/example/secrets"
+out=$(render vault_forget example-api.prd); rc=$?
+check "with no secrets folder to look in, nothing is removed" '[ $rc -ne 0 ] && case "$out" in *"secrets folder is not there"*) true ;; *) false ;; esac' "$rc $out"
+mkdir -p "$H/.config/devbox/example/secrets"
+# The way through, with the box stood in for.
+thru() { render eval 'vault_locked_host() { printf box; }; vault_admin_begin() { :; }; vault_admin() { shift; echo "ADMIN $*" >&2; '"$1"'; }; '"$2"; }
+out=$(thru 'echo "forgot secret/example-gone"' 'vault_forget example-gone'); rc=$?
+check "an entry with no file here is removed, in one asking of the box" '[ $rc -eq 0 ] && [ "$(printf "%s\n" "$out" | grep -c "^ADMIN forget secret example-gone$")" = 1 ]' "$rc $out"
+out=$(thru 'return 1' 'vault_forget example-gone'); rc=$?
+check "a removal the box did not finish is a failure here" '[ $rc -ne 0 ] && case "$out" in *"was not removed"*) true ;; *) false ;; esac' "$rc $out"
+out=$(thru 'printf "example-api.prd\nexample-api.prd.__raw__\nexample-gone\n"' 'vault_entries' 2>&1); rc=$?
+check "entries: the names, without the files kept beside them" '[ $rc -eq 0 ] && [ "$(printf "%s\n" "$out" | grep -v "^ADMIN" | tr "\n" " ")" = "example-api.prd example-gone " ]' "$rc $out"
+out=$(thru 'return 2' 'vault_entries'); rc=$?
+check "entries that could not be had are a failure, not an empty vault" '[ $rc -ne 0 ] && case "$out" in *"could not list"*) true ;; *) false ;; esac' "$rc $out"
+out=$(render vault_forget); rc=$?
+check "no name: the usage" '[ $rc -ne 0 ] && case "$out" in *"vault forget <entry>"*) true ;; *) false ;; esac' "$rc $out"
+rm -rf "$H/.config/devbox/example/secrets"
+
 echo "keys that are refused"
 echo "ssh-rsa AAAAfakersablob0001 example" > "$H/.ssh/devbox_vault_admin.pub"
 s=$(render vaultlock_box_script); rc=$?

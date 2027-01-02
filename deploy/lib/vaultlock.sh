@@ -219,6 +219,16 @@ export BAO_ADDR="unix://$SOCK"
 api() { curl -fsS --max-time 10 --unix-socket "$SOCK" "$@"; }
 ok_name() { case "$1" in ''|-*|*[!a-zA-Z0-9._-]*) return 1 ;; esac; }
 state() { api http://bao/v1/sys/seal-status | jq -c '{initialized,sealed}'; }
+# The names stored under a mount, one a line. A mount with nothing in it is not a failure.
+names() {
+  local out
+  if out=$(BAO_TOKEN="$(cat "$TOK")" bao kv list -mount="$1" -format=json 2>&1); then
+    printf '%s' "$out" | jq -r '.[]'
+  else
+    case "$out" in *"No value found"*) return 0 ;; esac
+    echo "could not list what $1 holds (is the vault sealed? devbox vault unseal)" >&2; return 1
+  fi
+}
 app_ok() { [ -s "$TOK" ] && BAO_TOKEN="$(cat "$TOK")" bao token renew >/dev/null 2>&1; }
 set -f; set -- ${SSH_ORIGINAL_COMMAND:-$*}; set +f
 cmd=${1:-}; [ $# -eq 0 ] || shift
@@ -268,6 +278,27 @@ case "$cmd" in
     BAO_TOKEN="$(cat "$TOK")" bao kv put -mount="$mount" "$proj" - >/dev/null
     echo "loaded $mount/$proj"
     ;;
+  entries)   # entries <mount>: the names of what is stored, and nothing of what they hold
+    [ $# -eq 1 ] && ok_name "$1" || { echo "entries: one mount name" >&2; exit 2; }
+    [ -s "$TOK" ] || { echo "entries: no app token -- run: devbox vault unseal" >&2; exit 1; }
+    names "$1"
+    ;;
+  forget)   # forget <mount> <entry>: the entry and every version kept of it, and with it
+            # the file kept beside a .env's values (<entry>.__raw__), which holds the same
+    [ $# -eq 2 ] && ok_name "$1" && ok_name "$2" || { echo "forget: a mount and one entry name" >&2; exit 2; }
+    mount=$1; proj=$2
+    case "$proj" in .|..|*.__raw__) echo "forget: name the entry itself" >&2; exit 2 ;; esac
+    [ -s "$TOK" ] || { echo "forget: no app token -- run: devbox vault unseal" >&2; exit 1; }
+    have=$(names "$mount") || exit 1
+    n=0
+    for e in "$proj" "$proj.__raw__"; do
+      printf '%s\n' "$have" | grep -qxF -- "$e" || continue
+      BAO_TOKEN="$(cat "$TOK")" bao kv metadata delete -mount="$mount" "$e" >/dev/null \
+        || { echo "forget: $mount/$e was NOT removed" >&2; exit 1; }
+      n=$((n + 1)); echo "forgot $mount/$e"
+    done
+    [ "$n" -gt 0 ] || { echo "forget: the vault has no entry $mount/$proj" >&2; exit 3; }
+    ;;
   # What the login user's commands may use, and for how long (see devbox-vault).
   allow)   exec /usr/local/sbin/devbox-vault op-allow "$@" ;;
   revoke)  exec /usr/local/sbin/devbox-vault op-revoke "$@" ;;
@@ -276,7 +307,7 @@ case "$cmd" in
   deploy-allow)   exec /usr/local/sbin/devbox-deploy op-allow "$@" ;;
   deploy-revoke)  exec /usr/local/sbin/devbox-deploy op-revoke "$@" ;;
   deploy-allowed) exec /usr/local/sbin/devbox-deploy op-status ;;
-  *) echo "devbox-vault-admin: status | unseal | seal | mint | renew | load <mount> <project> | allow <entry> <seconds> [key...] | revoke [entry] | allowed" >&2; exit 2 ;;
+  *) echo "devbox-vault-admin: status | unseal | seal | mint | renew | load <mount> <project> | entries <mount> | forget <mount> <entry> | allow <entry> <seconds> [key...] | revoke [entry] | allowed" >&2; exit 2 ;;
 esac
 HELPER
 

@@ -101,6 +101,8 @@ devbox toolchain  # re-converge the test prerequisites (Docker + Playwright libs
 devbox vault up        # bring the vault to ready (start + init/unseal as needed)
 devbox vault load myapp # (re)push one project's ~/.config/devbox/<profile>/secrets/myapp.env
 devbox vault refresh myapp # load + re-materialize into a live session (no re-login)
+devbox vault entries       # the names of what the box's vault holds (names only)
+devbox vault forget myapp  # take an entry out of the box's vault, once its file is gone from here
 devbox vault status    # initialized / sealed?
 devbox down       # destroy droplet + firewall
 ```
