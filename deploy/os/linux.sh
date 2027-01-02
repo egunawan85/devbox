@@ -531,6 +531,7 @@ admin_root_body() {
   if lockout_enabled; then echo '('; lockout_hygiene_script; echo ')'; fi
   # (loaded by the devbox command; a caller that sources the libraries one by one may leave it out)
   if declare -F housekeep_box_script >/dev/null; then echo '('; housekeep_box_script; echo ')'; fi
+  if declare -F ghtoken_box_script >/dev/null; then echo '('; ghtoken_box_script; echo ')'; fi
 }
 admin_root_script() { # -> stdout: the body, then the lines that record its fingerprint
   local body hash
@@ -595,9 +596,19 @@ ensure_git_https() {
   local host=$1
   ssh_box "$host" 'bash -s' <<EOF
 set -eu
-command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1 || { echo "git-https: no gh sign-in here -- git addresses left as they are"; exit 0; }
+# (A sign-in of gh's own, or a token for an owner: devbox gh-token.)
+tokens=0; for f in "\$HOME/.config/devbox/gh-tokens"/*; do [ ! -f "\$f" ] || tokens=1; done
+command -v gh >/dev/null 2>&1 && { [ "\$tokens" = 1 ] || gh auth status >/dev/null 2>&1; } || { echo "git-https: no gh sign-in here -- git addresses left as they are"; exit 0; }
 own='$REPO_URL'
-gh auth setup-git >/dev/null 2>&1 || true
+if [ "\$tokens" = 1 ] && [ -x /usr/local/bin/devbox-git-credential ]; then
+  # By the repository's owner first; gh's own sign-in, while there is one, after it.
+  git config --global credential.https://github.com.useHttpPath true
+  git config --global --replace-all credential.https://github.com.helper ""
+  git config --global --add credential.https://github.com.helper /usr/local/bin/devbox-git-credential
+  git config --global --add credential.https://github.com.helper "!/usr/bin/gh auth git-credential"
+else
+  gh auth setup-git >/dev/null 2>&1 || true
+fi
 git config --global --replace-all 'url.https://github.com/.insteadOf' 'git@github.com:'
 git config --global --add 'url.https://github.com/.insteadOf' 'ssh://git@github.com/'
 case "\$own" in

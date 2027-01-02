@@ -23,6 +23,7 @@
 #   devbox [-p PROFILE] vault init        init + unseal a fresh box (saves keys to laptop)
 #   devbox [-p PROFILE] vault unseal      re-unseal an existing box from your saved key
 #   devbox [-p PROFILE] vault load <proj> push the project's local .env (under ~/.config/devbox/<profile>/secrets/) into the vault; a group prefix (e.g. qrypto-omni) pushes every qrypto-omni.* project
+#   devbox [-p PROFILE] gh-token set <owner> | status | remove <owner>   a fine-grained GitHub token for each owner of the repositories sessions work on
 #   devbox [-p PROFILE] vault entries         the names of what the box's vault holds (names only)
 #   devbox [-p PROFILE] vault forget <entry>  take an entry whose file is no longer kept here out of the box's vault
 #   devbox [-p PROFILE] vault forget --no-file  the same for every entry that has no file here: shown first, removed on a typed yes
@@ -74,6 +75,7 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd)
 . "$SCRIPT_DIR/lib/testlogin.sh"  # test-login: a narrow Azure sign-in for the box's login user
 . "$SCRIPT_DIR/lib/lockout.sh"   # admin lockout: the final step, started by the operator
 . "$SCRIPT_DIR/lib/housekeep.sh" # the box's disk kept from filling (root-owned part of configure)
+. "$SCRIPT_DIR/lib/ghtoken.sh"   # gh-token: GitHub for the login user through tokens that can do little
 . "$SCRIPT_DIR/lib/loginlock.sh" # admin login-lock: only the Touch ID key logs in as the login user
 
 main "$@"

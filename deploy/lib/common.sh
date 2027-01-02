@@ -1338,6 +1338,7 @@ main() {
     vault)     cmd_vault "$@" ;;
     deploy|ops) cmd_deploy "$@" ;;   # `ops`: the same, under the name the box's command has now (devbox-ops)
     test-login) cmd_test_login "$@" ;;
+    gh-token)   cmd_gh_token "$@" ;;
     down)      cmd_down "$@" ;;
     help|-h|--help) usage ;;
     *) usage; die "unknown command: $sub" ;;
