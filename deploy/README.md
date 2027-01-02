@@ -836,8 +836,8 @@ gives it, as if they were listed (`devbox-deploy list` shows them all):
   Every run under a slip gets the change login, a plan under a slip to look too: with
   that line, the project's code as main has it can open a backup whenever a slip of any
   kind is live. That is the trust the deploy logins already put in main.
-  A restore that is killed leaves no opened backup behind: the run's clean-up removes
-  the kit's scratch folder with the rest.
+  A restore that is killed leaves no opened backup behind: every run's copy of the
+  project is removed whole when the run ends, whatever was kept in it.
 - Not offered by any kit line yet: the restore drill, and what sets a server up
   (provision, harden, tunnel, uptime).
 - A **`strict`** line names actions whose slip has to name the values it is for:

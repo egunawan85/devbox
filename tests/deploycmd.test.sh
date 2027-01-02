@@ -1134,13 +1134,15 @@ while IFS= read -r line; do
 done <<EOT
 $out
 EOT
-# What a run leaves in its copy is removed, and with it where the kit opens a backup.
-mkdir -p "$SCRATCH/owncopy/.git/orca-ops-abc123" "$SCRATCH/owncopy/.git/orca-release-x"; echo plain > "$SCRATCH/owncopy/.git/orca-ops-abc123/dump"
+# A run's copy is removed whole when it ends: whatever the project's tooling kept in it
+# (a backup it had opened, say, which a run that is killed never gets to remove itself).
+mkdir -p "$SCRATCH/owncopy/.git/some-scratch-abc123"; echo plain > "$SCRATCH/owncopy/.git/some-scratch-abc123/dump"; chmod -R a-w "$SCRATCH/owncopy/.git/some-scratch-abc123"
 SRC="$PY" python3 -I -c 'import importlib.machinery, importlib.util, os
 ld = importlib.machinery.SourceFileLoader("dd", os.environ["SRC"]); m = importlib.util.module_from_spec(importlib.util.spec_from_loader("dd", ld)); ld.exec_module(m)
 print(m.CLEAN)' > "$SCRATCH/clean.sh"
 bash -c "$(cat "$SCRATCH/clean.sh")" clean "$SCRATCH/owncopy"
-check "the clean-up after a run removes a backup the kit had opened, which a killed restore leaves behind" '[ ! -e "$SCRATCH/owncopy/.git/orca-ops-abc123" ] && [ ! -e "$SCRATCH/owncopy/.git/orca-release-x" ] && [ -d "$SCRATCH/owncopy/.git/objects" ]' "$(ls "$SCRATCH/owncopy/.git")"
+check "the clean-up after a run removes its whole copy, read-only leftovers in .git included" '[ ! -e "$SCRATCH/owncopy" ]' "$(ls -la "$SCRATCH/owncopy" 2>&1)"
+check "and knows no folder of any kit by name" '! grep -q "orca-" "$SCRATCH/clean.sh"' "$(cat "$SCRATCH/clean.sh")"
 # The list's side of it.
 cl() { printf 'project p https://github.com/example/p.git\nenv p prd touch\naction p deploy apply sh dep.sh {commit}\naction p status plan sh st.sh\n%s\n' "$1" > "$L"; chk; }
 cl 'commands p

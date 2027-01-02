@@ -1333,12 +1333,11 @@ WRITE = ('set -eu; umask 077; d=$(dirname -- "$1"); no() { echo "refused: $1 is 
          'p=; oldifs=$IFS; IFS=/; for c in $d; do p=${p:+$p/}$c; [ ! -L "$p" ] || no "$1"; done; IFS=$oldifs; '
          'mkdir -p -- "$d"; [ "$d" = . ] || [ "$(realpath -- "$d")" = "$(pwd -P)/$d" ] || no "$1"; '
          '[ ! -d "$1" ] || [ -L "$1" ] || { echo "refused: $1 is a folder" >&2; exit 9; }; rm -f -- "$1"; cat > "$1"')
-# (orca-ops-*: where the kit's restore opens a backup. A run that is killed outright never
-  # gets to remove it, and what it holds is a database that is not encrypted.)
-# After a run that was given files of secrets: its whole copy, not only what git calls new.
-CLEAN_ALL = 'chmod -R u+rwX "$1" 2>/dev/null || true; rm -rf -- "$1"'
-CLEAN = ('cd "$1" 2>/dev/null || exit 0; git clean -q -fdx; '
-         'rm -rf .git/orca-release-* .git/orca-taken-err-* .git/orca-receipt-err-* .git/orca-ops-*')
+# After a run: its whole copy of the project, whatever the run was. Every run takes a
+# copy anew, so nothing of it is wanted again; and what a project's own tooling keeps in
+# it while it works (settings, secret values, a backup it opened) is not this command's
+# to know the whereabouts of. A run that was killed outright never got to remove its own.
+CLEAN = 'chmod -R u+rwX "$1" 2>/dev/null || true; rm -rf -- "$1"'
 
 
 MASK_MIN = 8
@@ -1762,7 +1761,11 @@ def cmd_run(actor, args):
             out.say("%s key: the %s %s %s login" % ("repository" if kind == "github" else "ssh", project, envn, lvl))
         env = {"HOME": home, "USER": user, "LOGNAME": user, "PATH": PATH, "LANG": "C.UTF-8",
                "TMPDIR": os.path.join(home, "tmp"),
-               "DEVBOX_DEPLOY": "1", "DEVBOX_DEPLOY_RUN": rid, "GIT_TERMINAL_PROMPT": "0",
+               # OPERATOR_RUN: what a project's own tooling may look for to know it runs
+               # unattended, in a copy that is thrown away, with logins handed to it. It
+               # names no tool: a project has no need to know which one this is.
+               # (DEVBOX_DEPLOY says the same under its first name, for what reads that.)
+               "OPERATOR_RUN": "1", "DEVBOX_DEPLOY": "1", "DEVBOX_DEPLOY_RUN": rid, "GIT_TERMINAL_PROMPT": "0",
                "GIT_AUTHOR_NAME": "devbox-deploy", "GIT_AUTHOR_EMAIL": "devbox-deploy@devbox.invalid",
                "GIT_COMMITTER_NAME": "devbox-deploy", "GIT_COMMITTER_EMAIL": "devbox-deploy@devbox.invalid"}
         env.update(cred_env(dirs))
@@ -1942,12 +1945,12 @@ def cmd_run(actor, args):
             rc = rc or 143        # a stopped run is never a success
             stopped = True
         stopped = stopped or STOP["n"] > 0
-        # What the run left in its copy, removed by its own user in a unit of its own; with
-        # it what the orca kit keeps in .git while it works (settings and secret values).
+        # The run's copy, removed whole by its own user in a unit of its own.
         if os.path.exists(envfile):
-            run_unit(unit + "-clean", user, os.path.join(base, "work"), envfile, ["/bin/bash", "-c", CLEAN_ALL if gave else CLEAN, "clean", src], None, may_stop=False)
-            if gave and os.path.lexists(src):
-                out.say("NOT ALL REMOVED: this run was given files of secrets and part of its copy is still there (%s) -- tell the operator" % src)
+            run_unit(unit + "-clean", user, os.path.join(base, "work"), envfile, ["/bin/bash", "-c", CLEAN, "clean", src], None, may_stop=False)
+            if os.path.lexists(src):
+                out.say("NOT ALL REMOVED: part of this run's copy is still there (%s)%s -- tell the operator" % (
+                    src, ", and the run was given files of secrets" if gave else ""))
         if sock:
             docker_down(user)
         try:
