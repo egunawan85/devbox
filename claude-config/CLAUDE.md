@@ -198,6 +198,16 @@ otherwise do work on a repo, follow this workflow:
    branch and reaches no remote. Any other checkout outside a
    worktree still asks.
 
+10. **Clean up once it is merged.** A worktree left behind
+    keeps its own copy of the dependencies and the build, and
+    they add up until the disk is full. When a PR is merged (or
+    abandoned, on my say), remove its worktree and its branch,
+    here and on the remote, stop and remove any containers it
+    started, and delete its scratch files. Then bring the main
+    checkout up to date. Remove only what this task made: a
+    worktree from another session may hold work that is not
+    pushed. List those for me instead.
+
 ## Write for the long term
 
 Code, comments, commit messages, and PRs outlive the plan
