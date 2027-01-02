@@ -255,7 +255,12 @@ case "$cmd" in
     printf '%s' "$tok" > "$TOK"; chmod 600 "$TOK"
     echo "app token: minted"
     ;;
-  renew) if app_ok; then echo "app token: renewed"; else echo "app token: missing or dead" >&2; exit 1; fi ;;
+  renew)
+    # A sealed vault renews nothing, and is sealed most of the day (it seals itself
+    # minutes after it is opened): that is not a failure of this job. The token is
+    # renewed, or made anew, each time the vault is unsealed.
+    if state 2>/dev/null | grep -q '"sealed":true'; then echo "app token: the vault is sealed -- it is renewed at the next unseal"; exit 0; fi
+    if app_ok; then echo "app token: renewed"; else echo "app token: missing or dead" >&2; exit 1; fi ;;
   load)   # load <mount> <project>; stdin: the JSON object to store
     mount=${1:-}; proj=${2:-}
     ok_name "$mount" && ok_name "$proj" || { echo "load: bad mount or project name" >&2; exit 2; }
